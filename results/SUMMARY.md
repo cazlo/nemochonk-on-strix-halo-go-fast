@@ -217,3 +217,31 @@ All checks run strictly on Strix Halo (`<host-ip>`; Gorgon Halo untouched). Resu
 | **8** | **24.53** | **196.24** | **179.75** | **+27.8% / +29.8%** |
 | **12** | **20.05** | **240.57** | **218.78** | **+22.7% / +24.4%** |
 | **16** | **17.05** | **272.80** | **247.36** | **+23.5% / +25.5%** |
+
+## 12. Clean Apples-to-Apples Wave 3 Integrated (`nemochonk-w3-integrated` @ `4bbc6a2cf`) Final Suite (Gorgon Halo, 100% Idle, `results/gorgon-halo/wave3-integrated/gate_summary.md`)
+
+- **Tier 1 PPL (`wikitext-2`, 4c, `c=512`, `--requant-trunk-q4k --kv-unified --cache-prefill-panels`)**: `HLB=0` **`5.1042 ± 0.38992`** vs `HLB=1` **`5.1042 ± 0.38992`** (**`diff = 0.0000` bit-exact**).
+- **Tier 4 Tool-Call Sanity (`[TOOL_CALLS]name[ARGS]{...}`)**: **PASS** (`get_weather({"city": "Tokyo"})`, `leaked_markers: false`).
+
+### A. `llama-bench` Prefill & Decode (lossless `Q8_0` head, `-fa 1 -ngl 99 -lm none -r 3`)
+| Benchmark | Phase 0 (`4a1463166`) | `w2e-integrated` (`d8f7472e6`) | `w3-integrated` (`cpp=0`, `-ub 4096`) | `w3-integrated` (`cpp=1`, `-ub 2048`) | **`w3-integrated` (`cpp=1`, `-ub 4096`)** | Gain vs Phase 0 (`-ub 4096, cpp=1`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`pp4096` (`rq4k=1`)** | 849.41 | 2,071.40 | 2,291.03 ± 7.02 | 2,226.38 ± 1.18 | **2,343.44 ± 4.19** | **+175.9% (2.76x)** |
+| **`pp16384` (`rq4k=1`)** | 806.34 | 2,038.10 | 2,255.55 ± 0.62 | 2,164.67 ± 1.06 | **2,309.64 ± 1.11** | **+186.4% (2.86x)** (`98.6%` of `pp4096`) |
+| **`pp32768` (`rq4k=1`)** | 743.97 | 1,977.78 | 2,181.69 ± 0.81 | 2,037.30 ± 16.14 | **2,233.45 ± 0.70** | **+200.2% (3.00x!)** (`95.3%` of `pp4096`) |
+| **`pp4096` (`rq4k=0`, FULL `Q8_0` trunk)** | 849.41 | 2,057.24 | — | — | **2,342.88 ± 3.09** | **+175.8% (2.76x)** |
+| **`tg256` (`HS=OFF`)** | 31.76 | 49.68 | — | **49.96 ± 0.05** | — | **+57.3%** |
+
+### B. `-np 1` Agentic Replay (`d2t-48k-corpus-n2`, lossless `Q8_0` head, `probabilistic`, `--cache-prefill-panels`, `0` GDP splits)
+- **`code`**: **`66.63 eval / 60.43 agg`** (46.9% / len 1.94)
+- **`prose_thinking`**: **`64.34 eval / 61.46 agg`** (44.5% / len 1.89, p95 TTFT `335 ms`)
+- **`agentic_multiturn`**: **`75.30 eval / 61.88 agg`** (**new all-time record, 2.37x Phase 0!**, 55.8% / len 2.29)
+
+### C. `-np 4..16` Continuous-Queue Scaling (`35s`, `-b 4096 -ub 4096`, lossless `Q8_0` head, `rq4k=1`, `--cache-prefill-panels`, `0` GDP splits)
+| `-np` | Config | Category | Per-Slot Eval tok/s | Agg Decode tok/s | Agg Wall tok/s | p95 TTFT |
+|---:|---|---|---:|---:|---:|---:|
+| **4** | **`d2t-48k-corpus-n2`** | **`code`** | **35.37** | **141.48** | **130.93** | 658.1 ms |
+| **4** | **`d2t-48k-corpus-n2`** | **`agentic_multiturn`** | **35.60** | **142.38** | **128.97** | 957.2 ms |
+| **8** | **`AR`** | **`code`** | **24.40** | **195.16** | **178.70** | 683.0 ms |
+| **12** | **`AR`** | **`code`** | **19.91** | **238.93** | **217.55** | 935.6 ms |
+| **16** | **`AR`** | **`code`** | **16.96** | **271.44** | **246.80** | 1,086.3 ms |

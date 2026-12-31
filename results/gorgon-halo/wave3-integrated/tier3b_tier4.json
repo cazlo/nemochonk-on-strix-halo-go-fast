@@ -1,0 +1,94 @@
+{
+  "concurrency": [
+    {
+      "np": 4,
+      "mode": "d2t-48k-corpus-n2",
+      "category": "code",
+      "reqs": 20,
+      "total_toks": 5120,
+      "wall_s": 39.11,
+      "eval_tps_per_slot": 35.37,
+      "agg_decode_tps": 141.48,
+      "agg_wall_tps": 130.93,
+      "p95_ttft_ms": 658.1,
+      "accept_pct": 53.2,
+      "mean_len": 2.06,
+      "gdp_splits": 0
+    },
+    {
+      "np": 4,
+      "mode": "d2t-48k-corpus-n2",
+      "category": "agentic_multiturn",
+      "reqs": 20,
+      "total_toks": 5120,
+      "wall_s": 39.7,
+      "eval_tps_per_slot": 35.6,
+      "agg_decode_tps": 142.38,
+      "agg_wall_tps": 128.97,
+      "p95_ttft_ms": 957.2,
+      "accept_pct": 57.6,
+      "mean_len": 2.15,
+      "gdp_splits": 0
+    },
+    {
+      "np": 8,
+      "mode": "AR",
+      "category": "code",
+      "reqs": 32,
+      "total_toks": 8192,
+      "wall_s": 45.84,
+      "eval_tps_per_slot": 24.4,
+      "agg_decode_tps": 195.16,
+      "agg_wall_tps": 178.7,
+      "p95_ttft_ms": 683.0,
+      "accept_pct": null,
+      "mean_len": null,
+      "gdp_splits": 0
+    },
+    {
+      "np": 12,
+      "mode": "AR",
+      "category": "code",
+      "reqs": 36,
+      "total_toks": 9216,
+      "wall_s": 42.36,
+      "eval_tps_per_slot": 19.91,
+      "agg_decode_tps": 238.93,
+      "agg_wall_tps": 217.55,
+      "p95_ttft_ms": 935.6,
+      "accept_pct": null,
+      "mean_len": null,
+      "gdp_splits": 0
+    },
+    {
+      "np": 16,
+      "mode": "AR",
+      "category": "code",
+      "reqs": 48,
+      "total_toks": 12288,
+      "wall_s": 49.79,
+      "eval_tps_per_slot": 16.96,
+      "agg_decode_tps": 271.44,
+      "agg_wall_tps": 246.8,
+      "p95_ttft_ms": 1086.3,
+      "accept_pct": null,
+      "mean_len": null,
+      "gdp_splits": 0
+    }
+  ],
+  "tier4_toolcall": {
+    "pass": true,
+    "tool_calls": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "arguments": "{\"city\": \"Tokyo\"}"
+        },
+        "id": "Zd9PgpumV7ZtTBBA8Bxcs9pzxZt0Fh01"
+      }
+    ],
+    "leaked_markers": false,
+    "finish_reason": "tool_calls"
+  }
+}

@@ -1,0 +1,829 @@
+From 4b78835732bc06443a1a7651fd046a49a07b4d18 Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 11:58:51 -0800
+Subject: [PATCH 25/27] hip(w3-hc-panel): wire --cache-prefill-panels CLI +
+ fused hc_write_read_rms_norm -> F16 x_panel
+
+---
+ common/arg.cpp                     |   7 +
+ common/common.cpp                  |   7 +
+ common/common.h                    |   1 +
+ ggml/src/ggml-cuda/hc_residual.cu  | 384 +++++++++++++++++++++++++++--
+ ggml/src/ggml-cuda/hc_residual.cuh |   7 +
+ tools/llama-bench/llama-bench.cpp  |  50 +++-
+ 6 files changed, 430 insertions(+), 26 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 40f041963..bf2637015 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2562,6 +2562,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.requant_head_q6k = true;
+         }
+     ).set_env("LLAMA_ARG_REQUANT_HEAD_Q6K"));
++    add_opt(common_arg(
++        {"--cache-prefill-panels"},
++        "opt-in: cache pre-swizzled F16 dense prefill weight panels in GPU memory (~6.8 GiB, eliminates per-pass dequant)",
++        [](common_params & params) {
++            params.cache_prefill_panels = true;
++        }
++    ).set_env("LLAMA_CACHE_PREFILL_PANELS"));
+     add_opt(common_arg(
+         {"-ctk", "--cache-type-k"}, "TYPE",
+         string_format(
+diff --git a/common/common.cpp b/common/common.cpp
+index 16a1402b3..199cef25d 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2396,6 +2396,13 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+     mparams.requant_trunk_q4k           = params.requant_trunk_q4k;
+     mparams.requant_head_q6k            = params.requant_head_q6k;
++    if (params.cache_prefill_panels) {
++#ifdef _WIN32
++        _putenv_s("LLAMA_CACHE_PREFILL_PANELS", "1");
++#else
++        setenv("LLAMA_CACHE_PREFILL_PANELS", "1", 1);
++#endif
++    }
+ 
+     return mparams;
+ }
+diff --git a/common/common.h b/common/common.h
+index 125ab36c2..4a3eb4785 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -624,6 +624,7 @@ struct common_params {
+     bool load_mtp          = false; // load MTP/NextN layers
+     bool requant_trunk_q4k = false; // re-quantize eligible 2D trunk weights to Q4_K on load
+     bool requant_head_q6k  = false; // re-quantize target output.weight (LM head) to Q6_K on load
++    bool cache_prefill_panels = false; // cache pre-swizzled F16 prefill weight panels in device memory
+ 
+     bool single_turn       = false; // single turn chat conversation
+ 
+diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.cu
+index d554beec3..7f318a3e7 100644
+--- a/ggml/src/ggml-cuda/hc_residual.cu
++++ b/ggml/src/ggml-cuda/hc_residual.cu
+@@ -7,13 +7,119 @@
+ 
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <unordered_map>
+ 
+ namespace {
+ 
+ constexpr int HC_READ_BLOCK_SIZE = 256;
+ constexpr int HC_READ_MAX_REG    = 16; // 256 * 16 = 4096 elements single-pass in registers
+ 
+-template <bool single_pass, bool write_q8_1 = false>
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++struct hc_xpanel_slot {
++    void *       panel_ptr = nullptr;
++    size_t       cap_bytes = 0;
++    const void * src1_data = nullptr;
++    int          M         = 0;
++    int          K         = 0;
++    bool         valid     = false;
++};
++
++struct hc_xpanel_ring {
++    static constexpr int N_SLOTS = 4;
++    hc_xpanel_slot slots[N_SLOTS];
++    int            next_slot = 0;
++
++    ~hc_xpanel_ring() {
++        for (int i = 0; i < N_SLOTS; ++i) {
++            if (slots[i].panel_ptr != nullptr) {
++                (void) cudaFree(slots[i].panel_ptr);
++                slots[i].panel_ptr = nullptr;
++            }
++        }
++    }
++};
++
++static std::mutex g_hc_xpanel_mu;
++static std::unordered_map<uintptr_t, hc_xpanel_ring> g_hc_xpanel_rings;
++
++static bool hc_prepack_xpanel_enabled() {
++    static const bool enabled = []() {
++        const char * env = std::getenv("GGML_DISABLE_HC_PREPACK_XPANEL");
++        return env == nullptr || std::strcmp(env, "1") != 0;
++    }();
++    return enabled;
++}
++
++static uint4 * hc_acquire_xpanel_slot(cudaStream_t stream, const void * src1_data, int M, int K) {
++    const int64_t m_pad = ((int64_t) M + 127) & ~int64_t(127);
++    const size_t  bytes = (size_t) m_pad * (size_t) K * sizeof(uint16_t);
++
++    std::lock_guard<std::mutex> lock(g_hc_xpanel_mu);
++    auto & ring = g_hc_xpanel_rings[(uintptr_t) stream];
++
++    // Reuse existing slot for the same src1_data if present, otherwise advance ring.
++    int idx = -1;
++    for (int i = 0; i < hc_xpanel_ring::N_SLOTS; ++i) {
++        if (ring.slots[i].valid && ring.slots[i].src1_data == src1_data) {
++            idx = i;
++            break;
++        }
++    }
++    if (idx < 0) {
++        idx = ring.next_slot;
++        ring.next_slot = (ring.next_slot + 1) % hc_xpanel_ring::N_SLOTS;
++    }
++
++    auto & s = ring.slots[idx];
++    if (s.cap_bytes < bytes) {
++        if (s.panel_ptr != nullptr) {
++            (void) cudaFree(s.panel_ptr);
++            s.panel_ptr = nullptr;
++            s.cap_bytes = 0;
++        }
++        if (cudaMalloc(&s.panel_ptr, bytes) != cudaSuccess) {
++            s.valid = false;
++            return nullptr;
++        }
++        s.cap_bytes = bytes;
++    }
++    s.src1_data = src1_data;
++    s.M         = M;
++    s.K         = K;
++    s.valid     = true;
++    return static_cast<uint4 *>(s.panel_ptr);
++}
++
++static __device__ __forceinline__ void hc_store_xpanel_f4(
++        uint4 * __restrict__ xpanel,
++        const int tok,
++        const int tid,
++        const int v,
++        const int n_embd,
++        const float4 o) {
++    struct h4_pack { _Float16 h[4]; };
++    h4_pack hp;
++    hp.h[0] = static_cast<_Float16>(o.x);
++    hp.h[1] = static_cast<_Float16>(o.y);
++    hp.h[2] = static_cast<_Float16>(o.z);
++    hp.h[3] = static_cast<_Float16>(o.w);
++    const uint2 lo = __builtin_bit_cast(uint2, hp);
++    const uint32_t hi_x = __shfl_xor_sync(0xffffffffull, lo.x, 1, 32);
++    const uint32_t hi_y = __shfl_xor_sync(0xffffffffull, lo.y, 1, 32);
++    if ((tid & 1) == 0) {
++        const int64_t kg       = v >> 1;
++        const int64_t tile     = tok >> 7;
++        const int64_t row_in_t = tok & 127;
++        xpanel[(tile * static_cast<int64_t>(n_embd >> 3) + kg) * 128 + row_in_t] =
++            make_uint4(lo.x, lo.y, hi_x, hi_y);
++    }
++}
++#endif
++
++template <bool single_pass, bool write_q8_1 = false, bool write_xpanel = false>
+ __launch_bounds__(HC_READ_BLOCK_SIZE, 2)
+ static __global__ void hc_read_rms_norm_f32_kernel(
+         const float * __restrict__ weights,
+@@ -21,13 +127,39 @@ static __global__ void hc_read_rms_norm_f32_kernel(
+         const float * __restrict__ norm_w,
+         float       * __restrict__ dst,
+         block_q8_1  * __restrict__ q8_dst,
++        uint4       * __restrict__ xpanel_dst,
+         const int n_embd,
++        const int n_tokens,
+         const int64_t dst_stride,
+         const int64_t q8_stride_row,
+         const float eps) {
+     const int tid = threadIdx.x;
+     const int tok = blockIdx.x;
+ 
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++    if constexpr (write_xpanel) {
++        if (tok >= n_tokens) {
++            if ((tid & 1) == 0) {
++                const int n_vec4       = n_embd >> 2;
++                const int64_t tile     = tok >> 7;
++                const int64_t row_in_t = tok & 127;
++                const int64_t k_groups = n_embd >> 3;
++                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
++#pragma unroll
++                for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++                    const int v = tid + r * HC_READ_BLOCK_SIZE;
++                    if (v < n_vec4) {
++                        xpanel_dst[(tile * k_groups + (v >> 1)) * 128 + row_in_t] = z;
++                    }
++                }
++            }
++            return;
++        }
++    }
++#else
++    GGML_UNUSED_VARS(xpanel_dst, n_tokens);
++#endif
++
+     const float w0 = weights[0];
+     const float w1 = weights[1];
+     const float w2 = weights[2];
+@@ -86,8 +218,14 @@ static __global__ void hc_read_rms_norm_f32_kernel(
+                     if (v < n_vec4) {
+                         const float4 nw = nw4[v];
+                         const float4 x  = reg4[r];
+-                        d4_tok[v] = make_float4(x.x * inv_rms * nw.x, x.y * inv_rms * nw.y,
+-                                                x.z * inv_rms * nw.z, x.w * inv_rms * nw.w);
++                        const float4 o  = make_float4(x.x * inv_rms * nw.x, x.y * inv_rms * nw.y,
++                                                      x.z * inv_rms * nw.z, x.w * inv_rms * nw.w);
++                        d4_tok[v] = o;
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++                        if constexpr (write_xpanel) {
++                            hc_store_xpanel_f4(xpanel_dst, tok, tid, v, n_embd, o);
++                        }
++#endif
+                     }
+                 }
+             } else {
+@@ -96,11 +234,17 @@ static __global__ void hc_read_rms_norm_f32_kernel(
+                     const int v = tid + r * HC_READ_BLOCK_SIZE;
+                     if (v < n_vec4) {
+                         const float4 x = reg4[r];
+-                        d4_tok[v] = make_float4(x.x * inv_rms, x.y * inv_rms, x.z * inv_rms, x.w * inv_rms);
++                        const float4 o = make_float4(x.x * inv_rms, x.y * inv_rms, x.z * inv_rms, x.w * inv_rms);
++                        d4_tok[v] = o;
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++                        if constexpr (write_xpanel) {
++                            hc_store_xpanel_f4(xpanel_dst, tok, tid, v, n_embd, o);
++                        }
++#endif
+                     }
+                 }
+             }
+-            GGML_UNUSED_VARS(q8_dst, q8_stride_row);
++            GGML_UNUSED_VARS(q8_dst, q8_stride_row, xpanel_dst, n_tokens);
+             return;
+         }
+     }
+@@ -183,6 +327,9 @@ static __global__ void hc_read_rms_norm_f32_kernel(
+     if constexpr (!write_q8_1) {
+         GGML_UNUSED_VARS(q8_dst, q8_stride_row);
+     }
++    if constexpr (!write_xpanel) {
++        GGML_UNUSED_VARS(xpanel_dst, n_tokens);
++    }
+ }
+ 
+ constexpr int HC_WRITE_BLOCK_SIZE = 256;
+@@ -251,7 +398,7 @@ static __global__ void hc_write_f32_kernel(
+     }
+ }
+ 
+-template <bool has_read2>
++template <bool has_read2, bool write_xpanel = false>
+ __launch_bounds__(HC_READ_BLOCK_SIZE, 2)
+ static __global__ void hc_write_read_rms_norm_f32_kernel(
+         const float * __restrict__ mix,
+@@ -262,10 +409,13 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+         const float * __restrict__ w_read1,
+         const float * __restrict__ norm_w1,
+         float       * __restrict__ dst1,
++        uint4       * __restrict__ xpanel1,
+         const float * __restrict__ w_read2,
+         const float * __restrict__ norm_w2,
+         float       * __restrict__ dst2,
++        uint4       * __restrict__ xpanel2,
+         const int n_embd,
++        const int n_tokens,
+         const int64_t dst1_stride,
+         const int64_t dst2_stride,
+         const float eps1,
+@@ -273,6 +423,34 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+     const int tid = threadIdx.x;
+     const int tok = blockIdx.x;
+ 
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++    if constexpr (write_xpanel) {
++        if (tok >= n_tokens) {
++            if ((tid & 1) == 0) {
++                const int n_vec4       = n_embd >> 2;
++                const int64_t tile     = tok >> 7;
++                const int64_t row_in_t = tok & 127;
++                const int64_t k_groups = n_embd >> 3;
++                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
++#pragma unroll
++                for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++                    const int v = tid + r * HC_READ_BLOCK_SIZE;
++                    if (v < n_vec4) {
++                        const int64_t pidx = (tile * k_groups + (v >> 1)) * 128 + row_in_t;
++                        xpanel1[pidx] = z;
++                        if constexpr (has_read2) {
++                            xpanel2[pidx] = z;
++                        }
++                    }
++                }
++            }
++            return;
++        }
++    }
++#else
++    GGML_UNUSED_VARS(xpanel1, xpanel2, n_tokens);
++#endif
++
+     const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
+     const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
+     const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+@@ -392,8 +570,14 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+             if (v < n_vec4) {
+                 const float4 nw = nw4[v];
+                 const float4 x  = reg1[r];
+-                d1_tok[v] = make_float4(x.x * inv_rms1 * nw.x, x.y * inv_rms1 * nw.y,
+-                                        x.z * inv_rms1 * nw.z, x.w * inv_rms1 * nw.w);
++                const float4 o  = make_float4(x.x * inv_rms1 * nw.x, x.y * inv_rms1 * nw.y,
++                                              x.z * inv_rms1 * nw.z, x.w * inv_rms1 * nw.w);
++                d1_tok[v] = o;
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++                if constexpr (write_xpanel) {
++                    hc_store_xpanel_f4(xpanel1, tok, tid, v, n_embd, o);
++                }
++#endif
+             }
+         }
+     } else {
+@@ -402,7 +586,13 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+             const int v = tid + r * HC_READ_BLOCK_SIZE;
+             if (v < n_vec4) {
+                 const float4 x = reg1[r];
+-                d1_tok[v] = make_float4(x.x * inv_rms1, x.y * inv_rms1, x.z * inv_rms1, x.w * inv_rms1);
++                const float4 o = make_float4(x.x * inv_rms1, x.y * inv_rms1, x.z * inv_rms1, x.w * inv_rms1);
++                d1_tok[v] = o;
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++                if constexpr (write_xpanel) {
++                    hc_store_xpanel_f4(xpanel1, tok, tid, v, n_embd, o);
++                }
++#endif
+             }
+         }
+     }
+@@ -417,8 +607,14 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+                 if (v < n_vec4) {
+                     const float4 nw = nw4[v];
+                     const float4 x  = reg2[r];
+-                    d2_tok[v] = make_float4(x.x * inv_rms2 * nw.x, x.y * inv_rms2 * nw.y,
+-                                            x.z * inv_rms2 * nw.z, x.w * inv_rms2 * nw.w);
++                    const float4 o  = make_float4(x.x * inv_rms2 * nw.x, x.y * inv_rms2 * nw.y,
++                                                  x.z * inv_rms2 * nw.z, x.w * inv_rms2 * nw.w);
++                    d2_tok[v] = o;
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++                    if constexpr (write_xpanel) {
++                        hc_store_xpanel_f4(xpanel2, tok, tid, v, n_embd, o);
++                    }
++#endif
+                 }
+             }
+         } else {
+@@ -427,12 +623,21 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+                 const int v = tid + r * HC_READ_BLOCK_SIZE;
+                 if (v < n_vec4) {
+                     const float4 x = reg2[r];
+-                    d2_tok[v] = make_float4(x.x * inv_rms2, x.y * inv_rms2, x.z * inv_rms2, x.w * inv_rms2);
++                    const float4 o = make_float4(x.x * inv_rms2, x.y * inv_rms2, x.z * inv_rms2, x.w * inv_rms2);
++                    d2_tok[v] = o;
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++                    if constexpr (write_xpanel) {
++                        hc_store_xpanel_f4(xpanel2, tok, tid, v, n_embd, o);
++                    }
++#endif
+                 }
+             }
+         }
+     } else {
+-        GGML_UNUSED_VARS(w_read2, norm_w2, dst2, dst2_stride, eps2, d2_tok, reg2, sum_sq2);
++        GGML_UNUSED_VARS(w_read2, norm_w2, dst2, dst2_stride, eps2, d2_tok, reg2, sum_sq2, xpanel2);
++    }
++    if constexpr (!write_xpanel) {
++        GGML_UNUSED_VARS(xpanel1, xpanel2, n_tokens);
+     }
+ }
+ 
+@@ -467,33 +672,56 @@ void ggml_cuda_op_hc_read_rms_norm(
+                 static_cast<int64_t>(n_tokens) * q8_stride_row * static_cast<int64_t>(sizeof(block_q8_1)) <=
+                 static_cast<int64_t>(ggml_nbytes(scratch))) {
+             ggml_cuda_kernel_launch(
+-                hc_read_rms_norm_f32_kernel<true, true>, launch_params,
++                hc_read_rms_norm_f32_kernel<true, true, false>, launch_params,
+                 static_cast<const float *>(weights->data),
+                 static_cast<const float *>(streams->data),
+                 norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
+                 static_cast<float *>(dst->data),
+                 static_cast<block_q8_1 *>(scratch->data),
+-                n_embd, dst_stride, q8_stride_row, eps);
++                static_cast<uint4 *>(nullptr),
++                n_embd, n_tokens, dst_stride, q8_stride_row, eps);
+             ctx.convert_scratch_set(scratch, n_tokens, GGML_TYPE_Q8_1);
+             return;
+         }
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++        if (hc_prepack_xpanel_enabled() && n_tokens >= 256 && (n_embd % 128 == 0) && ggml_is_contiguous(dst)) {
++            uint4 * xp = hc_acquire_xpanel_slot(ctx.stream(), dst->data, n_tokens, n_embd);
++            if (xp != nullptr) {
++                const int n_tokens_pad = (n_tokens + 127) & ~127;
++                const dim3 grid_pad(n_tokens_pad, 1, 1);
++                const ggml_cuda_kernel_launch_params lp_pad(grid_pad, block_dims, 0, ctx.stream());
++                ggml_cuda_kernel_launch(
++                    hc_read_rms_norm_f32_kernel<true, false, true>, lp_pad,
++                    static_cast<const float *>(weights->data),
++                    static_cast<const float *>(streams->data),
++                    norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
++                    static_cast<float *>(dst->data),
++                    static_cast<block_q8_1 *>(nullptr),
++                    xp,
++                    n_embd, n_tokens, dst_stride, int64_t(0), eps);
++                return;
++            }
++        }
++#endif
+         ggml_cuda_kernel_launch(
+-            hc_read_rms_norm_f32_kernel<true, false>, launch_params,
++            hc_read_rms_norm_f32_kernel<true, false, false>, launch_params,
+             static_cast<const float *>(weights->data),
+             static_cast<const float *>(streams->data),
+             norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
+             static_cast<float *>(dst->data),
+             static_cast<block_q8_1 *>(nullptr),
+-            n_embd, dst_stride, int64_t(0), eps);
++            static_cast<uint4 *>(nullptr),
++            n_embd, n_tokens, dst_stride, int64_t(0), eps);
+     } else {
+         ggml_cuda_kernel_launch(
+-            hc_read_rms_norm_f32_kernel<false, false>, launch_params,
++            hc_read_rms_norm_f32_kernel<false, false, false>, launch_params,
+             static_cast<const float *>(weights->data),
+             static_cast<const float *>(streams->data),
+             norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
+             static_cast<float *>(dst->data),
+             static_cast<block_q8_1 *>(nullptr),
+-            n_embd, dst_stride, int64_t(0), eps);
++            static_cast<uint4 *>(nullptr),
++            n_embd, n_tokens, dst_stride, int64_t(0), eps);
+     }
+ }
+ 
+@@ -559,9 +787,59 @@ void ggml_cuda_op_hc_write_read_rms_norm(
+     const dim3 block_dims(HC_READ_BLOCK_SIZE, 1, 1);
+     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+ 
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++    const bool try_xpanel = hc_prepack_xpanel_enabled() && n_tokens >= 256 && (n_embd % 128 == 0) &&
++                            ggml_is_contiguous(dst1) && (dst2 == nullptr || ggml_is_contiguous(dst2));
++    if (try_xpanel) {
++        uint4 * xp1 = hc_acquire_xpanel_slot(ctx.stream(), dst1->data, n_tokens, n_embd);
++        uint4 * xp2 = (dst2 != nullptr) ? hc_acquire_xpanel_slot(ctx.stream(), dst2->data, n_tokens, n_embd) : nullptr;
++        if (xp1 != nullptr && (dst2 == nullptr || xp2 != nullptr)) {
++            const int n_tokens_pad = (n_tokens + 127) & ~127;
++            const dim3 grid_pad(n_tokens_pad, 1, 1);
++            const ggml_cuda_kernel_launch_params lp_pad(grid_pad, block_dims, 0, ctx.stream());
++            if (dst2 != nullptr) {
++                ggml_cuda_kernel_launch(
++                    hc_write_read_rms_norm_f32_kernel<true, true>, lp_pad,
++                    static_cast<const float *>(mix->data),
++                    static_cast<const float *>(w_write->data),
++                    static_cast<const float *>(streams->data),
++                    static_cast<const float *>(update->data),
++                    static_cast<float *>(streams_dst->data),
++                    static_cast<const float *>(w_read1->data),
++                    norm_w1 ? static_cast<const float *>(norm_w1->data) : nullptr,
++                    static_cast<float *>(dst1->data),
++                    xp1,
++                    static_cast<const float *>(w_read2->data),
++                    norm_w2 ? static_cast<const float *>(norm_w2->data) : nullptr,
++                    static_cast<float *>(dst2->data),
++                    xp2,
++                    n_embd, n_tokens, dst1_stride, dst2_stride, eps1, eps2);
++            } else {
++                ggml_cuda_kernel_launch(
++                    hc_write_read_rms_norm_f32_kernel<false, true>, lp_pad,
++                    static_cast<const float *>(mix->data),
++                    static_cast<const float *>(w_write->data),
++                    static_cast<const float *>(streams->data),
++                    static_cast<const float *>(update->data),
++                    static_cast<float *>(streams_dst->data),
++                    static_cast<const float *>(w_read1->data),
++                    norm_w1 ? static_cast<const float *>(norm_w1->data) : nullptr,
++                    static_cast<float *>(dst1->data),
++                    xp1,
++                    static_cast<const float *>(nullptr),
++                    static_cast<const float *>(nullptr),
++                    static_cast<float *>(nullptr),
++                    static_cast<uint4 *>(nullptr),
++                    n_embd, n_tokens, dst1_stride, int64_t(0), eps1, 0.0f);
++            }
++            return;
++        }
++    }
++#endif
++
+     if (dst2 != nullptr) {
+         ggml_cuda_kernel_launch(
+-            hc_write_read_rms_norm_f32_kernel<true>, launch_params,
++            hc_write_read_rms_norm_f32_kernel<true, false>, launch_params,
+             static_cast<const float *>(mix->data),
+             static_cast<const float *>(w_write->data),
+             static_cast<const float *>(streams->data),
+@@ -570,13 +848,15 @@ void ggml_cuda_op_hc_write_read_rms_norm(
+             static_cast<const float *>(w_read1->data),
+             norm_w1 ? static_cast<const float *>(norm_w1->data) : nullptr,
+             static_cast<float *>(dst1->data),
++            static_cast<uint4 *>(nullptr),
+             static_cast<const float *>(w_read2->data),
+             norm_w2 ? static_cast<const float *>(norm_w2->data) : nullptr,
+             static_cast<float *>(dst2->data),
+-            n_embd, dst1_stride, dst2_stride, eps1, eps2);
++            static_cast<uint4 *>(nullptr),
++            n_embd, n_tokens, dst1_stride, dst2_stride, eps1, eps2);
+     } else {
+         ggml_cuda_kernel_launch(
+-            hc_write_read_rms_norm_f32_kernel<false>, launch_params,
++            hc_write_read_rms_norm_f32_kernel<false, false>, launch_params,
+             static_cast<const float *>(mix->data),
+             static_cast<const float *>(w_write->data),
+             static_cast<const float *>(streams->data),
+@@ -585,9 +865,67 @@ void ggml_cuda_op_hc_write_read_rms_norm(
+             static_cast<const float *>(w_read1->data),
+             norm_w1 ? static_cast<const float *>(norm_w1->data) : nullptr,
+             static_cast<float *>(dst1->data),
++            static_cast<uint4 *>(nullptr),
+             static_cast<const float *>(nullptr),
+             static_cast<const float *>(nullptr),
+             static_cast<float *>(nullptr),
+-            n_embd, dst1_stride, int64_t(0), eps1, 0.0f);
++            static_cast<uint4 *>(nullptr),
++            n_embd, n_tokens, dst1_stride, int64_t(0), eps1, 0.0f);
++    }
++}
++
++const void * ggml_cuda_hc_get_prepacked_x_panel(cudaStream_t stream, const void * src1_data, int M, int K) {
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++    if (!hc_prepack_xpanel_enabled() || src1_data == nullptr || M < 256 || (K % 128) != 0) {
++        return nullptr;
++    }
++    std::lock_guard<std::mutex> lock(g_hc_xpanel_mu);
++    auto it = g_hc_xpanel_rings.find((uintptr_t) stream);
++    if (it == g_hc_xpanel_rings.end()) {
++        return nullptr;
++    }
++    for (int i = 0; i < hc_xpanel_ring::N_SLOTS; ++i) {
++        const auto & s = it->second.slots[i];
++        if (s.valid && s.src1_data == src1_data && s.M == M && s.K == K) {
++            return s.panel_ptr;
++        }
++    }
++#else
++    GGML_UNUSED_VARS(stream, src1_data, M, K);
++#endif
++    return nullptr;
++}
++
++void ggml_cuda_hc_invalidate_prepacked_x_panel(cudaStream_t stream, const void * data) {
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++    if (data == nullptr) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(g_hc_xpanel_mu);
++    auto it = g_hc_xpanel_rings.find((uintptr_t) stream);
++    if (it == g_hc_xpanel_rings.end()) {
++        return;
++    }
++    for (int i = 0; i < hc_xpanel_ring::N_SLOTS; ++i) {
++        if (it->second.slots[i].valid && it->second.slots[i].src1_data == data) {
++            it->second.slots[i].valid = false;
++        }
++    }
++#else
++    GGML_UNUSED_VARS(stream, data);
++#endif
++}
++
++void ggml_cuda_hc_clear_prepacked_x_panels(cudaStream_t stream) {
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++    std::lock_guard<std::mutex> lock(g_hc_xpanel_mu);
++    auto it = g_hc_xpanel_rings.find((uintptr_t) stream);
++    if (it != g_hc_xpanel_rings.end()) {
++        for (int i = 0; i < hc_xpanel_ring::N_SLOTS; ++i) {
++            it->second.slots[i].valid = false;
++        }
+     }
++#else
++    GGML_UNUSED_VARS(stream);
++#endif
+ }
+diff --git a/ggml/src/ggml-cuda/hc_residual.cuh b/ggml/src/ggml-cuda/hc_residual.cuh
+index 69e202170..a5fde33f3 100644
+--- a/ggml/src/ggml-cuda/hc_residual.cuh
++++ b/ggml/src/ggml-cuda/hc_residual.cuh
+@@ -42,3 +42,10 @@ void ggml_cuda_op_hc_write_read_rms_norm(
+     const ggml_tensor * norm_w2 = nullptr,
+     ggml_tensor * dst2 = nullptr,
+     float eps2 = 0.0f);
++
++// Query/manage pre-packed F16 x_panel buffers emitted directly by hc_read_rms_norm / hc_write_read_rms_norm
++// for M >= 256, K % 128 == 0. Layout matches pack_x_f32_to_f16_panel_kernel:
++//   [ceil(M/128)][K/8][128][8 _Float16] (16-byte uint4 elements), zero-padded for row >= M.
++const void * ggml_cuda_hc_get_prepacked_x_panel(cudaStream_t stream, const void * src1_data, int M, int K);
++void         ggml_cuda_hc_invalidate_prepacked_x_panel(cudaStream_t stream, const void * data);
++void         ggml_cuda_hc_clear_prepacked_x_panels(cudaStream_t stream);
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+index a90ba93df..ec2f3bef2 100644
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -368,6 +368,7 @@ struct cmd_params {
+     std::vector<bool>                repack;
+     std::vector<bool>                requant_trunk_q4k;
+     std::vector<bool>                requant_head_q6k;
++    std::vector<bool>                cache_prefill_panels;
+     std::vector<size_t>              fit_params_target;
+     std::vector<uint32_t>            fit_params_min_ctx;
+     ggml_numa_strategy               numa;
+@@ -417,6 +418,7 @@ static const cmd_params cmd_params_defaults = {
+     /* repack               */ { llama_model_default_params().use_extra_bufts },
+     /* requant_trunk_q4k    */ { false },
+     /* requant_head_q6k     */ { false },
++    /* cache_prefill_panels */ { false },
+     /* fit_params_target    */ { 0 },
+     /* fit_params_min_ctx   */ { 0 },
+     /* numa                 */ GGML_NUMA_STRATEGY_DISABLED,
+@@ -495,6 +497,7 @@ static void print_usage(int /* argc */, char ** argv) {
+     printf("  --repack <0|1>                                    (default: %s)\n", join(cmd_params_defaults.repack, ",").c_str());
+     printf("  --requant-trunk-q4k [0|1]                         (default: %s)\n", join(cmd_params_defaults.requant_trunk_q4k, ",").c_str());
+     printf("  --requant-head-q6k [0|1]                          (default: %s)\n", join(cmd_params_defaults.requant_head_q6k, ",").c_str());
++    printf("  --cache-prefill-panels [0|1]                      (default: %s)\n", join(cmd_params_defaults.cache_prefill_panels, ",").c_str());
+     printf("\n");
+     printf(
+         "Multiple values can be given for each parameter by separating them with ','\n"
+@@ -930,6 +933,13 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
+                 } else {
+                     params.requant_head_q6k.push_back(true);
+                 }
++            } else if (arg == "--cache-prefill-panels") {
++                if (i + 1 < argc && (argv[i + 1][0] == '0' || argv[i + 1][0] == '1')) {
++                    auto p = string_split<bool>(argv[++i], split_delim);
++                    params.cache_prefill_panels.insert(params.cache_prefill_panels.end(), p.begin(), p.end());
++                } else {
++                    params.cache_prefill_panels.push_back(true);
++                }
+             } else if (arg == "-ts" || arg == "--tensor-split") {
+                 if (++i >= argc) {
+                     invalid_param = true;
+@@ -1209,6 +1219,9 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
+     if (params.requant_head_q6k.empty()) {
+         params.requant_head_q6k = cmd_params_defaults.requant_head_q6k;
+     }
++    if (params.cache_prefill_panels.empty()) {
++        params.cache_prefill_panels = cmd_params_defaults.cache_prefill_panels;
++    }
+     if (params.n_threads.empty()) {
+         params.n_threads = cmd_params_defaults.n_threads;
+     }
+@@ -1262,6 +1275,7 @@ struct cmd_params_instance {
+     bool               repack;
+     bool               requant_trunk_q4k;
+     bool               requant_head_q6k;
++    bool               cache_prefill_panels;
+     size_t             fit_target;
+     uint32_t           fit_min_ctx;
+ 
+@@ -1281,6 +1295,19 @@ struct cmd_params_instance {
+         mparams.use_extra_bufts = repack;
+         mparams.requant_trunk_q4k = requant_trunk_q4k;
+         mparams.requant_head_q6k  = requant_head_q6k;
++        if (cache_prefill_panels) {
++#ifdef _WIN32
++            _putenv_s("LLAMA_CACHE_PREFILL_PANELS", "1");
++#else
++            setenv("LLAMA_CACHE_PREFILL_PANELS", "1", 1);
++#endif
++        } else if (std::getenv("LLAMA_CACHE_PREFILL_PANELS") == nullptr) {
++#ifdef _WIN32
++            _putenv_s("LLAMA_CACHE_PREFILL_PANELS", "0");
++#else
++            setenv("LLAMA_CACHE_PREFILL_PANELS", "0", 1);
++#endif
++        }
+ 
+         if (n_cpu_moe <= 0) {
+             if (tensor_buft_overrides.empty()) {
+@@ -1329,6 +1356,7 @@ struct cmd_params_instance {
+                devices == other.devices && no_host == other.no_host && repack == other.repack &&
+                requant_trunk_q4k == other.requant_trunk_q4k &&
+                requant_head_q6k == other.requant_head_q6k &&
++               cache_prefill_panels == other.cache_prefill_panels &&
+                vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
+     }
+ 
+@@ -1372,6 +1400,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+     for (const auto & rpk : params.repack)
+     for (const auto & rq4 : params.requant_trunk_q4k)
+     for (const auto & rq6 : params.requant_head_q6k)
++    for (const auto & cpp : params.cache_prefill_panels)
+     for (const auto & embd : params.embeddings)
+     for (const auto & nopo : params.no_op_offload)
+     for (const auto & nb : params.n_batch)
+@@ -1421,6 +1450,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+                 /* .repack                = */ rpk,
+                 /* .requant_trunk_q4k     = */ rq4,
+                 /* .requant_head_q6k      = */ rq6,
++                /* .cache_prefill_panels  = */ cpp,
+                 /* .fit_target            = */ fpt,
+                 /* .fit_min_ctx           = */ fpc,
+             };
+@@ -1462,6 +1492,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+                 /* .repack                = */ rpk,
+                 /* .requant_trunk_q4k     = */ rq4,
+                 /* .requant_head_q6k      = */ rq6,
++                /* .cache_prefill_panels  = */ cpp,
+                 /* .fit_target            = */ fpt,
+                 /* .fit_min_ctx           = */ fpc,
+             };
+@@ -1503,6 +1534,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+                 /* .repack                = */ rpk,
+                 /* .requant_trunk_q4k     = */ rq4,
+                 /* .requant_head_q6k      = */ rq6,
++                /* .cache_prefill_panels  = */ cpp,
+                 /* .fit_target            = */ fpt,
+                 /* .fit_min_ctx           = */ fpc,
+             };
+@@ -1549,6 +1581,7 @@ struct test {
+     bool                     repack;
+     bool                     requant_trunk_q4k;
+     bool                     requant_head_q6k;
++    bool                     cache_prefill_panels;
+     size_t                   fit_target;
+     uint32_t                 fit_min_ctx;
+     int                      n_prompt;
+@@ -1592,7 +1625,8 @@ struct test {
+         no_host        = inst.no_host;
+         repack         = inst.repack;
+         requant_trunk_q4k = inst.requant_trunk_q4k;
+-        requant_head_q6k  = inst.requant_head_q6k;
++        requant_head_q6k     = inst.requant_head_q6k;
++        cache_prefill_panels = inst.cache_prefill_panels;
+         fit_target     = inst.fit_target;
+         fit_min_ctx    = inst.fit_min_ctx;
+         n_prompt       = inst.n_prompt;
+@@ -1654,7 +1688,7 @@ struct test {
+             "main_gpu",       "no_kv_offload",  "flash_attn",    "devices",        "tensor_split",
+             "tensor_buft_overrides",            "load_mode",     "lazy_mode",
+             "embeddings",
+-            "no_op_offload",  "no_host",        "repack",        "requant_trunk_q4k", "requant_head_q6k", "fit_target",    "fit_min_ctx",
++            "no_op_offload",  "no_host",        "repack",        "requant_trunk_q4k", "requant_head_q6k", "cache_prefill_panels", "fit_target",    "fit_min_ctx",
+             "n_prompt",       "n_gen",          "n_depth",
+             "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts"
+         };
+@@ -1672,7 +1706,7 @@ struct test {
+             return INT;
+         }
+         if (field == "f16_kv" || field == "no_kv_offload" || field == "cpu_strict" ||
+-            field == "embeddings" || field == "no_host" || field == "repack" || field == "requant_trunk_q4k" || field == "requant_head_q6k") {
++            field == "embeddings" || field == "no_host" || field == "repack" || field == "requant_trunk_q4k" || field == "requant_head_q6k" || field == "cache_prefill_panels") {
+             return BOOL;
+         }
+         if (field == "avg_ts" || field == "stddev_ts") {
+@@ -1756,6 +1790,7 @@ struct test {
+                                             std::to_string(repack),
+                                             std::to_string(requant_trunk_q4k),
+                                             std::to_string(requant_head_q6k),
++                                            std::to_string(cache_prefill_panels),
+                                             std::to_string(fit_target),
+                                             std::to_string(fit_min_ctx),
+                                             std::to_string(n_prompt),
+@@ -1961,6 +1996,9 @@ struct markdown_printer : public printer {
+         if (field == "requant_head_q6k") {
+             return 4;
+         }
++        if (field == "cache_prefill_panels") {
++            return 4;
++        }
+ 
+         int width = std::max((int) field.length(), 10);
+ 
+@@ -2007,6 +2045,9 @@ struct markdown_printer : public printer {
+         if (field == "requant_head_q6k") {
+             return "rq6k";
+         }
++        if (field == "cache_prefill_panels") {
++            return "cpp";
++        }
+         if (field == "devices") {
+             return "dev";
+         }
+@@ -2112,6 +2153,9 @@ struct markdown_printer : public printer {
+         if (params.requant_head_q6k.size() > 1 || params.requant_head_q6k != cmd_params_defaults.requant_head_q6k) {
+             fields.emplace_back("requant_head_q6k");
+         }
++        if (params.cache_prefill_panels.size() > 1 || params.cache_prefill_panels != cmd_params_defaults.cache_prefill_panels) {
++            fields.emplace_back("cache_prefill_panels");
++        }
+         if (params.fit_params_target.size() > 1 || params.fit_params_target != cmd_params_defaults.fit_params_target) {
+             fields.emplace_back("fit_target");
+         }
+-- 
+2.98.0
+
