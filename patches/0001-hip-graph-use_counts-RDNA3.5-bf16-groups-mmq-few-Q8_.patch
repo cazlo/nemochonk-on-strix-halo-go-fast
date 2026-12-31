@@ -1,0 +1,148 @@
+From 74ccebfb5b3427bf590a01d3477d6b33280f7487 Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:46:36 -0800
+Subject: [PATCH 01/19] hip: graph use_counts, RDNA3.5 bf16 groups, mmq-few
+ Q8_0/MXFP4, disable RDNA FA stream-k
+
+---
+ ggml/src/ggml-cuda/fattn-common.cuh | 10 ++++--
+ ggml/src/ggml-cuda/ggml-cuda.cu     |  4 +++
+ ggml/src/ggml-cuda/graph.cuh        |  3 ++
+ ggml/src/ggml-cuda/mm.cu            | 53 +++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmq-few.cu       |  2 ++
+ 5 files changed, 70 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 4054d3268..2e04cef38 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -971,8 +971,14 @@ void launch_fattn(
+             if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+                 return true;
+             }
+-            if (amd_wmma_available(cc) && DKQ == 64) {
+-                return true; // TODO better configuration
++            if (amd_wmma_available(cc)) {
++                // Disable Stream-K fixup on RDNA WMMA FlashAttention by default to avoid
++                // HIP_LAUNCH_BLOCKING=0 async race/corruption; allow opt-in via GGML_HIP_FA_STREAM_K=1.
++                static const bool allow_rdna_stream_k = []() {
++                    const char * env = getenv("GGML_HIP_FA_STREAM_K");
++                    return env != nullptr && std::atoi(env) != 0;
++                }();
++                return allow_rdna_stream_k && (DKQ == 64 || tiles_efficiency_percent < 75);
+             }
+             return tiles_efficiency_percent < 75;
+         };
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index f21550760..86195f087 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2584,6 +2584,10 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
+             }
+         }
+ 
++        if (cgraph->visited_hash_set.size > 0 && cgraph->use_counts != nullptr) {
++            prop.use_count = ggml_node_get_use_count(cgraph, i);
++        }
++
+         if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
+             graph->node_props[i] = prop;
+             res = true;
+diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
+index 9ed0ff9e6..896b1fd28 100644
+--- a/ggml/src/ggml-cuda/graph.cuh
++++ b/ggml/src/ggml-cuda/graph.cuh
+@@ -61,6 +61,9 @@ struct ggml_cuda_graph {
+         int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
+         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+         void *   extra_data;
++        // Readers of the node in the full graph (ggml_node_get_use_count), or 0 if unavailable.
++        // Graph fusions skip storing intermediates with no external readers, so replay must depend on this.
++        int32_t  use_count;
+     };
+     std::vector<node_properties> node_props;
+ 
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 7c807c33e..565fdfa64 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -577,6 +577,59 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+         return false;
+     }
++#if defined(GGML_USE_HIP)
++    // On RDNA 3.5, small F16/BF16 matmuls of 17..32 columns exceed mul_mat_f's 16-column limit and fall back to
++    // rocBLAS, which is ~2x slower on small weights that fit in cache. Dispatching them in 16-column groups as
++    // channels of mul_mat_f keeps every column bit-equal to the 16-column product while honoring explicit precision
++    // requests (GGML_PREC_UNDEFINED only), capping weight size (ne01 <= 1664, ne00*ne01 <= 16M), and requiring
++    // pair-aligned weights and activations.
++    if (GGML_CUDA_CC_IS_RDNA3_5(cc) && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16) &&
++            src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++            ne11 > 16 && ne11 <= 32 &&
++            ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED &&
++            ne01 <= 1664 && ne00 * ne01 <= 16LL * 1024 * 1024 &&
++            // F16 weights with K a multiple of 4096 hit a 2-channel stride conflict at 32 cols (~1.15x slower than rocBLAS).
++            !(src0->type == GGML_TYPE_F16 && (ne00 % 4096) == 0) &&
++            ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ne2 == 1 && ne3 == 1 &&
++            nb10 == sizeof(float) && nb11 == (size_t) ne10 * sizeof(float) && nb11 % 8 == 0 &&
++            nb0 == sizeof(float) && nb1 == (size_t) ne0 * sizeof(float) &&
++            ne0 == ne01 && ne1 == ne11 &&
++            nb01 % 8 == 0 && ((uintptr_t) src0->data % 4) == 0 && ((uintptr_t) src1->data % 8) == 0 &&
++            ggml_cuda_mmf_can_read(src0, src1) &&
++            ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, 16, /*mul_mat_id =*/ false)) {
++        static const bool disable_bf16_groups = []() {
++            const char * env = getenv("GGML_CUDA_DISABLE_BF16_COL_GROUPS");
++            return env != nullptr && std::atoi(env) != 0;
++        }();
++        if (!disable_bf16_groups) {
++            constexpr int64_t ng = 16;
++            auto make_views = [&](const int64_t col0, const int64_t ngroups, ggml_tensor & s1, ggml_tensor & d) {
++                s1 = *src1;
++                s1.data  = (char *) src1->data + col0 * nb11;
++                s1.ne[1] = ng;
++                s1.ne[2] = ngroups;
++                s1.nb[2] = ng * nb11;
++                s1.nb[3] = ngroups * s1.nb[2];
++                d = *dst;
++                d.data  = (char *) dst->data + col0 * nb1;
++                d.ne[1] = ng;
++                d.ne[2] = ngroups;
++                d.nb[2] = ng * nb1;
++                d.nb[3] = ngroups * d.nb[2];
++            };
++            const int64_t nfull = ne11 / ng;
++            ggml_tensor s1_full, d_full;
++            make_views(0, nfull, s1_full, d_full);
++            ggml_cuda_mul_mat_f(ctx, src0, &s1_full, nullptr, &d_full);
++            if (ne11 % ng != 0) {
++                ggml_tensor s1_tail, d_tail;
++                make_views(ne11 - ng, 1, s1_tail, d_tail);
++                ggml_cuda_mul_mat_f(ctx, src0, &s1_tail, nullptr, &d_tail);
++            }
++            return false;
++        }
++    }
++#endif
+     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 55f8ce2a2..b717bd477 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1958,10 +1958,12 @@ static int2 mmq_few_hip_ncols_range(const ggml_type type, const int cc) {
+         }
+     }
+     switch (type) { // tuned on the Radeon 8060S (gfx1151)
++        case GGML_TYPE_Q8_0:   return make_int2(4, 16);
+         case GGML_TYPE_Q4_K:   return make_int2(3, 16);
+         case GGML_TYPE_Q5_K:   return make_int2(3,  8);
+         case GGML_TYPE_Q6_K:   return make_int2(6, 16);
+         case GGML_TYPE_IQ4_NL: return make_int2(7, 16);
++        case GGML_TYPE_MXFP4:  return make_int2(4, 16);
+         default:               return make_int2(0,  0);
+     }
+ }
+-- 
+2.98.0
+

@@ -1,0 +1,272 @@
+{
+  "csv_path": "/tmp/v2_pp4096.csv",
+  "total_calls": 8671,
+  "total_gpu_ms": 10355.969,
+  "families": [
+    {
+      "family": "dense_gemm_gemv",
+      "calls": 1908,
+      "total_ms": 6173.627,
+      "pct_gpu_time": 59.61,
+      "mean_us": 3235.65
+    },
+    {
+      "family": "moe_act_quant",
+      "calls": 1776,
+      "total_ms": 1074.868,
+      "pct_gpu_time": 10.38,
+      "mean_us": 605.22
+    },
+    {
+      "family": "elementwise_misc",
+      "calls": 2575,
+      "total_ms": 831.379,
+      "pct_gpu_time": 8.03,
+      "mean_us": 322.87
+    },
+    {
+      "family": "gdp_recurrent",
+      "calls": 256,
+      "total_ms": 791.479,
+      "pct_gpu_time": 7.64,
+      "mean_us": 3091.72
+    },
+    {
+      "family": "norms_hc_residual",
+      "calls": 1236,
+      "total_ms": 702.436,
+      "pct_gpu_time": 6.78,
+      "mean_us": 568.31
+    },
+    {
+      "family": "quant_and_copy",
+      "calls": 616,
+      "total_ms": 534.482,
+      "pct_gpu_time": 5.16,
+      "mean_us": 867.66
+    },
+    {
+      "family": "flash_attn",
+      "calls": 64,
+      "total_ms": 175.337,
+      "pct_gpu_time": 1.69,
+      "mean_us": 2739.64
+    },
+    {
+      "family": "moe_mul_mat_id",
+      "calls": 224,
+      "total_ms": 44.199,
+      "pct_gpu_time": 0.43,
+      "mean_us": 197.32
+    },
+    {
+      "family": "lightning_indexer",
+      "calls": 16,
+      "total_ms": 28.161,
+      "pct_gpu_time": 0.27,
+      "mean_us": 1760.04
+    }
+  ],
+  "top_kernels": [
+    {
+      "kernel": "void mul_mat_q<(ggml_type)39, 48, false, (ggml_prec)30, false, false, (mmq_iter_order)0>(char const*, char const*, int const*, int const*, ggml_cuda_mm_id_tile_spec const*, void*, ",
+      "family": "dense_gemm_gemv",
+      "calls": 224,
+      "total_ms": 3551.366,
+      "pct_gpu_time": 34.29,
+      "mean_us": 15854.31
+    },
+    {
+      "kernel": "void mmq_q4k_rdna3_5::mmq_q4k_wide_gfx1151_kernel<false, false>(block_q4_K const*, int const*, float*, int, int, int, int, int, int, int, int, int, long, long, long, long, long, lo",
+      "family": "dense_gemm_gemv",
+      "calls": 1088,
+      "total_ms": 2026.441,
+      "pct_gpu_time": 19.57,
+      "mean_us": 1862.54
+    },
+    {
+      "kernel": "void ggml_cuda_gated_delta_net_mma::gdn_single<float, 16, 32, 1, 64, 3>(ggml_cuda_gdn_mma_args<float>)",
+      "family": "gdp_recurrent",
+      "calls": 128,
+      "total_ms": 614.168,
+      "pct_gpu_time": 5.93,
+      "mean_us": 4798.18
+    },
+    {
+      "kernel": "void quantize_mmq_q8_1<float, (mmq_q8_1_ds_layout)0, false, true>(float const*, int const*, void*, long, long, long, long, long, int, int, int, float, float)",
+      "family": "moe_act_quant",
+      "calls": 112,
+      "total_ms": 452.362,
+      "pct_gpu_time": 4.37,
+      "mean_us": 4038.95
+    },
+    {
+      "kernel": "void concat_cont<unsigned int, 0>(unsigned int const*, unsigned int const*, unsigned int*, long, long, long, long, long, long, long, unsigned long, unsigned long, unsigned long)",
+      "family": "quant_and_copy",
+      "calls": 256,
+      "total_ms": 442.636,
+      "pct_gpu_time": 4.27,
+      "mean_us": 1729.05
+    },
+    {
+      "kernel": "void quantize_mmq_q8_1<float, (mmq_q8_1_ds_layout)1, false, false>(float const*, int const*, void*, long, long, long, long, long, int, int, int, float, float)",
+      "family": "moe_act_quant",
+      "calls": 1072,
+      "total_ms": 397.687,
+      "pct_gpu_time": 3.84,
+      "mean_us": 370.98
+    },
+    {
+      "kernel": "Cijk_Alik_Bljk_SB_MT32x32x8_SN_1LDSB0_AMAS0_BL1_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA1151_IU1_K1_KLA_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFGLC_NLCA1_NLCB1_PGR0_PLR1_SIA1_",
+      "family": "dense_gemm_gemv",
+      "calls": 128,
+      "total_ms": 348.315,
+      "pct_gpu_time": 3.36,
+      "mean_us": 2721.21
+    },
+    {
+      "kernel": "void mm_ids_helper<10, (ggml_type)0>(int const*, int*, int*, ggml_cuda_mm_id_tile_spec*, int, int, int, HIP_vector_type<unsigned int, 3u>, int, int, bool, int, bool, ggml_cuda_floa",
+      "family": "elementwise_misc",
+      "calls": 224,
+      "total_ms": 294.17,
+      "pct_gpu_time": 2.84,
+      "mean_us": 1313.26
+    },
+    {
+      "kernel": "(anonymous namespace)::hc_write_f32_kernel(float const*, float const*, float const*, float const*, float*, long)",
+      "family": "norms_hc_residual",
+      "calls": 288,
+      "total_ms": 286.825,
+      "pct_gpu_time": 2.77,
+      "mean_us": 995.92
+    },
+    {
+      "kernel": "void (anonymous namespace)::hc_read_rms_norm_f32_kernel<true>(float const*, float const*, float const*, float*, int, long, float)",
+      "family": "norms_hc_residual",
+      "calls": 404,
+      "total_ms": 266.266,
+      "pct_gpu_time": 2.57,
+      "mean_us": 659.07
+    },
+    {
+      "kernel": "void mul_mat_q<(ggml_type)8, 128, false, (ggml_prec)30, false, false, (mmq_iter_order)0>(char const*, char const*, int const*, int const*, ggml_cuda_mm_id_tile_spec const*, void*, ",
+      "family": "dense_gemm_gemv",
+      "calls": 208,
+      "total_ms": 198.682,
+      "pct_gpu_time": 1.92,
+      "mean_us": 955.2
+    },
+    {
+      "kernel": "void quantize_mmq_q8_1<float, (mmq_q8_1_ds_layout)0, false, false>(float const*, int const*, void*, long, long, long, long, long, int, int, int, float, float)",
+      "family": "moe_act_quant",
+      "calls": 464,
+      "total_ms": 183.987,
+      "pct_gpu_time": 1.78,
+      "mean_us": 396.52
+    },
+    {
+      "kernel": "void ssm_conv_state<float, 128ul, 4ul>(ggml_cuda_ssm_conv_state<float>, float const*, int, float*, int, int, long)",
+      "family": "gdp_recurrent",
+      "calls": 128,
+      "total_ms": 177.312,
+      "pct_gpu_time": 1.71,
+      "mean_us": 1385.25
+    },
+    {
+      "kernel": "_ZN13gqa16_d256_fa24gqa16_d256_fa_hip_kernelILi8EEEvPKfPKDF16_S4_S4_PKiPK15HIP_vector_typeIjLj2EEPfPS7_IfLj2EEjjjjjmmmmmmmmmmmmf",
+      "family": "flash_attn",
+      "calls": 32,
+      "total_ms": 172.3,
+      "pct_gpu_time": 1.66,
+      "mean_us": 5384.38
+    },
+    {
+      "kernel": "void scale_f32<float>(float const*, float*, float, float, unsigned int, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, uns",
+      "family": "elementwise_misc",
+      "calls": 240,
+      "total_ms": 146.005,
+      "pct_gpu_time": 1.41,
+      "mean_us": 608.35
+    },
+    {
+      "kernel": "void rms_norm_f32<float, 32, 1, true, false, false, true, float, void>(float const*, float*, int, int, int, long, long, long, float, float const*, long, long, long, HIP_vector_type",
+      "family": "norms_hc_residual",
+      "calls": 256,
+      "total_ms": 125.714,
+      "pct_gpu_time": 1.21,
+      "mean_us": 491.07
+    },
+    {
+      "kernel": "void cpy_scalar<&(void cpy_1_scalar<float, float>(char const*, char*))>(char const*, char*, long, long, long, long, long, long, long, long, long, long, long, long, long, long, long",
+      "family": "quant_and_copy",
+      "calls": 128,
+      "total_ms": 81.699,
+      "pct_gpu_time": 0.79,
+      "mean_us": 638.28
+    },
+    {
+      "kernel": "void unary_gated_op_kernel<&(op_silu(float)), float>(float const*, float const*, float*, long, long, long, long)",
+      "family": "elementwise_misc",
+      "calls": 128,
+      "total_ms": 56.614,
+      "pct_gpu_time": 0.55,
+      "mean_us": 442.3
+    },
+    {
+      "kernel": "void unary_op_kernel<&(op_sqr(float)), float>(float const*, float*, int)",
+      "family": "elementwise_misc",
+      "calls": 112,
+      "total_ms": 53.011,
+      "pct_gpu_time": 0.51,
+      "mean_us": 473.31
+    },
+    {
+      "kernel": "void unary_op_kernel<&(op_tanh(float)), float>(float const*, float*, int)",
+      "family": "elementwise_misc",
+      "calls": 112,
+      "total_ms": 51.712,
+      "pct_gpu_time": 0.5,
+      "mean_us": 461.71
+    },
+    {
+      "kernel": "void unary_op_kernel<&(op_relu(float)), float>(float const*, float*, int)",
+      "family": "elementwise_misc",
+      "calls": 112,
+      "total_ms": 49.634,
+      "pct_gpu_time": 0.48,
+      "mean_us": 443.16
+    },
+    {
+      "kernel": "__amd_rocclr_copyBuffer",
+      "family": "elementwise_misc",
+      "calls": 672,
+      "total_ms": 45.729,
+      "pct_gpu_time": 0.44,
+      "mean_us": 68.05
+    },
+    {
+      "kernel": "void k_bin_bcast<&(op_add(float, float)), float, float, float, float const*>(float const*, float const*, float*, unsigned int, unsigned int, unsigned int, HIP_vector_type<unsigned ",
+      "family": "elementwise_misc",
+      "calls": 240,
+      "total_ms": 44.892,
+      "pct_gpu_time": 0.43,
+      "mean_us": 187.05
+    },
+    {
+      "kernel": "void fill_kernel<float>(float*, long, float)",
+      "family": "elementwise_misc",
+      "calls": 128,
+      "total_ms": 42.076,
+      "pct_gpu_time": 0.41,
+      "mean_us": 328.72
+    },
+    {
+      "kernel": "void mul_mat_q<(ggml_type)8, 128, true, (ggml_prec)30, false, false, (mmq_iter_order)0>(char const*, char const*, int const*, int const*, ggml_cuda_mm_id_tile_spec const*, void*, f",
+      "family": "dense_gemm_gemv",
+      "calls": 256,
+      "total_ms": 34.592,
+      "pct_gpu_time": 0.33,
+      "mean_us": 135.13
+    }
+  ]
+}

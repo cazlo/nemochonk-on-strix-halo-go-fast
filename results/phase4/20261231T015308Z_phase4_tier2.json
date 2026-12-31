@@ -1,0 +1,302 @@
+{
+  "timestamp_utc": "20261231T015308Z",
+  "phase": "phase4",
+  "tier": "tier2",
+  "ssh_host": "strix-halo",
+  "container": "localhost/llama-hip-build:e5037f89c946",
+  "model": "$WORK_DIR/models/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+  "git_rev": "2739d655b",
+  "kv_unified": true,
+  "requant_trunk_q4k": false,
+  "pre_snapshot": {
+    "timestamp": 1798681988.786073,
+    "loadavg_1m": 1.93,
+    "loadavg_5m": 2.69,
+    "loadavg_15m": 3.78,
+    "gpu": {
+      "card_device": "/sys/class/drm/card1/device",
+      "gpu_busy_percent": 3,
+      "vram_used_bytes": 402198528,
+      "vram_total_bytes": 536870912,
+      "gtt_used_bytes": 262721536,
+      "gtt_total_bytes": 134217728000,
+      "sclk": "1: 667Mhz *",
+      "mclk": "2: 1000Mhz *",
+      "fclk": "0: 400Mhz",
+      "socclk": "0: 600Mhz",
+      "dpm_level": "auto",
+      "dpm_state": "performance"
+    },
+    "gpu_processes": [
+      {
+        "pid": 2784,
+        "comm": "kwin_wayland",
+        "cmdline": "/usr/bin/kwin_wayland --wayland-fd 7 --socket wayland-1 --xwayland-fd 8 --xwayland-fd 9 --xwayland-display :0 --xwayland-initfd 11 --xwayland-init-display :1 --",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 2813,
+        "comm": "plasmashell",
+        "cmdline": "/usr/bin/plasmashell --no-respawn",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 2940,
+        "comm": "Xwayland",
+        "cmdline": "/usr/bin/Xwayland :0 -auth /run/user/1000/xauth_obFNdJ -listenfd 8 -listenfd 9 -displayfd 103 -wm 105 -initfd 11 -rootless",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      }
+    ],
+    "kfd_process_count": 0
+  },
+  "passed": true,
+  "results": {
+    "tier2": {
+      "tier": "tier2_speed_and_roofline",
+      "repeats": 3,
+      "prefill": {
+        "pp4096": {
+          "stats_tok_s": {
+            "n": 3,
+            "values": [
+              911.5358,
+              914.991,
+              923.9464
+            ],
+            "median": 914.991,
+            "iqr": 12.4106,
+            "min": 911.5358,
+            "max": 923.9464,
+            "spread_pct": 1.36,
+            "high_variance": false
+          },
+          "runs": [
+            {
+              "repeat": 1,
+              "tok_s": 911.53581,
+              "returncode": 0,
+              "elapsed_sec": 23.889,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_CONCURRENT_KFD(2)"
+              ]
+            },
+            {
+              "repeat": 2,
+              "tok_s": 914.990999,
+              "returncode": 0,
+              "elapsed_sec": 25.03,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(67%)",
+                "NOISY_PRE_KFD_PROCS(1)",
+                "NOISY_CONCURRENT_KFD(2)"
+              ]
+            },
+            {
+              "repeat": 3,
+              "tok_s": 923.946442,
+              "returncode": 0,
+              "elapsed_sec": 25.56,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(19%)"
+              ]
+            }
+          ]
+        },
+        "pp16384": {
+          "stats_tok_s": {
+            "n": 3,
+            "values": [
+              891.5791,
+              420.2618,
+              920.5002
+            ],
+            "median": 891.5791,
+            "iqr": 500.2383,
+            "min": 420.2618,
+            "max": 920.5002,
+            "spread_pct": 56.11,
+            "high_variance": true
+          },
+          "runs": [
+            {
+              "repeat": 1,
+              "tok_s": 891.579094,
+              "returncode": 0,
+              "elapsed_sec": 54.501,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(25%)",
+                "NOISY_CONCURRENT_KFD(2)"
+              ]
+            },
+            {
+              "repeat": 2,
+              "tok_s": 420.261813,
+              "returncode": 0,
+              "elapsed_sec": 104.484,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(41%)",
+                "NOISY_PRE_KFD_PROCS(1)",
+                "NOISY_CONCURRENT_KFD(2)"
+              ]
+            },
+            {
+              "repeat": 3,
+              "tok_s": 920.500156,
+              "returncode": 0,
+              "elapsed_sec": 68.764,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(29%)",
+                "NOISY_PRE_KFD_PROCS(1)",
+                "NOISY_CONCURRENT_KFD(2)"
+              ]
+            }
+          ]
+        },
+        "pp32768": {
+          "stats_tok_s": {
+            "n": 3,
+            "values": [
+              801.6608,
+              432.3471,
+              660.8261
+            ],
+            "median": 660.8261,
+            "iqr": 369.3138,
+            "min": 432.3471,
+            "max": 801.6608,
+            "spread_pct": 55.89,
+            "high_variance": true
+          },
+          "runs": [
+            {
+              "repeat": 1,
+              "tok_s": 801.660839,
+              "returncode": 0,
+              "elapsed_sec": 107.82,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(30%)",
+                "NOISY_CONCURRENT_KFD(2)"
+              ]
+            },
+            {
+              "repeat": 2,
+              "tok_s": 432.347067,
+              "returncode": 0,
+              "elapsed_sec": 193.191,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(48%)",
+                "NOISY_PRE_KFD_PROCS(1)",
+                "NOISY_CONCURRENT_KFD(2)"
+              ]
+            },
+            {
+              "repeat": 3,
+              "tok_s": 660.826058,
+              "returncode": 0,
+              "elapsed_sec": 152.583,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(100%)",
+                "NOISY_PRE_KFD_PROCS(1)",
+                "NOISY_CONCURRENT_KFD(2)"
+              ]
+            }
+          ]
+        }
+      },
+      "decode": {
+        "tg256_ar": {
+          "stats_tok_s": {
+            "n": 0,
+            "median": null,
+            "iqr": null,
+            "min": null,
+            "max": null,
+            "spread_pct": null
+          },
+          "runs": [
+            {
+              "repeat": 1,
+              "tok_s": null,
+              "returncode": 139,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(27%)"
+              ]
+            },
+            {
+              "repeat": 2,
+              "tok_s": null,
+              "returncode": 139,
+              "noise_status": "CLEAN",
+              "noise_flags": []
+            },
+            {
+              "repeat": 3,
+              "tok_s": null,
+              "returncode": 139,
+              "noise_status": "CLEAN",
+              "noise_flags": []
+            }
+          ]
+        },
+        "tg256_mtp3": {
+          "stats_tok_s": {
+            "n": 0,
+            "median": null,
+            "iqr": null,
+            "min": null,
+            "max": null,
+            "spread_pct": null
+          },
+          "runs": [
+            {
+              "repeat": 1,
+              "tok_s": null,
+              "returncode": 127,
+              "noise_status": "CLEAN",
+              "noise_flags": []
+            },
+            {
+              "repeat": 2,
+              "tok_s": null,
+              "returncode": 127,
+              "noise_status": "CLEAN",
+              "noise_flags": []
+            },
+            {
+              "repeat": 3,
+              "tok_s": null,
+              "returncode": 127,
+              "noise_status": "CLEAN",
+              "noise_flags": []
+            }
+          ]
+        }
+      },
+      "rocprofv3": {
+        "returncode": 139,
+        "prof_dir": "/tmp/rocprof_phase4_1798681968",
+        "elapsed_sec": 18.854,
+        "noise_status": "CLEAN"
+      }
+    }
+  }
+}

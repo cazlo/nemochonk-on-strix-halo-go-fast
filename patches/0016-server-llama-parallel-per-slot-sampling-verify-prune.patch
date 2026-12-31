@@ -1,0 +1,524 @@
+From 56ee60c5faa607b2bd1b7fb8cfd7885e3143b3af Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:20:58 -0800
+Subject: [PATCH 16/19] server,llama: parallel per-slot sampling/verify, pruned
+ post-verify MTP process, 1024 KV pad bucket
+
+---
+ common/speculative.cpp          | 117 ++++++++++++++++
+ common/speculative.h            |   8 ++
+ src/llama-kv-cache.cpp          |  12 +-
+ tools/server/server-context.cpp | 235 ++++++++++++++++++++++++++++----
+ 4 files changed, 341 insertions(+), 31 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 1a39ec105..c55b9e0ac 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -210,6 +210,15 @@ struct common_speculative_impl {
+ 
+     virtual bool process(const common_batch & batch) = 0;
+ 
++    virtual bool can_defer_process() const {
++        return false;
++    }
++
++    virtual bool process_verified(const common_batch & batch, const std::vector<int32_t> & accepted_per_seq) {
++        GGML_UNUSED(accepted_per_seq);
++        return process(batch);
++    }
++
+     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
+ 
+     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+@@ -2364,6 +2373,93 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         return true;
+     }
+ 
++    bool can_defer_process() const override {
++        return !is_mem_shared && !chain_heads && n_mtp_layers == 1;
++    }
++
++    bool process_verified(const common_batch & batch_in, const std::vector<int32_t> & accepted_per_seq) override {
++        if (!can_defer_process()) {
++            return process(batch_in);
++        }
++
++        auto & ctx_tgt = params.ctx_tgt;
++        auto & ctx_dft = params.ctx_dft;
++
++        const int32_t n_tokens = batch_in.size();
++        if (n_tokens == 0) {
++            return true;
++        }
++
++        std::vector<int32_t> i_batch_beg(n_seq, -1);
++        std::vector<int32_t> i_batch_end(n_seq, -1);
++        for (int32_t k = 0; k < n_tokens; ++k) {
++            const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
++            if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++                continue;
++            }
++            if (i_batch_beg[seq_id] < 0) {
++                i_batch_beg[seq_id] = k;
++            }
++            i_batch_end[seq_id] = k;
++        }
++
++        const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
++        const size_t row_bytes = (size_t) n_embd * sizeof(float);
++
++        batch.clear();
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            if (i_batch_beg[seq_id] < 0) {
++                continue;
++            }
++            if (seq_id >= (llama_seq_id) accepted_per_seq.size() || accepted_per_seq[seq_id] < 0) {
++                continue;
++            }
++            const int32_t beg = i_batch_beg[seq_id];
++            const int32_t end = i_batch_end[seq_id];
++            const int32_t n_rows = end - beg + 1;
++            const int32_t n_acc = std::min<int32_t>(accepted_per_seq[seq_id], n_rows - 1);
++
++            // pos0 (k == beg) was already evaluated by draft_0 with identical (id_last, pending_h);
++            // only evaluate accepted draft positions k = beg + 1 .. beg + n_acc in ctx_dft.
++            for (int32_t k = beg + 1; k <= beg + n_acc; ++k) {
++                const auto & t = batch_in.tokens[k];
++                int32_t idx;
++                if (t.id != LLAMA_TOKEN_NULL) {
++                    idx = batch.add(t.id, t.pos[0], seq_id, false);
++                } else if (t.source) {
++                    idx = batch.add_embd(*t.source, t.source_row, t.embd.n_embd, t.pos.data(), seq_id, false);
++                } else {
++                    idx = batch.add_embd(t.embd, t.pos.data(), seq_id, false);
++                }
++
++                if (dev_rows) {
++                    batch.set_embd_state_row(idx, k - 1);
++                } else {
++                    batch.set_embd_state(idx, { h_tgt + (size_t) (k - 1) * n_embd, 1, (size_t) n_embd });
++                }
++            }
++
++            // Update pending_h[seq_id] directly to the target hidden state of the last accepted token.
++            verify_h_rows[seq_id] = 0;
++            if (dev_rows) {
++                llama_get_embeddings_nextn_rows(ctx_tgt, beg + n_acc, 1, pending_h[seq_id].data());
++            } else {
++                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, beg + n_acc);
++                std::memcpy(pending_h[seq_id].data(), h, row_bytes);
++            }
++        }
++
++        if (batch.size() > 0) {
++            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++            if (rc != 0) {
++                SPC_ERR("llama_process(ctx_dft) verified failed rc=%d\n", (int) rc);
++                return false;
++            }
++        }
++
++        return true;
++    }
++
+     void draft(common_speculative_draft_params_vec & dparams) override {
+         auto & ctx_dft = params.ctx_dft;
+ 
+@@ -3708,6 +3804,27 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
+     return result;
+ }
+ 
++bool common_speculative_can_defer_process(const common_speculative * spec) {
++    if (spec == nullptr || spec->impls.size() != 1) {
++        return false;
++    }
++    return spec->impls[0]->can_defer_process();
++}
++
++bool common_speculative_process_verified(common_speculative * spec, const common_batch & batch, const std::vector<int32_t> & accepted_per_seq) {
++    bool result = true;
++
++    if (spec == nullptr) {
++        return result;
++    }
++
++    for (auto & impl : spec->impls) {
++        result = result && impl->process_verified(batch, accepted_per_seq);
++    }
++
++    return result;
++}
++
+ void common_speculative_draft(common_speculative * spec) {
+     if (spec == nullptr) {
+         return;
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f35..e05d4c972 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -89,6 +89,14 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+ // process the batch and update the internal state of the speculative context
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+ 
++// returns true if the speculative context supports deferring process() until after target verification
++// so rejected draft tokens and already-evaluated pos0 tokens are not re-evaluated in ctx_dft
++bool common_speculative_can_defer_process(const common_speculative * spec);
++
++// pruned post-verification process(): accepted_per_seq[seq_id] is the number of accepted draft tokens
++// (>= 0) for each sequence in batch (or -1 to fall back to full sequence processing)
++bool common_speculative_process_verified(common_speculative * spec, const common_batch & batch, const std::vector<int32_t> & accepted_per_seq);
++
+ // generate drafts for the sequences specified with `common_speculative_get_draft_params`
+ void common_speculative_draft(common_speculative * spec);
+ 
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index faa80fd23..a3c75281e 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1453,7 +1453,17 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+ 
+     // pad the n_kv value so that the graph remains constant across batches and can be reused
+     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
+-    const uint32_t n_pad = 256;
++    // Coarsen KV padding buckets on NemoChonk (default 1024, overridable via LLAMA_KV_PAD_BUCKET)
++    // to avoid invalidating HIP graphs every ~9 multi-slot MTP rounds at 256-cell boundaries.
++    static const uint32_t env_pad = []() -> uint32_t {
++        const char * env = getenv("LLAMA_KV_PAD_BUCKET");
++        if (!env || !*env) {
++            return 0;
++        }
++        const int v = atoi(env);
++        return (v >= 256 && (v & (v - 1)) == 0) ? (uint32_t) v : 0;
++    }();
++    const uint32_t n_pad = env_pad ? env_pad : (model.arch == LLM_ARCH_NEMOCHONK ? 1024u : 256u);
+ 
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+         const auto & cells = v_cells[sinfo.strm[s]];
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 3af55391d..29b6cf095 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -378,6 +378,7 @@ struct server_slot {
+     std::vector<int32_t> spec_i_batch;
+     common_prompt_checkpoint spec_ckpt;
+     bool spec_is_replay = false;
++    bool spec_kept_pos0 = false;
+     std::mt19937 spec_synth_rng;
+ 
+     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
+@@ -528,6 +529,7 @@ struct server_slot {
+         SLT_DBG(*this, "%s", "\n");
+ 
+         spec_is_replay = false;
++        spec_kept_pos0 = false;
+ 
+         last_nl_pos    = 0;
+         generated      = {};
+@@ -1198,6 +1200,7 @@ private:
+     bool share_prompt_exact = false;
+ 
+     common_speculative_ptr spec;
++    bool defer_spec_process = false;
+ 
+     bool add_bos_token = true;
+ 
+@@ -4325,7 +4328,15 @@ private:
+                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                 }
+ 
+-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
++                // For standalone single-head MTP drafters without draft checkpoints, draft_0 already
++                // evaluated pos0 = ckpt.pos_max + 1 with identical (id_last, pending_h); keep pos0
++                // so post-verification process_verified() only evaluates accepted draft tokens.
++                const bool keep_pos0 = !use_ckpt_dft && !draft.empty() && !slot.spec_is_replay &&
++                    spec && common_speculative_can_defer_process(spec.get()) &&
++                    common_speculative_get_synth_probs(spec.get()).empty();
++                slot.spec_kept_pos0 = keep_pos0;
++                const llama_pos rm_from = keep_pos0 ? (ckpt.pos_max + 2) : (ckpt.pos_max + 1);
++                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, rm_from, -1)) {
+                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
+                 }
+             }
+@@ -5244,20 +5255,59 @@ private:
+             metrics_post_decode(off, batch.view.size(), has_output);
+         }
+ 
+-        // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
+-        //       for now, always re-evaluate for simplicity
+-        //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
++        // Defer common_speculative_process() until after post_decode() verification when every
++        // active slot in this batch is a pure speculative verify slot with kept pos0 and partial
++        // rollback support (so ctx_dft skips pos0 and all rejected draft tokens).
++        defer_spec_process = false;
+         if (spec) {
+-            bool ok = true;
+-            queue_tasks.yield_to_queue([&]() {
+-                ok = common_speculative_process(spec.get(), batch.view);
+-            });
++            bool can_defer = common_speculative_can_defer_process(spec.get()) &&
++                common_speculative_get_synth_probs(spec.get()).empty() &&
++                ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
++                ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
++                off == 0 && batch.view.size() == batch.size();
++            if (can_defer) {
++                int n_spec_slots = 0;
++                for (const auto & slot : slots) {
++                    if (!slot.is_processing()) {
++                        continue;
++                    }
++                    if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate() &&
++                            !slot.spec_draft.empty() && !slot.spec_i_batch.empty() &&
++                            slot.spec_kept_pos0 && !slot.spec_is_replay &&
++                            !(ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && slot.spec_draft.size() > llama_n_rs_seq(ctx_tgt))) {
++                        n_spec_slots++;
++                    } else if (slot.i_batch >= 0 || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
++                        can_defer = false;
++                        break;
++                    }
++                }
++                if (n_spec_slots == 0) {
++                    can_defer = false;
++                }
++            }
+ 
+-            if (!ok) {
+-                SRV_ERR("%s", "failed to process speculative batch\n");
++            if (can_defer) {
++                defer_spec_process = true;
++            } else {
++                if (ctx_dft) {
++                    for (auto & slot : slots) {
++                        if (slot.spec_kept_pos0) {
++                            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, slot.spec_ckpt.pos_max + 1, -1);
++                            slot.spec_kept_pos0 = false;
++                        }
++                    }
++                }
++                bool ok = true;
++                queue_tasks.yield_to_queue([&]() {
++                    ok = common_speculative_process(spec.get(), batch.view);
++                });
+ 
+-                // TODO: handle error
+-                throw std::runtime_error("failed to process speculative batch");
++                if (!ok) {
++                    SRV_ERR("%s", "failed to process speculative batch\n");
++
++                    // TODO: handle error
++                    throw std::runtime_error("failed to process speculative batch");
++                }
+             }
+         }
+ 
+@@ -5310,6 +5360,45 @@ private:
+                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
+         };
+ 
++        // Parallelize per-slot AR sampling across CPU cores when >= 2 slots sample in this sub-batch.
++        std::vector<llama_token> pre_sampled_ar(slots.size(), LLAMA_TOKEN_NULL);
++        {
++            std::vector<std::pair<size_t, int>> ar_jobs;
++            for (size_t si = 0; si < slots.size(); ++si) {
++                auto & slot = slots[si];
++                if (!is_inside_view(slot.i_batch)) {
++                    continue;
++                }
++                const bool is_gen = (slot.state == SLOT_STATE_GENERATING) ||
++                    (slot.state == SLOT_STATE_DONE_PROMPT && slot.task && slot.task->need_sampling());
++                if (!is_gen || (slot.can_speculate() && !slot.spec_draft.empty())) {
++                    continue;
++                }
++                ar_jobs.emplace_back(si, slot.i_batch - off);
++            }
++            if (ar_jobs.size() >= 2) {
++                scoped_timer timer(t_sampl, n_sampl);
++                llama_synchronize(ctx_tgt);
++                const size_t n_threads = std::min<size_t>(
++                    ar_jobs.size(),
++                    std::max<size_t>(1, std::min<unsigned>(std::thread::hardware_concurrency(), 16)));
++                std::vector<std::thread> workers;
++                workers.reserve(n_threads);
++                for (size_t tid = 0; tid < n_threads; ++tid) {
++                    workers.emplace_back([&, tid]() {
++                        for (size_t j = tid; j < ar_jobs.size(); j += n_threads) {
++                            const size_t si = ar_jobs[j].first;
++                            const int tok_idx = ar_jobs[j].second;
++                            pre_sampled_ar[si] = common_sampler_sample(slots[si].smpl.get(), slots[si].ctx_tgt, tok_idx);
++                        }
++                    });
++                }
++                for (auto & w : workers) {
++                    w.join();
++                }
++            }
++        }
++
+         iterate(slots, [&](server_slot & slot) {
+             // optionally send prompt processing progress
+             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
+@@ -5366,7 +5455,9 @@ private:
+             const int tok_idx = slot.i_batch - off;
+ 
+             llama_token id;
+-            {
++            if (pre_sampled_ar[slot.id] != LLAMA_TOKEN_NULL) {
++                id = pre_sampled_ar[slot.id];
++            } else {
+                 scoped_timer timer(t_sampl, n_sampl);
+                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+             }
+@@ -5409,6 +5500,61 @@ private:
+             slot.print_timings_tg();
+         });
+ 
++        // Parallelize per-slot speculative verification (262K-vocab min_p + probabilistic rejection)
++        // across CPU cores when >= 2 slots are verifying in parallel.
++        struct spec_verify_pre {
++            bool done = false;
++            common_sampler_ptr smpl_save;
++            std::vector<llama_token> accepted;
++        };
++        std::vector<spec_verify_pre> pre_verified(slots.size());
++        {
++            const auto & synth_probs = spec ? common_speculative_get_synth_probs(spec.get()) : std::vector<double>{};
++            std::vector<size_t> spec_jobs;
++            if (synth_probs.empty()) {
++                for (size_t si = 0; si < slots.size(); ++si) {
++                    const auto & slot = slots[si];
++                    if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate() &&
++                            !slot.spec_draft.empty() && !slot.spec_i_batch.empty() && !slot.spec_is_replay) {
++                        spec_jobs.push_back(si);
++                    }
++                }
++            }
++            if (spec_jobs.size() >= 2) {
++                scoped_timer timer(t_sampl, n_sampl);
++                llama_synchronize(ctx_tgt);
++                const size_t n_threads = std::min<size_t>(
++                    spec_jobs.size(),
++                    std::max<size_t>(1, std::min<unsigned>(std::thread::hardware_concurrency(), 16)));
++                std::vector<std::thread> workers;
++                workers.reserve(n_threads);
++                for (size_t tid = 0; tid < n_threads; ++tid) {
++                    workers.emplace_back([&, tid]() {
++                        for (size_t j = tid; j < spec_jobs.size(); j += n_threads) {
++                            const size_t si = spec_jobs[j];
++                            auto & slot = slots[si];
++                            auto & out = pre_verified[si];
++                            out.smpl_save.reset(common_sampler_clone(slot.smpl.get()));
++                            const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
++                            if (use_rejection) {
++                                out.accepted = common_sampler_sample_and_accept_n_rejection(
++                                    slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, slot.spec_draft_q);
++                            } else {
++                                out.accepted = common_sampler_sample_and_accept_n(
++                                    slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
++                            }
++                            out.done = true;
++                        }
++                    });
++                }
++                for (auto & w : workers) {
++                    w.join();
++                }
++            }
++        }
++
++        std::vector<int32_t> deferred_accepted(slots.size(), -1);
++
+         // speculative decoding - main model sample and accept
+         iterate(slots, [&](server_slot & slot) {
+             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
+@@ -5426,27 +5572,34 @@ private:
+ 
+             // verify and try to accept the draft
+             {
+-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
++                common_sampler_ptr smpl_save;
++                std::vector<llama_token> accepted;
+ 
+                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+-                const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
+-
+-                // drafters that fill no distribution fall back here
+-                const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+ 
+-                std::vector<llama_token> accepted;
+-                if (!synth_probs.empty()) {
+-                    // synthetic acceptance replaces verification entirely, so it comes first
+-                    accepted = server_sample_and_accept_synth(
+-                            slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
+-                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
+-                } else if (slot.spec_is_replay) {
+-                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+-                } else if (use_rejection) {
+-                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
++                if (pre_verified[slot.id].done) {
++                    smpl_save = std::move(pre_verified[slot.id].smpl_save);
++                    accepted  = std::move(pre_verified[slot.id].accepted);
+                 } else {
+-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
++                    smpl_save.reset(common_sampler_clone(slot.smpl.get()));
++                    const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
++
++                    // drafters that fill no distribution fall back here
++                    const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
++
++                    if (!synth_probs.empty()) {
++                        // synthetic acceptance replaces verification entirely, so it comes first
++                        accepted = server_sample_and_accept_synth(
++                                slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
++                                synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
++                    } else if (slot.spec_is_replay) {
++                        accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
++                    } else if (use_rejection) {
++                        accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
++                    } else {
++                        accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
++                    }
+                 }
+ 
+                 GGML_ASSERT(accepted.size() >= 1);
+@@ -5492,7 +5645,11 @@ private:
+                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                 }
+ 
+-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
++                if (defer_spec_process) {
++                    deferred_accepted[slot.id] = (int32_t) (accepted.size() - 1);
++                } else {
++                    common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
++                }
+ 
+                 slot.spec_draft = std::move(accepted);
+             }
+@@ -5555,6 +5712,24 @@ private:
+ 
+             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
+         });
++
++        if (defer_spec_process && spec) {
++            defer_spec_process = false;
++            for (auto & slot : slots) {
++                slot.spec_kept_pos0 = false;
++                if (!slot.is_processing()) {
++                    deferred_accepted[slot.id] = -1;
++                }
++            }
++            bool ok = true;
++            queue_tasks.yield_to_queue([&]() {
++                ok = common_speculative_process_verified(spec.get(), batch.view, deferred_accepted);
++            });
++            if (!ok) {
++                SRV_ERR("%s", "failed to process verified speculative batch\n");
++                throw std::runtime_error("failed to process verified speculative batch");
++            }
++        }
+     }
+ 
+     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
+-- 
+2.98.0
+

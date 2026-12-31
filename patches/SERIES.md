@@ -1,0 +1,52 @@
+# NemoChonk on Strix Halo (`gfx1151`) Patch Series
+
+- **Upstream Base**: `ggml-org/llama.cpp` `master` @ `4a1463166` (tag `b13844`)
+- **Integrated Phase 1–4**: `0f8db55e5` (tag `nemochonk-p4`)
+- **Prefill-Boost v2**: `8fc4b357c` (tag `nemochonk-prefill-boost-v2`)
+- **High-Concurrency**: `56ee60c5f` (tag `nemochonk-high-concurrency`)
+- **Final Release Head**: `prefill-boost` @ `bdede3001` (tag `nemochonk-v3-final`)
+- **Target Architecture**: AMD RDNA 3.5 (`-DGGML_HIP=ON -DGPU_TARGETS=gfx1151`)
+
+## Patch Manifest (19 Patches)
+
+| # | Milestone | Tag | Commit | Diffstat | Patch File | Summary |
+|---|---|---|---|---|---|---|
+| 0001 | Phase 1 | — | `74ccebfb5` | 5 files, +70/-2 | `0001-hip-graph-use_counts-RDNA3.5-bf16-groups-mmq-few-Q8_.patch` | HIP graph node `use_counts` fix, RDNA 3.5 17..32-col F16/BF16 `mmf` groups, `mmq-few` Q8_0/MXFP4 ranges, disable RDNA WMMA FA `stream-k` by default (`GGML_HIP_FA_STREAM_K=1` opt-in) |
+| 0002 | Phase 1 | — | `0c824aee8` | 1 file, +32/-4 | `0002-models-support-d2t-draft-vocabulary-trim-for-NemoCho.patch` | Support `d2t` draft-vocabulary trim for NemoChonk MTP (PR #35744) |
+| 0003 | Phase 1 | — | `976603594` | 8 files, +151/-0 | `0003-llama-add-requant-trunk-q4k-startup-on-load-trunk-re.patch` | Startup on-load trunk re-quantizer (`--requant-trunk-q4k`): converts eligible 2D trunk weights to `Q4_K` while preserving `MXFP4` experts, embeddings, `output.weight`, `attn_output`, norms, routers, and indexer |
+| 0004 | Phase 1 | `nemochonk-p1` | `c0b0cb50f` | 11 files, +187/-23 | `0004-server-llama-equalize-multi-slot-MTP-drafts-batch-sh.patch` | Multi-slot MTP draft-length equalization on recurrent/hybrid models, shared backend top-k batching, and `hybrid-rs-move` retry |
+| 0005 | Phase 2 | `nemochonk-p2` | `d2db7c2fa` | 13 files, +637/-209 | `0005-hip-Phase-2-fused-3-step-128x64-GDP-decode-and-BF16-.patch` | Rectangular `128x64` GDP state (halving `n_embd_s()`), fused 3-step `128x64` GDP decode kernel (`VGPRs=101`, 0 spills, 12 waves/SIMD), and BF16 WMMA chunked WY prefill (`VGPRs=212`, 0 spills, 7 waves/SIMD, `H=24`, `n_tokens>=48`) |
+| 0006 | Phase 3 | `nemochonk-p3` | `90735992e` | 12 files, +1927/-0 | `0006-hip-gfx1151-zero-spill-D-256-GQA16-WMMA-sparse-MQA-F.patch` | Zero-spill `D=256` GQA16 WMMA Sparse-MQA FlashAttention (`VGPRs=178`, 0 spills, 8 waves/SIMD, dense/sparse mask skip + indirect `kv_rows`), 4x128 FP8/F16 Lightning Indexer, and single-kernel 3-pass LDS radix `top-2048` |
+| 0007 | Phase 4 | — | `b6b18ebbb` | 10 files, +1482/-4 | `0007-hip-Phase-4-NemoChonk-MXFP4-MoE-v_perm_b32-LUT-3-str.patch` | Register `v_perm_b32` MXFP4 LUT -> `sdot4`, 8-wave32/block latent-768 MXFP4 MoE + 7-op fused `w1 -> clamped_relu2(16*tanh(x/16)) -> LDS Q8_1 -> w2`, 3-stream `hc_read+RMSNorm` & `hc_write` fusion, and dual-stream Shortcut MoE overlap (`GGML_CUDA_SHORTCUT_MOE_OVERLAP=1`) |
+| 0008 | Phase 4 fix | — | `2739d655b` | 1 file, +1/-1 | `0008-nemochonk-use-ggml_cont_4d-for-non-contiguous-value-.patch` | Use `ggml_cont_4d` for non-contiguous `value` view in `build_gdp` |
+| 0009 | Phase 4 fix | `nemochonk-p4` | `0f8db55e5` | 1 file, +23/-1 | `0009-hip-prevent-ggml_cuda_try_fuse-from-crossing-concurr.patch` | Prevent `ggml_cuda_try_fuse` from crossing `concurrent_event->join_node` / stream boundary during Shortcut MoE overlap |
+| 0010 | Prefill-Boost v1 | `nemochonk-prefill-boost` | `d5e7015d6` | 10 files, +1780/-17 | `0010-hip-gfx1151-prefill-boost-MXFP4-v_perm_b32-MMQ-Q4_K-.patch` | Inline `v_perm_b32` MXFP4 LUT in `mmq-load-tiles.cuh`, wide `BM=128xBN=64xBK=64` Q4_K WMMA prefill (`mmq-q4k-rdna3-5.cu`), `[blk_min, blk_max)` KV bounds in GQA16-D256, and opt-in `LLAMA_IU4_PREFILL=1` (default `0`) FWHT-256 `v_wmma_i32_16x16x16_iu4` Q8_0/Q4_K prefill GEMM |
+| 0011 | Prefill-Boost v2 | — | `88ec8537d` | 13 files, +301/-13 | `0011-nemochonk-fuse-f-4096-MoE-HC_WRITE-prefill-clamped_r.patch` | Enable 100% `HC_WRITE` fusion (`nemochonk.cpp`), fuse prefill `clamped_relu2 + quantize_mmq_q8_1` (`softcap=0`, `relu_sqr=0`), bump `fattn-gqa16-d256` `max_R` to `4096` (`-ub 2048` 100% firing), and fuse `f=4096` MoE activation |
+| 0012 | Prefill-Boost v2 | — | `4f706b6fd` | 2 files, +42/-2 | `0012-llama-bench-wire-requant-trunk-q4k-in-llama-bench-an.patch` | Wire `--requant-trunk-q4k` into `llama-bench` and allow Q4_K `output.weight` on non-`d2t` MTP sidecars (saving `1.22 GB/step` on MTP-3 with 0 target PPL impact) |
+| 0013 | Prefill-Boost v2 | — | `bdf783ab4` | 1 file, +74/-62 | `0013-nemochonk-all-CU-2-kernel-fused-MoE-decode-up-act-Q8.patch` | Refactor fused MoE decode into all-CU 2-kernel path (`up+act+Q8_1 -> down`) |
+| 0014 | Prefill-Boost v2 | `nemochonk-prefill-boost-v2` | `8fc4b357c` | 1 file, +4/-2 | `0014-nemochonk-route-f-4096-decode-MoE-through-coalesced-.patch` | Route `f > 512` (`f=4096`) decode MoE through coalesced `v_perm_b32` MMVQ + fused `clamped_relu2_f32` (+7.7 tok/s vs strided custom kernel) |
+| 0015 | High-Concurrency | — | `18ef0edbe` | 5 files, +325/-4 | `0015-hip-gfx1151-extend-mmq-few-Q4_K-to-M-48-and-add-narr.patch` | Streaming sub-block `mul_mat_q_few_hip_multi<Q4_K, 2/3>` for `M = 17..48` (`VGPRs=95/111, 0 spills, 16/12 waves/SIMD`) + coalesced `float4` `mul_mat_f32_narrow_rdna35_kernel<16/32>` for `F32` narrow `M = 9..64` (`ffn_gate_inp [3072,512]`, `VGPRs=92/110, 0 spills, 16/12 waves/SIMD`) |
+| 0016 | High-Concurrency | `nemochonk-high-concurrency` | `56ee60c5f` | 4 files, +341/-31 | `0016-server-llama-parallel-per-slot-sampling-verify-prune.patch` | Parallel per-slot AR sampling & speculative verify across up to 16 CPU threads, pruned post-verify MTP `process_verified()`, and `1024`-token NemoChonk KV pad buckets (`LLAMA_KV_PAD_BUCKET`, 4x fewer HIP graph invalidations) |
+| 0017 | v3-final | `nemochonk-v3-kernels` | `14bea805b` | 6 files, +282/-12 | `0017-hip-gfx1151-grouped-small-M-MXFP4-MUL_MAT_ID-M-9.64-.patch` | Grouped small-M MXFP4 `MUL_MAT_ID` + fused `hc_read_rms_norm_f32_kernel<true, true>` `Q8_1` scratch output |
+| 0018 | v3-final | — | `9c927e32e` | 9 files, +70/-8 | `0018-llama-bench-add-opt-in-requant-head-q6k-on-load-Q6_K.patch` | Opt-in `--requant-head-q6k` on-load `Q6_K` LM head re-quantizer (`+1.9 tok/s` AR decode -> `49.8 tok/s`) |
+| 0019 | v3-final | `nemochonk-v3-final` | `bdede3001` | 2 files, +20/-4 | `0019-hip-gfx1151-keep_until_join-dual-stream-src-lifetime.patch` | Defensive `keep_until_join` dual-stream `src`/`view_src` lifetime hardening in `ggml_cuda_optimize_shortcut_moe_overlap` + gate grouped MXFP4 to `M <= 16` (restoring `M = 24..48` `-np 12` MTP-2 to `159.7 agg wall / 176.3 agg decode tok/s`) |
+
+## Applying the Series
+
+Verified with sequential `git am` on a clean `4a1463166` checkout (`PATCH_SERIES_GIT_AM_CHECK=OK`, `TREE_IDENTICAL_TO_BDEDE3001=OK`).
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp.git llama.cpp
+cd llama.cpp
+git checkout 4a1463166
+git am /path/to/nemochonk-on-strix-halo-go-fast/patches/*.patch
+```
+
+To apply up to a specific milestone:
+- **Phase 1 (`nemochonk-p1`, `c0b0cb50f`)**: `git am patches/000[1-4]-*.patch`
+- **Phase 2 (`nemochonk-p2`, `d2db7c2fa`)**: `git am patches/000[1-5]-*.patch`
+- **Phase 3 (`nemochonk-p3`, `90735992e`)**: `git am patches/000[1-6]-*.patch`
+- **Integrated Phase 1–4 (`nemochonk-p4`, `0f8db55e5`)**: `git am patches/000[1-9]-*.patch`
+- **Prefill-Boost v2 (`nemochonk-prefill-boost-v2`, `8fc4b357c`)**: `git am patches/000[1-9]-*.patch patches/001[0-4]-*.patch`
+- **High-Concurrency (`nemochonk-high-concurrency`, `56ee60c5f`)**: `git am patches/000[1-9]-*.patch patches/001[0-6]-*.patch`
+- **Full `v3-final` Stack (`nemochonk-v3-final`, `bdede3001`)**: `git am patches/*.patch`

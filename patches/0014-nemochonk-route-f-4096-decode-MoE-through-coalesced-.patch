@@ -1,0 +1,31 @@
+From 8fc4b357ce0b7115af9de70c3541c9e9f5a2dca6 Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 19:26:57 -0800
+Subject: [PATCH 14/19] nemochonk: route f=4096 decode MoE through coalesced
+ v_perm_b32 MMVQ + fused clamped_relu2_f32
+
+---
+ ggml/src/ggml-cuda/fusion.cu | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 76ed9df02..01c289925 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2372,9 +2372,11 @@ static bool ggml_cuda_match_nemochonk_moe(const ggml_cgraph * cgraph, int i, int
+     if (latent->ne[1] != 1 || latent->ne[3] != 1 || up_exps->ne[3] != 1 || down_exps->ne[3] != 1) {
+         return false;
+     }
+-    // Decode / small batch (ne2 <= 8), latent K <= 4096 (e.g. 768), intermediate f <= 4096.
++    // Decode / small batch (ne2 <= 8), latent K <= 4096 (e.g. 768), intermediate f <= 512.
++    // For larger f (e.g. NemoChonk f=4096), coalesced ggml_cuda_mmvq_kernel<MXFP4> (with v_perm_b32 LUT)
++    // + fused clamped_relu2_f32 saturates all 40 CUs at full ~215 GB/s bandwidth.
+     if (down->ne[2] > 8 || up_exps->ne[0] % QK_MXFP4 != 0 || up_exps->ne[0] > 4096 ||
+-        up_exps->ne[1] % QK8_1 != 0 || up_exps->ne[1] > 4096 || down_exps->ne[0] != up_exps->ne[1]) {
++        up_exps->ne[1] % QK8_1 != 0 || up_exps->ne[1] > 512 || down_exps->ne[0] != up_exps->ne[1]) {
+         return false;
+     }
+ 
+-- 
+2.98.0
+

@@ -1,0 +1,111 @@
+{
+  "timestamp_utc": "20261231T022340Z",
+  "phase": "phase4",
+  "tier": "tier1",
+  "ssh_host": "strix-halo",
+  "container": "localhost/llama-hip-build:e5037f89c946",
+  "model": "$WORK_DIR/models/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+  "git_rev": "0f8db55e5",
+  "kv_unified": true,
+  "requant_trunk_q4k": true,
+  "pre_snapshot": {
+    "timestamp": 1798683820.7736845,
+    "loadavg_1m": 3.74,
+    "loadavg_5m": 3.69,
+    "loadavg_15m": 4.42,
+    "gpu": {
+      "card_device": "/sys/class/drm/card1/device",
+      "gpu_busy_percent": 44,
+      "vram_used_bytes": 408035328,
+      "vram_total_bytes": 536870912,
+      "gtt_used_bytes": 55530864640,
+      "gtt_total_bytes": 134217728000,
+      "sclk": "1: 1611Mhz *",
+      "mclk": "0: 400Mhz",
+      "fclk": "0: 400Mhz",
+      "socclk": "0: 600Mhz",
+      "dpm_level": "auto",
+      "dpm_state": "performance"
+    },
+    "gpu_processes": [
+      {
+        "pid": 2784,
+        "comm": "kwin_wayland",
+        "cmdline": "/usr/bin/kwin_wayland --wayland-fd 7 --socket wayland-1 --xwayland-fd 8 --xwayland-fd 9 --xwayland-display :0 --xwayland-initfd 11 --xwayland-init-display :1 --",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 2813,
+        "comm": "plasmashell",
+        "cmdline": "/usr/bin/plasmashell --no-respawn",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 2940,
+        "comm": "Xwayland",
+        "cmdline": "/usr/bin/Xwayland :0 -auth /run/user/1000/xauth_obFNdJ -listenfd 8 -listenfd 9 -displayfd 103 -wm 105 -initfd 11 -rootless",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 2051842,
+        "comm": "llama-server",
+        "cmdline": "$WORK_DIR/integrated/build/bin/llama-server -m $WORK_DIR/models/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00",
+        "devices": [
+          "/dev/dri/renderD128",
+          "/dev/kfd"
+        ],
+        "has_kfd": true
+      }
+    ],
+    "kfd_process_count": 1
+  },
+  "passed": false,
+  "results": {
+    "tier1": {
+      "tier": "tier1_numerics",
+      "checks": {
+        "test_backend_ops": [],
+        "async_ppl_gate": {
+          "runs": {
+            "HIP_LAUNCH_BLOCKING=0": {
+              "returncode": 0,
+              "ppl": 5.1061,
+              "elapsed_sec": 27.18,
+              "noise_status": "NOISY",
+              "tail": "= 1 | FA_QUANTS = q4_0-q4_0,q8_0-q8_0,f16-f16,bf16-bf16,f8_e4m3-f8_e4m3 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VBMI = 1 | AVX512_VNNI = 1 | AVX512_BF16 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | \n0.21.347.883 I perplexity: tokenizing the input ..\n0.22.706.142 I perplexity: tokenization took 1358.24 ms\n0.22.706.211 I perplexity: calculating perplexity over 4 chunks, n_ctx=512, batch_size=2048, n_seq=4\n0.25.486.095 I perplexity: 2.78 seconds per pass - ETA 0.25.554.008 I Final estimate: PPL = 5.1061 +/- 0.38904\n"
+            },
+            "HIP_LAUNCH_BLOCKING=1": {
+              "returncode": 0,
+              "ppl": 5.1061,
+              "elapsed_sec": 26.329,
+              "noise_status": "NOISY",
+              "tail": "= 1 | FA_QUANTS = q4_0-q4_0,q8_0-q8_0,f16-f16,bf16-bf16,f8_e4m3-f8_e4m3 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VBMI = 1 | AVX512_VNNI = 1 | AVX512_BF16 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | \n0.20.722.915 I perplexity: tokenizing the input ..\n0.22.048.137 I perplexity: tokenization took 1325.21 ms\n0.22.048.197 I perplexity: calculating perplexity over 4 chunks, n_ctx=512, batch_size=2048, n_seq=4\n0.25.049.697 I perplexity: 3.00 seconds per pass - ETA 0.25.119.945 I Final estimate: PPL = 5.1061 +/- 0.38904\n"
+            }
+          },
+          "ppl_diff": 0.0,
+          "threshold": 0.01,
+          "passed": true
+        },
+        "kld_gate": {
+          "returncode": 0,
+          "mean_kld": null,
+          "threshold": 0.005,
+          "passed": false,
+          "elapsed_sec": 32.232,
+          "noise_status": "NOISY",
+          "tail": "\n\n0.30.467.016 I cmn          init: llama threadpool init, n_threads = 16\n0.30.637.383 I \n0.30.638.444 I system_info: n_threads = 16 (n_threads_batch = 16) / 32 | ROCm : NO_VMM = 1 | FA_QUANTS = q4_0-q4_0,q8_0-q8_0,f16-f16,bf16-bf16,f8_e4m3-f8_e4m3 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VBMI = 1 | AVX512_VNNI = 1 | AVX512_BF16 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | \n0.30.638.490 E kl_divergence: failed to open /tmp/ud_q8_k_xl_4c.logits\n"
+        }
+      },
+      "passed": false
+    }
+  }
+}

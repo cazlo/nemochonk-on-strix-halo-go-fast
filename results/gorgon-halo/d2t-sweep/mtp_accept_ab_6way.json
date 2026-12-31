@@ -1,0 +1,112 @@
+{
+  "1_P0_Q8_full_temp0": {
+    "ok": true,
+    "tokens": 256,
+    "wall_sec": 6.522,
+    "eval_tok_s": 41.7,
+    "accept_rate": 0.44479,
+    "accepted": 145,
+    "generated": 326,
+    "mean_len": 2.33
+  },
+  "2_P0_Q8_full_temp1": {
+    "ok": true,
+    "tokens": 256,
+    "wall_sec": 6.779,
+    "eval_tok_s": 40.07,
+    "accept_rate": 0.41349,
+    "accepted": 141,
+    "generated": 341,
+    "mean_len": 2.24
+  },
+  "3_V2_Q8_full_temp0": {
+    "ok": true,
+    "tokens": 256,
+    "wall_sec": 6.254,
+    "eval_tok_s": 44.78,
+    "accept_rate": 0.47152,
+    "accepted": 149,
+    "generated": 316,
+    "mean_len": 2.41
+  },
+  "4_V2_Q8_full_temp1": {
+    "ok": true,
+    "tokens": 256,
+    "wall_sec": 6.99,
+    "eval_tok_s": 38.96,
+    "accept_rate": 0.36944,
+    "accepted": 133,
+    "generated": 360,
+    "mean_len": 2.1
+  },
+  "5_V2_RQ4K_full_temp0": {
+    "ok": true,
+    "tokens": 256,
+    "wall_sec": 4.602,
+    "eval_tok_s": 61.08,
+    "accept_rate": 0.51839,
+    "accepted": 155,
+    "generated": 299,
+    "mean_len": 2.55
+  },
+  "6_V2_RQ4K_d2t32k_temp0": {
+    "ok": true,
+    "tokens": 256,
+    "wall_sec": 5.136,
+    "eval_tok_s": 54.16,
+    "accept_rate": 0.3504,
+    "accepted": 130,
+    "generated": 371,
+    "mean_len": 2.05
+  },
+  "7_V2_RQ4K_full_temp1_prob_n3": {
+    "ok": true,
+    "np": 1,
+    "tokens": 256,
+    "wall_sec": 4.881,
+    "agg_tok_s": 52.44,
+    "eval_tok_s_mean": 57.27,
+    "accept_rate_mean": 0.473,
+    "mean_len_mean": 2.41
+  },
+  "8_V2_RQ4K_d2t32k_temp1_prob_n3": {
+    "ok": true,
+    "np": 1,
+    "tokens": 256,
+    "wall_sec": 4.898,
+    "agg_tok_s": 52.27,
+    "eval_tok_s_mean": 57.01,
+    "accept_rate_mean": 0.3937,
+    "mean_len_mean": 2.17
+  },
+  "9_V2_RQ4K_d2t32k_temp1_prob_n2": {
+    "ok": true,
+    "np": 1,
+    "tokens": 256,
+    "wall_sec": 4.866,
+    "agg_tok_s": 52.61,
+    "eval_tok_s_mean": 57.39,
+    "accept_rate_mean": 0.4461,
+    "mean_len_mean": 1.89
+  },
+  "10_V2_RQ4K_full_np4_prob_n2": {
+    "ok": true,
+    "np": 4,
+    "tokens": 1024,
+    "wall_sec": 9.426,
+    "agg_tok_s": 108.64,
+    "eval_tok_s_mean": 31.18,
+    "accept_rate_mean": 0.5513,
+    "mean_len_mean": 2.1
+  },
+  "11_V2_RQ4K_full_np4_prob_n3": {
+    "ok": true,
+    "np": 4,
+    "tokens": 1024,
+    "wall_sec": 9.831,
+    "agg_tok_s": 104.16,
+    "eval_tok_s_mean": 29.29,
+    "accept_rate_mean": 0.4256,
+    "mean_len_mean": 2.26
+  }
+}

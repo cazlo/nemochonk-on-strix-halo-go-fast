@@ -1,0 +1,31 @@
+# Model weights & datasets (never commit GGUFs or raw corpora)
+*.gguf
+*.gguf.*
+*.bin
+*.safetensors
+*.xclbin
+models/
+datasets/
+
+# Build outputs & compiler caches
+build/
+build-*/
+ccache/
+*.o
+*.so
+*.so.*
+*.a
+
+# Python & editor artifacts
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.DS_Store
+*.swp
+*~
+
+# Temporary / scratch logs
+*.tmp
+*.log
+/tmp/

@@ -1,0 +1,345 @@
+From 9c927e32e4f05049fc888fef8bc015e6f6559195 Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:32:12 -0800
+Subject: [PATCH 18/19] llama,bench: add opt-in --requant-head-q6k on-load Q6_K
+ LM head re-quantizer
+
+---
+ common/arg.cpp                    |  7 ++++++
+ common/common.cpp                 |  1 +
+ common/common.h                   |  1 +
+ include/llama.h                   |  1 +
+ src/llama-model-loader.cpp        | 25 +++++++++++++++++----
+ src/llama-model-loader.h          |  1 +
+ src/llama-model.cpp               |  1 +
+ src/llama.cpp                     |  5 +++--
+ tools/llama-bench/llama-bench.cpp | 36 +++++++++++++++++++++++++++++--
+ 9 files changed, 70 insertions(+), 8 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 0a9b15010..40f041963 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2555,6 +2555,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.requant_trunk_q4k = true;
+         }
+     ).set_env("LLAMA_ARG_REQUANT_TRUNK_Q4K"));
++    add_opt(common_arg(
++        {"--requant-head-q6k"},
++        "opt-in: re-quantize target output.weight (LM head) to Q6_K on load (saves ~215 MB/tok on 262K vocab)",
++        [](common_params & params) {
++            params.requant_head_q6k = true;
++        }
++    ).set_env("LLAMA_ARG_REQUANT_HEAD_Q6K"));
+     add_opt(common_arg(
+         {"-ctk", "--cache-type-k"}, "TYPE",
+         string_format(
+diff --git a/common/common.cpp b/common/common.cpp
+index f8d2a9216..16a1402b3 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2395,6 +2395,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.no_alloc                    = params.no_alloc;
+     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+     mparams.requant_trunk_q4k           = params.requant_trunk_q4k;
++    mparams.requant_head_q6k            = params.requant_head_q6k;
+ 
+     return mparams;
+ }
+diff --git a/common/common.h b/common/common.h
+index 896abd65e..125ab36c2 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -623,6 +623,7 @@ struct common_params {
+     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
+     bool load_mtp          = false; // load MTP/NextN layers
+     bool requant_trunk_q4k = false; // re-quantize eligible 2D trunk weights to Q4_K on load
++    bool requant_head_q6k  = false; // re-quantize target output.weight (LM head) to Q6_K on load
+ 
+     bool single_turn       = false; // single turn chat conversation
+ 
+diff --git a/include/llama.h b/include/llama.h
+index b3cd4d6c5..6028d5b27 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -367,6 +367,7 @@ extern "C" {
+         bool no_alloc;        // only load metadata and simulate memory allocations
+         bool load_mtp;        // whether to load MTP layers
+         bool requant_trunk_q4k; // re-quantize eligible 2D trunk weights to Q4_K on load
++        bool requant_head_q6k;  // re-quantize target output.weight (LM head) to Q6_K on load
+     };
+ 
+     struct llama_sampler_seq_config {
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 75e9b9208..577cc5c64 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1571,6 +1571,25 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+         }
+     }
+ 
++    if (requant_head_q6k && tn.tensor == LLM_TENSOR_OUTPUT &&
++            t_meta.type != GGML_TYPE_Q6_K && t_meta.type != GGML_TYPE_Q4_K &&
++            !ggml_needs_scale(t_meta.type) &&
++            (t_meta.type == GGML_TYPE_F32 || ggml_get_type_traits(t_meta.type)->to_float != nullptr) &&
++            tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 &&
++            t_meta.ne[2] == 1 && t_meta.ne[3] == 1 &&
++            t_meta.ne[0] % ggml_blck_size(GGML_TYPE_Q6_K) == 0 && t_meta.ne[1] >= 256) {
++        const bool is_mtp_sidecar = load_mtp &&
++            get_tensor_meta("output_norm.weight") == nullptr &&
++            get_tensor_meta("blk.0.attn_norm.weight") == nullptr;
++        if (!is_mtp_sidecar) {
++            t_meta.type  = GGML_TYPE_Q6_K;
++            t_meta.nb[0] = ggml_type_size(GGML_TYPE_Q6_K);
++            t_meta.nb[1] = ggml_row_size(GGML_TYPE_Q6_K, t_meta.ne[0]);
++            t_meta.nb[2] = t_meta.nb[1] * t_meta.ne[1];
++            t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
++        }
++    }
++
+     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
+     if (buft == nullptr) {
+         return nullptr;
+@@ -1963,9 +1982,7 @@ bool llama_model_loader::load_all_data(
+                 src_ptr = src_buf.data();
+             }
+ 
+-            if (requant_count == 0) {
+-                ggml_quantize_init(dst_type);
+-            }
++            ggml_quantize_init(dst_type);
+ 
+             std::vector<uint8_t> dst_buf(n_size);
+             const auto * src_traits = ggml_get_type_traits(src_type);
+@@ -2158,7 +2175,7 @@ bool llama_model_loader::load_all_data(
+ 
+     if (requant_count > 0) {
+         const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - requant_t0).count();
+-        LLAMA_LOG_INFO("%s: --requant-trunk-q4k converted %zu tensors (%.2f GiB -> %.2f GiB) in %.2f s\n",
++        LLAMA_LOG_INFO("%s: on-load re-quantizer converted %zu tensors (%.2f GiB -> %.2f GiB) in %.2f s\n",
+             __func__, requant_count,
+             (double) requant_src_bytes / (double) GiB,
+             (double) requant_dst_bytes / (double) GiB,
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index 22bbbb281..6ee885d21 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -83,6 +83,7 @@ struct llama_model_loader {
+     bool no_alloc;
+     bool load_mtp;
+     bool requant_trunk_q4k = false;
++    bool requant_head_q6k  = false;
+ 
+     // handle TENSOR_READ_LAZY
+     // use case: keep PLE / engrams embd tensors on disk, read them on demand
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index e94ae4d6b..a0efa41a0 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3331,6 +3331,7 @@ llama_model_params llama_model_default_params() {
+         /*.no_alloc                    =*/ false,
+         /*.load_mtp                    =*/ false,
+         /*.requant_trunk_q4k           =*/ false,
++        /*.requant_head_q6k            =*/ false,
+     };
+ 
+     return result;
+diff --git a/src/llama.cpp b/src/llama.cpp
+index 1d34a1711..a96417502 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -320,8 +320,9 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
+ 
+         ml.requant_trunk_q4k = params.requant_trunk_q4k;
+-        if (ml.requant_trunk_q4k && ml.use_mmap) {
+-            LLAMA_LOG_WARN("%s: --requant-trunk-q4k requires allocating re-quantized tensors; disabling mmap\n", __func__);
++        ml.requant_head_q6k  = params.requant_head_q6k;
++        if ((ml.requant_trunk_q4k || ml.requant_head_q6k) && ml.use_mmap) {
++            LLAMA_LOG_WARN("%s: on-load re-quantization requires allocating tensors; disabling mmap\n", __func__);
+             ml.use_mmap = false;
+         }
+         ml.lazy.mode = params.lazy_mode;
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+index 9ce1a258c..a90ba93df 100644
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -367,6 +367,7 @@ struct cmd_params {
+     std::vector<bool>                no_host;
+     std::vector<bool>                repack;
+     std::vector<bool>                requant_trunk_q4k;
++    std::vector<bool>                requant_head_q6k;
+     std::vector<size_t>              fit_params_target;
+     std::vector<uint32_t>            fit_params_min_ctx;
+     ggml_numa_strategy               numa;
+@@ -415,6 +416,7 @@ static const cmd_params cmd_params_defaults = {
+     /* no_host              */ { false },
+     /* repack               */ { llama_model_default_params().use_extra_bufts },
+     /* requant_trunk_q4k    */ { false },
++    /* requant_head_q6k     */ { false },
+     /* fit_params_target    */ { 0 },
+     /* fit_params_min_ctx   */ { 0 },
+     /* numa                 */ GGML_NUMA_STRATEGY_DISABLED,
+@@ -492,6 +494,7 @@ static void print_usage(int /* argc */, char ** argv) {
+     printf("  --no-host <0|1>                                   (default: %s)\n", join(cmd_params_defaults.no_host, ",").c_str());
+     printf("  --repack <0|1>                                    (default: %s)\n", join(cmd_params_defaults.repack, ",").c_str());
+     printf("  --requant-trunk-q4k [0|1]                         (default: %s)\n", join(cmd_params_defaults.requant_trunk_q4k, ",").c_str());
++    printf("  --requant-head-q6k [0|1]                          (default: %s)\n", join(cmd_params_defaults.requant_head_q6k, ",").c_str());
+     printf("\n");
+     printf(
+         "Multiple values can be given for each parameter by separating them with ','\n"
+@@ -920,6 +923,13 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
+                 } else {
+                     params.requant_trunk_q4k.push_back(true);
+                 }
++            } else if (arg == "--requant-head-q6k") {
++                if (i + 1 < argc && (argv[i + 1][0] == '0' || argv[i + 1][0] == '1')) {
++                    auto p = string_split<bool>(argv[++i], split_delim);
++                    params.requant_head_q6k.insert(params.requant_head_q6k.end(), p.begin(), p.end());
++                } else {
++                    params.requant_head_q6k.push_back(true);
++                }
+             } else if (arg == "-ts" || arg == "--tensor-split") {
+                 if (++i >= argc) {
+                     invalid_param = true;
+@@ -1196,6 +1206,9 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
+     if (params.requant_trunk_q4k.empty()) {
+         params.requant_trunk_q4k = cmd_params_defaults.requant_trunk_q4k;
+     }
++    if (params.requant_head_q6k.empty()) {
++        params.requant_head_q6k = cmd_params_defaults.requant_head_q6k;
++    }
+     if (params.n_threads.empty()) {
+         params.n_threads = cmd_params_defaults.n_threads;
+     }
+@@ -1248,6 +1261,7 @@ struct cmd_params_instance {
+     bool               no_host;
+     bool               repack;
+     bool               requant_trunk_q4k;
++    bool               requant_head_q6k;
+     size_t             fit_target;
+     uint32_t           fit_min_ctx;
+ 
+@@ -1266,6 +1280,7 @@ struct cmd_params_instance {
+         mparams.no_host       = no_host;
+         mparams.use_extra_bufts = repack;
+         mparams.requant_trunk_q4k = requant_trunk_q4k;
++        mparams.requant_head_q6k  = requant_head_q6k;
+ 
+         if (n_cpu_moe <= 0) {
+             if (tensor_buft_overrides.empty()) {
+@@ -1313,6 +1328,7 @@ struct cmd_params_instance {
+                load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
+                devices == other.devices && no_host == other.no_host && repack == other.repack &&
+                requant_trunk_q4k == other.requant_trunk_q4k &&
++               requant_head_q6k == other.requant_head_q6k &&
+                vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
+     }
+ 
+@@ -1355,6 +1371,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+     for (const auto & noh : params.no_host)
+     for (const auto & rpk : params.repack)
+     for (const auto & rq4 : params.requant_trunk_q4k)
++    for (const auto & rq6 : params.requant_head_q6k)
+     for (const auto & embd : params.embeddings)
+     for (const auto & nopo : params.no_op_offload)
+     for (const auto & nb : params.n_batch)
+@@ -1403,6 +1420,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+                 /* .no_host               = */ noh,
+                 /* .repack                = */ rpk,
+                 /* .requant_trunk_q4k     = */ rq4,
++                /* .requant_head_q6k      = */ rq6,
+                 /* .fit_target            = */ fpt,
+                 /* .fit_min_ctx           = */ fpc,
+             };
+@@ -1443,6 +1461,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+                 /* .no_host               = */ noh,
+                 /* .repack                = */ rpk,
+                 /* .requant_trunk_q4k     = */ rq4,
++                /* .requant_head_q6k      = */ rq6,
+                 /* .fit_target            = */ fpt,
+                 /* .fit_min_ctx           = */ fpc,
+             };
+@@ -1483,6 +1502,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+                 /* .no_host               = */ noh,
+                 /* .repack                = */ rpk,
+                 /* .requant_trunk_q4k     = */ rq4,
++                /* .requant_head_q6k      = */ rq6,
+                 /* .fit_target            = */ fpt,
+                 /* .fit_min_ctx           = */ fpc,
+             };
+@@ -1528,6 +1548,7 @@ struct test {
+     bool                     no_host;
+     bool                     repack;
+     bool                     requant_trunk_q4k;
++    bool                     requant_head_q6k;
+     size_t                   fit_target;
+     uint32_t                 fit_min_ctx;
+     int                      n_prompt;
+@@ -1571,6 +1592,7 @@ struct test {
+         no_host        = inst.no_host;
+         repack         = inst.repack;
+         requant_trunk_q4k = inst.requant_trunk_q4k;
++        requant_head_q6k  = inst.requant_head_q6k;
+         fit_target     = inst.fit_target;
+         fit_min_ctx    = inst.fit_min_ctx;
+         n_prompt       = inst.n_prompt;
+@@ -1632,7 +1654,7 @@ struct test {
+             "main_gpu",       "no_kv_offload",  "flash_attn",    "devices",        "tensor_split",
+             "tensor_buft_overrides",            "load_mode",     "lazy_mode",
+             "embeddings",
+-            "no_op_offload",  "no_host",        "repack",        "requant_trunk_q4k", "fit_target",    "fit_min_ctx",
++            "no_op_offload",  "no_host",        "repack",        "requant_trunk_q4k", "requant_head_q6k", "fit_target",    "fit_min_ctx",
+             "n_prompt",       "n_gen",          "n_depth",
+             "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts"
+         };
+@@ -1650,7 +1672,7 @@ struct test {
+             return INT;
+         }
+         if (field == "f16_kv" || field == "no_kv_offload" || field == "cpu_strict" ||
+-            field == "embeddings" || field == "no_host" || field == "repack" || field == "requant_trunk_q4k") {
++            field == "embeddings" || field == "no_host" || field == "repack" || field == "requant_trunk_q4k" || field == "requant_head_q6k") {
+             return BOOL;
+         }
+         if (field == "avg_ts" || field == "stddev_ts") {
+@@ -1733,6 +1755,7 @@ struct test {
+                                             std::to_string(no_host),
+                                             std::to_string(repack),
+                                             std::to_string(requant_trunk_q4k),
++                                            std::to_string(requant_head_q6k),
+                                             std::to_string(fit_target),
+                                             std::to_string(fit_min_ctx),
+                                             std::to_string(n_prompt),
+@@ -1935,6 +1958,9 @@ struct markdown_printer : public printer {
+         if (field == "requant_trunk_q4k") {
+             return 4;
+         }
++        if (field == "requant_head_q6k") {
++            return 4;
++        }
+ 
+         int width = std::max((int) field.length(), 10);
+ 
+@@ -1978,6 +2004,9 @@ struct markdown_printer : public printer {
+         if (field == "requant_trunk_q4k") {
+             return "rq4k";
+         }
++        if (field == "requant_head_q6k") {
++            return "rq6k";
++        }
+         if (field == "devices") {
+             return "dev";
+         }
+@@ -2080,6 +2109,9 @@ struct markdown_printer : public printer {
+         if (params.requant_trunk_q4k.size() > 1 || params.requant_trunk_q4k != cmd_params_defaults.requant_trunk_q4k) {
+             fields.emplace_back("requant_trunk_q4k");
+         }
++        if (params.requant_head_q6k.size() > 1 || params.requant_head_q6k != cmd_params_defaults.requant_head_q6k) {
++            fields.emplace_back("requant_head_q6k");
++        }
+         if (params.fit_params_target.size() > 1 || params.fit_params_target != cmd_params_defaults.fit_params_target) {
+             fields.emplace_back("fit_target");
+         }
+-- 
+2.98.0
+

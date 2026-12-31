@@ -1,0 +1,133 @@
+{
+  "files": [
+    "/srv/nas/ai/models/nemochonk/UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf",
+    "/srv/nas/ai/models/nemochonk/UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf"
+  ],
+  "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+  "trusted_repo_ok": true,
+  "hashes": [
+    {
+      "file": "/srv/nas/ai/models/nemochonk/UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf",
+      "size_bytes": 49963182176,
+      "expected_size_bytes": 49963182176,
+      "expected_sha256": "6ec65a7884ab65aa334d30bdfd8f918a779ee9d35745221f1950abf883701392",
+      "pointer_file": "/srv/nas/ai/models/nemochonk/lfs-pointers/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf.lfs",
+      "actual_sha256": "6ec65a7884ab65aa334d30bdfd8f918a779ee9d35745221f1950abf883701392",
+      "verified": true
+    },
+    {
+      "file": "/srv/nas/ai/models/nemochonk/UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf",
+      "size_bytes": 8061577568,
+      "expected_size_bytes": 8061577568,
+      "expected_sha256": "9186494fce5b6b12c1dd8a3dfc8ce05d28cc10bd8b6d5e82c95be21d1b286c26",
+      "pointer_file": "/srv/nas/ai/models/nemochonk/lfs-pointers/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf.lfs",
+      "actual_sha256": "9186494fce5b6b12c1dd8a3dfc8ce05d28cc10bd8b6d5e82c95be21d1b286c26",
+      "verified": true
+    }
+  ],
+  "architecture": {
+    "mode": "full",
+    "architecture": "nemochonk",
+    "embedding_length": 3072,
+    "block_count": 40,
+    "distinct_blk_indices": 40,
+    "max_blk_index": 39,
+    "n_routed_experts": 512,
+    "expert_feed_forward_length": [
+      0,
+      0,
+      0,
+      4096,
+      4096,
+      4096,
+      0,
+      4096,
+      4096,
+      4096,
+      4096,
+      0,
+      4096,
+      4096,
+      4096,
+      4096,
+      0,
+      4096,
+      4096,
+      4096,
+      4096,
+      0,
+      4096,
+      4096,
+      4096,
+      4096,
+      0,
+      4096,
+      4096,
+      4096,
+      4096,
+      0,
+      4096,
+      4096,
+      4096,
+      0,
+      4096,
+      4096,
+      0,
+      0
+    ],
+    "vocab_size": 262144,
+    "total_tensors": 1048,
+    "quant_by_family": {
+      "attn_output": {
+        "BF16": 40
+      },
+      "attn_trunk": {
+        "BF16": 152,
+        "F32": 120
+      },
+      "embed_output": {
+        "BF16": 2,
+        "F32": 1
+      },
+      "ffn_trunk": {
+        "BF16": 120,
+        "F32": 96
+      },
+      "gdp_recurrent": {
+        "F32": 96,
+        "BF16": 64
+      },
+      "lightning_indexer": {
+        "F32": 40,
+        "BF16": 16
+      },
+      "moe_experts": {
+        "MXFP4": 56
+      },
+      "moe_router": {
+        "F32": 28
+      },
+      "norms": {
+        "F32": 160
+      },
+      "other": {
+        "F32": 57
+      }
+    }
+  },
+  "chat_template": {
+    "present": true,
+    "length_chars": 10060,
+    "sha256": "efbd88e232fd71fa7cdf80842031aa757bc98fe8c97a01c94dd592ee6b57df76",
+    "markers": {
+      "TOOL_CALLS": true,
+      "ARGS": true,
+      "THINK": true
+    },
+    "ref_matches": true,
+    "diff_line_count": 0
+  },
+  "errors": [],
+  "warnings": [],
+  "passed": true
+}

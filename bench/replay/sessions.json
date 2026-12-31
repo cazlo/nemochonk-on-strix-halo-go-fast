@@ -1,0 +1,259 @@
+{
+  "description": "NemoChonk-Nano-95B-A7B-Preview agentic session replay workload (prose+thinking, code, and multi-turn agentic/tool-call sessions).",
+  "categories": {
+    "prose_thinking": [
+      {
+        "id": "prose_0",
+        "max_tokens": 384,
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a principal distributed systems architect. Reason carefully and write a clear, detailed technical explanation."
+          },
+          {
+            "role": "user",
+            "content": "Compare Raft and Paxos for a geo-distributed metadata store with 5 replicas across 3 regions. Analyze leader lease renewal under asymmetric network partitions, tail latency during log compaction, and how read-index linearizability interacts with clock drift."
+          }
+        ]
+      },
+      {
+        "id": "prose_1",
+        "max_tokens": 384,
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a GPU microarchitecture specialist. Reason carefully and give a rigorous explanation."
+          },
+          {
+            "role": "user",
+            "content": "Explain why memory-bandwidth-bound MoE decode scales differently with batch size on a unified-memory APU (256-bit LPDDR5X) compared to a discrete HBM3e GPU. Discuss expert routing entropy, L2 cache reuse across active experts, and speculative decoding acceptance thresholds."
+          }
+        ]
+      },
+      {
+        "id": "prose_2",
+        "max_tokens": 384,
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a Linux kernel storage engineer. Think through the tradeoffs thoroughly before answering."
+          },
+          {
+            "role": "user",
+            "content": "Walk through the failure modes of combining O_DIRECT, io_uring SQPOLL, and copy-on-write filesystems like Btrfs under heavy random write workloads. Explain how extent fragmentation, metadata journaling, and page cache bypass interact."
+          }
+        ]
+      },
+      {
+        "id": "prose_3",
+        "max_tokens": 384,
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a compiler backend engineer. Reason carefully and provide a structured analysis."
+          },
+          {
+            "role": "user",
+            "content": "Analyze register allocation tradeoffs for wave32 SIMD GPU kernels with 256 VGPRs per SIMD. Explain occupancy cliffs, scratch-memory spilling, instruction scheduling for hiding global memory latency, and when splitting a fused kernel beats keeping intermediates in registers."
+          }
+        ]
+      }
+    ],
+    "code": [
+      {
+        "id": "code_0",
+        "max_tokens": 384,
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a senior systems programmer. Write clean, idiomatic, production-quality code."
+          },
+          {
+            "role": "user",
+            "content": "Implement a complete Python thread-safe LRU cache with TTL expiration, O(1) get/put/delete using a doubly linked list and dictionary, stats tracking (hits, misses, evictions), and a context-manager lock."
+          }
+        ]
+      },
+      {
+        "id": "code_1",
+        "max_tokens": 384,
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a senior C++20 systems engineer. Write clean, self-contained, warning-free C++20 code."
+          },
+          {
+            "role": "user",
+            "content": "Implement a single-producer single-consumer lock-free ring buffer template class `SpscRingBuffer<T, Capacity>` in C++20 using `std::atomic` with acquire/release memory ordering, cache-line padding to prevent false sharing, `try_push`, `try_pop`, and `size_approx`."
+          }
+        ]
+      },
+      {
+        "id": "code_2",
+        "max_tokens": 384,
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a senior backend engineer. Write clean, well-typed Python 3.11+ code."
+          },
+          {
+            "role": "user",
+            "content": "Write an async Python HTTP rate limiter middleware implementing a sliding-window log and token-bucket hybrid with per-API-key quotas, burst allowance, retry-after header computation, and periodic stale-key cleanup."
+          }
+        ]
+      },
+      {
+        "id": "code_3",
+        "max_tokens": 384,
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a GPU kernel engineer. Write clean, idiomatic C++/HIP code."
+          },
+          {
+            "role": "user",
+            "content": "Implement a wave32 HIP kernel for fused RMSNorm + Q8_1 block quantization (block size 32) on RDNA 3.5 using warp shuffle reductions (`__shfl_xor`), vectorized `float4` loads, and per-block absmax scaling."
+          }
+        ]
+      }
+    ],
+    "agentic_multiturn": [
+      {
+        "id": "agent_0",
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "description": "Read a source file from the repository.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {"type": "string"},
+                  "start_line": {"type": "integer"},
+                  "end_line": {"type": "integer"}
+                },
+                "required": ["path"]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "run_tests",
+              "description": "Run a unit test filter.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "filter": {"type": "string"}
+                },
+                "required": ["filter"]
+              }
+            }
+          }
+        ],
+        "turns": [
+          {
+            "max_tokens": 220,
+            "user": "Inspect `src/cache/kv_ring.cpp` lines 1-120 to find why `evict_oldest()` drops active entries under wrap-around. Start by calling `read_file`."
+          },
+          {
+            "max_tokens": 320,
+            "tool_result": "File src/cache/kv_ring.cpp (1-45):\nclass KvRing {\n  size_t head_ = 0, tail_ = 0, cap_ = 1024;\n  std::vector<Entry> buf_;\npublic:\n  void evict_oldest(size_t n) {\n    if (head_ + n > cap_) head_ = 0; // BUG: skips remaining entries and resets to 0\n    else head_ += n;\n  }\n  size_t used() const { return (tail_ - head_) % cap_; } // BUG: unsigned underflow when tail_ < head_\n};",
+            "user": "You found the file contents above. Explain the two bugs concisely and write the fixed `KvRing` implementation in C++20."
+          }
+        ]
+      },
+      {
+        "id": "agent_1",
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "description": "Read a source file from the repository.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {"type": "string"}
+                },
+                "required": ["path"]
+              }
+            }
+          }
+        ],
+        "turns": [
+          {
+            "max_tokens": 220,
+            "user": "Our Python task scheduler in `scheduler/queue.py` deadlocks when two workers cancel dependent tasks simultaneously. Call `read_file` on `scheduler/queue.py` first."
+          },
+          {
+            "max_tokens": 320,
+            "tool_result": "File scheduler/queue.py:\nclass TaskQueue:\n  def cancel(self, task_id):\n    with self.tasks[task_id].lock:\n      for dep in self.tasks[task_id].deps:\n        with self.tasks[dep].lock:\n          self.tasks[dep].dependents.discard(task_id)\n",
+            "user": "Given the file contents above, explain the lock-ordering deadlock and write a deadlock-free Python `TaskQueue.cancel` with deterministic lock acquisition order."
+          }
+        ]
+      },
+      {
+        "id": "agent_2",
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "description": "Read a source file from the repository.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {"type": "string"}
+                },
+                "required": ["path"]
+              }
+            }
+          }
+        ],
+        "turns": [
+          {
+            "max_tokens": 220,
+            "user": "Check `bench/metrics.py` for why p95 latency returns `IndexError` on 1-element lists. Call `read_file` first."
+          },
+          {
+            "max_tokens": 320,
+            "tool_result": "File bench/metrics.py:\ndef percentile(vals, p):\n  s = sorted(vals)\n  idx = int(len(s) * p)\n  return s[idx]\n",
+            "user": "Explain the off-by-one bug and provide a fixed `percentile` + `summarize` helper in Python with linear interpolation and empty-list handling."
+          }
+        ]
+      },
+      {
+        "id": "agent_3",
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "description": "Read a source file from the repository.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {"type": "string"}
+                },
+                "required": ["path"]
+              }
+            }
+          }
+        ],
+        "turns": [
+          {
+            "max_tokens": 220,
+            "user": "Read `server/stream.py` to diagnose why SSE JSON chunks occasionally split multi-byte UTF-8 characters."
+          },
+          {
+            "max_tokens": 320,
+            "tool_result": "File server/stream.py:\ndef iter_chunks(sock):\n  while data := sock.recv(4096):\n    yield data.decode('utf-8')\n",
+            "user": "Explain why `data.decode('utf-8')` fails across TCP segment boundaries and write a fixed incremental decoder + SSE line framer in Python."
+          }
+        ]
+      }
+    ]
+  }
+}
