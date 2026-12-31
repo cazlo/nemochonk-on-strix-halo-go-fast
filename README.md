@@ -2,9 +2,9 @@
 
 Custom HIP/ROCm kernel and runtime patch stack for running **Mistral NemoChonk-Nano-95B-A7B-Preview** fast on AMD Strix Halo / Gorgon Halo (**RDNA 3.5 / `gfx1151`**, 40 CUs, wave32, unified GTT memory).
 
-Built on top of upstream `ggml-org/llama.cpp` `master` @ `4a1463166` (`b13844`) through **`nemochonk-v3-final` (`bdede3001`)**.
+Built on top of upstream `ggml-org/llama.cpp` `master` @ `4a1463166` (`b13844`) through **`nemochonk-w2e-integrated` (`d8f7472e6`)**.
 
-- **Patch Series (19 patches, `git am` verified)**: [`patches/SERIES.md`](patches/SERIES.md)
+- **Patch Series (23 patches, `git am` verified)**: [`patches/SERIES.md`](patches/SERIES.md)
 - **Agent Guide & Conventions**: [`AGENTS.md`](AGENTS.md)
 - **Research & Engineering Docs**: [`docs/research/nemochonk-95b-gfx1151-handoff-spec.md`](docs/research/nemochonk-95b-gfx1151-handoff-spec.md) | [`docs/research/findings-and-roofline.md`](docs/research/findings-and-roofline.md)
 - **Full Verification Receipts**: [`results/SUMMARY.md`](results/SUMMARY.md)
@@ -13,49 +13,57 @@ Built on top of upstream `ggml-org/llama.cpp` `master` @ `4a1463166` (`b13844`) 
 
 ## Clean Apples-to-Apples Benchmarks (Gorgon Halo, 100% Idle, `gfx1151`)
 
-Measured on idle Gorgon Halo (AMD Ryzen AI Max+ PRO 495 / Radeon 8065S `gfx1151`, 3000 MHz peak sclk, LPDDR5X-8533 ~273 GB/s peak, ROCm 10.2.0) with provenance-verified `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`UD-Q4_K_XL` + `mtp-Q8_0`):
+Measured on idle **Gorgon Halo** (AMD Ryzen AI Max+ PRO 495 / Radeon 8065S `gfx1151`, 3000 MHz peak sclk, LPDDR5X-8533 ~273 GB/s peak, ROCm 10.2.0) with provenance-verified `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`UD-Q4_K_XL` + `mtp-Q8_0`):
 
-### 1. `llama-bench` Prefill & AR Decode (`-b 2048 -ub 2048 -fa 1 -ngl 99 -lm none`)
+### 1. `llama-bench` Prefill & AR Decode (Lossless `Q8_0` Head, `-fa 1 -ngl 99 -lm none -r 3`)
 
-| Benchmark (`UD-Q4_K_XL`) | Phase 0 (`4a1463166`, `-ub 512`) | `v2` (`8fc4b357c`, `rq4k=1`) | **`v3-final` `rq4k=1` (`Q8_0` head)** | **`v3-final` `rq4k=1 + rq6k=1`** | **`v3-final` `+ IU4=1` (opt-in)** | Total Gain vs Phase 0 |
-|---|---:|---:|---:|---:|---:|---:|
-| **`pp4096`** (tok/s) | 849.41 | 1,301.32 | **1,317.56** *(bdede3001: 1,314.8)* | **1,320.52 ± 2.09** | **1,378.40 ± 3.72** | **+55.5% (lossless) / +62.3% (IU4)** |
-| **`pp16384`** (tok/s) | 806.34 | 1,212.52 | 1,229.21 ± 0.82 | **1,231.07 ± 0.77** | — | **+52.7%** |
-| **`pp32768`** (tok/s) | 743.97 | 1,128.80 | **1,142.83 ± 0.94** | 1,142.24 ± 0.35 | — | **+53.6%** |
-| **`tg256` AR** (tok/s) | 31.76 | 47.72 | 47.90 ± 0.03 | **49.82 ± 0.03** *(bdede3001: 49.79)* | **49.82 ± 0.05** | **+56.9%** |
+| Benchmark (`UD-Q4_K_XL`) | Phase 0 (`4a1463166`, `-ub 512`) | PR #1 `v3-final` (`9c927e32e`, `-ub 2048`) | Wave 2 (`8e30e271c`) | Wave 2D (`ce1a7e8c0`, `-ub 4096`) | **Wave 2E (`d8f7472e6`, `-ub 2048`)** | **Wave 2E (`d8f7472e6`, `-ub 4096`)** | Gain vs Phase 0 (`-ub 4096`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`pp4096` (`rq4k=1`)** | 849.41 | 1,317.56 | 1,383.95 | 1,859.77 | **1,936.72 ± 1.94** | **2,071.40 ± 3.26** | **+143.9% (2.44×)** |
+| **`pp16384` (`rq4k=1`)** | 806.34 | 1,229.21 | 1,359.58 | 1,820.06 | **1,886.09 ± 0.85** | **2,038.10 ± 1.61** | **+152.8% (2.53×)** |
+| **`pp32768` (`rq4k=1`)** | 743.97 | 1,142.83 | 1,331.15 | 1,767.48 | **1,827.96 ± 0.50** | **1,977.78 ± 0.84** | **+165.8% (2.66×)** |
+| **`pp4096` (`rq4k=0`, FULL `Q8_0` trunk)** | 849.41 | 1,277.63 | — | 1,356.66 | — | **2,057.24 ± 2.87** | **+142.2% (2.42×)** |
+| **`tg256` AR (`rq4k=1`, lossless `Q8_0` head)** | 31.76 | 47.90 | 49.57 | 49.64 | **49.68 ± 0.02** | — | **+56.4%** |
 
-### 2. `-np 1` Agentic Session Replay (Gorgon Halo, `--spec-draft-sampling probabilistic --spec-draft-n-max 2`, `0` GDP splits)
+### 2. `rocprofv3 --kernel-trace` Breakdown (`pp4096`, `-b 4096 -ub 4096`, Steady-State Per-Pass)
 
-| Config (`--requant-trunk-q4k --kv-unified`) | `prose_thinking` Eval / Agg | `code` Eval / Agg (Acc / Len) | `agentic_multiturn` Eval / Agg (Acc / Len) |
-|---|---:|---:|---:|
-| `AR` (no MTP) | 46.95 / 45.26 | 46.97 / 45.27 | 46.86 / 42.42 |
-| `full262k-n2` | 55.37 / 52.33 | 55.95 / 53.35 (49.2% / 1.99) | 63.16 / 54.81 (62.5% / 2.29) |
-| `d2t-32k-corpus-n2` | 57.72 / 54.57 | 59.00 / 56.09 (46.4% / 1.93) | 65.52 / **57.18** (58.7% / 2.18) |
-| **`d2t-32k-corpus-n2 + rq6k`** | **59.78 / 56.40** (+27.3%) | 57.89 / 55.12 (42.0% / 1.84) | **65.87** / 54.58 (+40.6%, 50.1% / 2.14) |
-| **`d2t-48k-corpus-n2`** | 56.61 / 53.48 | **61.36 / 58.22** (+30.6%, 51.6% / 2.03) | 63.21 / 53.53 (51.7% / 2.13) |
+Total GPU time slashed from `6,756 ms` (Wave 2) → **`4,710 ms`** (Wave 2E):
+- **`f16_tile_product_256x128_kernel`**: **`616.4 ms/pass`** (**2.19× faster** than Wave 2D `1,347.1 ms/pass`; `232 VGPRs, 0 spills`)
+- **`mxfp4_regw_moe_kernel` (`W1` + `W2`)**: **`387.2 ms/pass`** (>65% cut from Wave 2)
+- **`hc_write_read_rms_norm_f32_kernel`**: **`137.3 ms/pass`** (-39% vs `226.1 ms/pass`)
+- **`gdp3_prefill`**: `130.0 ms` | **`pack_x`**: `104.6 ms` | **`ssm_conv`**: `85.1 ms` | **`gqa16_d256_fa`**: `76.5 ms` | **`l2_norm`**: `63.4 ms` | **`quantize_mmq_q8_1`**: **`0 ms`** (100% eliminated)
 
-### 3. `-np 4, 8, 12, 16` Continuous-Queue Code Scaling (Gorgon Halo, 35s, `0` GDP splits)
+### 3. `-np 1` Agentic Session Replay (Gorgon Halo, Wave 2E `d8f7472e6`, Lossless `Q8_0` Head)
 
-| `-np` | `AR` Eval/slot / Agg Decode / Agg Wall | `full262k-n2` (`probabilistic`) Eval/slot / Agg Wall (Acc) | `d2t-48k-corpus-n2` (`probabilistic`) Eval/slot / Agg Wall (Acc) |
-|---:|---:|---:|---:|
-| **4** | 27.74 / 111.0 / 103.92 | 28.84 / 105.82 (50.6%) | **28.91 / 108.33** (48.4%, TTFT 1109 ms) |
-| **8** | **18.90 / 151.2 / 140.69** | 17.88 / 131.67 (50.2%) | 17.70 / 130.98 (46.7%) |
-| **12** | **16.12 / 193.4 / 178.29** | **14.69 / 159.68** (`bdede3001`, **176.3** agg decode, 51.1%) | 13.56 / 144.28 (`9c927e32e`) |
-| **16** | **13.59 / 217.4 / 200.31** | 13.56 / 151.74 (`9c927e32e`) | 14.54 / 154.35 (`9c927e32e`) |
+Config: `d2t-48k-corpus-n2`, `--requant-trunk-q4k --kv-unified --spec-draft-sampling probabilistic --spec-draft-n-max 2`, **0** 1-slot GDP splits:
 
-### 4. Strix Halo Noisy-Host Snapshot & XDNA 2 NPU Co-Prefill A/B
+| Category | Eval tok/s | Agg Wall tok/s | Prefill tok/s | p95 TTFT | Draft Accept / Mean Len |
+|---|---:|---:|---:|---:|---:|
+| **`code`** | **64.46** | **58.74** | 224.8 | 929 ms | 44.0% / 1.88 |
+| **`prose_thinking`** | **61.14** | **58.53** | 323.6 | 338 ms | 40.9% / 1.81 |
+| **`agentic_multiturn`** | **71.50** (**2.25×** Phase 0) | **59.71** | 479.5 | 555 ms | 51.3% / 2.15 |
 
-- **Strix Halo (Strix Halo, shared MicroK8s/Jellyfin)**: `56ee60c5f` verified **771/771** `MUL_MAT` ops PASS, `5.1111` PPL (`HLB=0 vs 1` `diff = 0.0`), `-np 12 AR` **178.24 agg wall / 192.8 agg decode tok/s** and `full262k-n2` **158.82 agg wall / 172.7 agg decode tok/s** (`0` GDP splits).
-- **XDNA 2 NPU Co-Prefill (`wt-npu-offload` `e668aad94`, Gorgon Halo, `/dev/accel/accel0`, XRT 2.25.0)**: **0 faults, 0 crashes** across all 9 Tier 1 PPL (`c=512` `HLB=0==1` bit-identical, `c=2048` `+0.15%` PPL) and `llama-bench` runs. Restricting offload to NemoChonk's 28 Shortcut-MoE `ffn_down_shexp` layers hides 100% of `28 × 4.33 ms = 121.2 ms/ubatch` behind the concurrent 512-expert `MXFP4` Shortcut MoE branch, achieving a statistically significant net speedup at `pp16384` on both `Q4_K` (`1,229.79 -> 1,233.54 tok/s`, `+0.30%`, `>7σ`) and `IU4=1` (`1,285.50 -> 1,292.13 tok/s`, `+0.52%`) even with Glimmer's `10.6x` zero-padded xclbin. See [`docs/research/findings-and-roofline.md`](docs/research/findings-and-roofline.md) for the native `peano` xclbin roadmap (`+9%..+13%` projected).
+### 4. `-np 4, 8, 12, 16` Continuous-Queue AR Code Scaling (Gorgon Halo, Wave 2E `d8f7472e6`, `35s`, `0` GDP Splits)
+
+| `-np` | Per-Slot Eval tok/s | Agg Decode tok/s | Agg Wall tok/s | Gain vs PR #1 `v3-final` |
+|---:|---:|---:|---:|---:|
+| **4** | **32.98** | **131.91** | **121.82** | **+17.2% wall / +18.8% decode** |
+| **8** | **24.53** | **196.24** | **179.75** | **+27.8% wall / +29.8% decode** |
+| **12** | **20.05** | **240.57** | **218.78** | **+22.7% wall / +24.4% decode** |
+| **16** | **17.05** | **272.80** | **247.36** | **+23.5% wall / +25.5% decode** |
+
+### 5. Strix Halo Snapshot & XDNA 2 NPU Co-Prefill A/B
+
+- **Strix Halo (`gfx1151`, shared/noisy)**: `56ee60c5f` verified **771/771** `MUL_MAT` ops PASS, `5.1111` PPL (`HLB=0 vs 1` `diff = 0.0`), `-np 12 AR` **178.24 agg wall / 192.8 agg decode tok/s** and `full262k-n2` **158.82 agg wall / 172.7 agg decode tok/s** (`0` GDP splits).
+- **XDNA 2 NPU Co-Prefill (Gorgon Halo, `/dev/accel/accel0`, XRT 2.25.0)**: **0 faults, 0 crashes** across all 9 runs; restricting offload to the 28 Shortcut-MoE `ffn_down_shexp` layers hides 100% of `121.2 ms/ubatch` NPU latency (`+0.30%..+0.52%` at `pp16384` even with a `10.6×` zero-padded xclbin). See [`docs/research/findings-and-roofline.md`](docs/research/findings-and-roofline.md) for the native `peano` xclbin roadmap.
 
 ---
 
 ## Verification Gates (Tier 1 & Tier 4)
 
-- **Op-Level Unit Tests (`test-backend-ops`, `gfx1151`, 0 VGPR/SGPR spills on all custom kernels)**: `MUL_MAT` **4081/4081**, `MUL_MAT_ID` **1804/1804** (`17/17` NemoChonk MXFP4 `M=1..64` on `bdede3001`), `GATED_DELTA_NET` **114/114**, `LIGHTNING_INDEXER` **317/317**, `TOP_K` **536/536**, `HC_READ_RMS_NORM` **6/6**, `HC_WRITE` **3/3**, `NEMOCHONK_MOE_FUSED` **5/5**, `FLASH_ATTN_EXT` (`hsk=256`) **281/281** PASS.
-- **Async/Sync PPL Gate (`HIP_LAUNCH_BLOCKING=0 vs 1`, wikitext-2 4 chunks, c=512)**: `Q8_0` `5.1056` vs `5.1056` (`diff = 0.0`, 2.17s/pass vs Phase 0's 3.48s/pass); `--requant-trunk-q4k` `5.1111` vs `5.1111` (`diff = 0.0`, 2.11s/pass, `+0.0055` vs Q8_0).
-- **Lossless `UD-Q8_K_XL` (`BF16` trunk, PPL=`5.0779`) KLD Gate**: `Q8_0` trunk Cor=`99.93%`, `--requant-trunk-q4k` Cor=`99.54%`, `LLAMA_IU4_PREFILL=0` **0.000000 delta**, opt-in `LLAMA_IU4_PREFILL=1` PPL=`5.5075` (`+0.4295`, default OFF).
-- **Tier 4 Tool-Call & Multi-File Coding**: PASS — valid JSON `tool_calls`, `finish_reason=tool_calls`, **0 leaked `[TOOL_CALLS]`/`[ARGS]` markers** under concurrent streaming, **48.32 tok/s** multi-file coding with `--reasoning-effort high`.
+- **Tier 1 PPL Async/Sync Gate (`wikitext-2`, 4 chunks, `c=512`, `--requant-trunk-q4k --kv-unified`)**: `HIP_LAUNCH_BLOCKING=0` **`5.0989 ± 0.38878`** vs `HIP_LAUNCH_BLOCKING=1` **`5.0989 ± 0.38878`** (**`diff = 0.0000` bit-exact**, within `+0.0017` of Phase 0 `5.0972`).
+- **Op-Level Unit Tests (`test-backend-ops`, `gfx1151`, 0 VGPR/SGPR spills across all custom kernels)**: `MUL_MAT` (`q4_K` & `q8_0`), `MUL_MAT_ID`, `GATED_DELTA_NET`, `SSM_CONV`, `L2_NORM`, `LIGHTNING_INDEXER`, `TOP_K`, `HC_READ_RMS_NORM`, `HC_WRITE`, `NEMOCHONK_MOE_FUSED`, and `FLASH_ATTN_EXT` (`hsk=256`) — **100% PASS**.
+- **Tier 4 Tool-Call Streaming (`[TOOL_CALLS]name[ARGS]{...}`)**: **PASS** (`get_weather({"city": "Tokyo"})`, `finish_reason: "tool_calls"`, `0` leaked markers).
 
 ---
 
@@ -105,19 +113,19 @@ cmake --build build --config Release -j 12 \
 ### Recommended Runtime Commands
 
 ```bash
-# Single/4-slot sweet spot (59.8–65.9 eval tok/s @ -np 1, 108.3 agg wall tok/s @ -np 4):
+# Single/4-slot sweet spot (61–71.5 eval tok/s @ -np 1, 2,071 tok/s prefill):
 ./build/bin/llama-server \
   -m /path/to/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
   -md /path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
-  --no-mmap --no-mmproj -ngl 99 -fa on -b 2048 -ub 2048 \
+  --no-mmap --no-mmproj -ngl 99 -fa on -b 4096 -ub 4096 \
   --min-p 0.005 --temp 1.0 --top-p 1.0 --top-k 0 --reasoning-effort high \
   --requant-trunk-q4k --kv-unified -np 4 \
   --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-sampling probabilistic --spec-draft-p-min 0.0
 
-# High-concurrency AR (-np 12: 178.3 agg wall / 193.4 decode; -np 16: 200.3 agg wall / 217.4 decode):
+# High-concurrency AR (-np 8: 196.2 decode; -np 12: 240.6 decode; -np 16: 272.8 decode / 247.4 wall):
 ./build/bin/llama-server \
   -m /path/to/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
-  --no-mmap --no-mmproj -ngl 99 -fa on -b 2048 -ub 2048 \
+  --no-mmap --no-mmproj -ngl 99 -fa on -b 4096 -ub 4096 \
   --min-p 0.005 --temp 1.0 --top-p 1.0 --top-k 0 --reasoning-effort high \
-  --requant-trunk-q4k --requant-head-q6k --kv-unified -np 16
+  --requant-trunk-q4k --kv-unified -np 16
 ```

@@ -1,0 +1,811 @@
+From 85575d5a322c0b6d2f8ef03cbe9d5423c47f59a3 Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 10:10:09 -0800
+Subject: [PATCH 23/23] hip(gfx1151): Wave 2E glue fusions (fused
+ HC_WRITE+1x/2x HC_READ_RMS_NORM, SSM-conv+QKV L2-norm, fattn-gqa16-d256 -ub
+ 4096 fix)
+
+---
+ ggml/src/ggml-cuda/fattn-gqa16-d256.cu |  16 +-
+ ggml/src/ggml-cuda/fusion.cu           | 177 ++++++++++++++++-
+ ggml/src/ggml-cuda/hc_residual.cu      | 250 +++++++++++++++++++++++++
+ ggml/src/ggml-cuda/hc_residual.cuh     |  19 ++
+ ggml/src/ggml-cuda/ssm-conv.cu         | 159 ++++++++++++++--
+ ggml/src/ggml-cuda/ssm-conv.cuh        |  17 ++
+ src/models/nemochonk.cpp               |   6 +-
+ 7 files changed, 622 insertions(+), 22 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-gqa16-d256.cu
+index 8a8e36e3f..4f9798f05 100644
+--- a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu
++++ b/ggml/src/ggml-cuda/fattn-gqa16-d256.cu
+@@ -782,7 +782,12 @@ gqa16_d256_fa_sparse_hip_kernel(
+ 
+         // 1. Cooperative 16B loads of K[16, 256] and XOR-swizzled V^T[256, 16] (64 threads = 16 keys x 4 threads/key).
+         const uint32_t k_pos = kv_base + min(kr, valid_in_blk - 1u);
+-        const uint32_t kv_i  = is_dense ? (kv_base + kr) : (uint32_t) row_idx_p[k_pos];
++        uint32_t kv_i;
++        if (is_dense) {
++            kv_i = kv_base + kr;
++        } else {
++            kv_i = (uint32_t) row_idx_p[min(k_pos, SPARSE_MAX_VIS - 1u)];
++        }
+ 
+         if (!is_dense && !is_plain_r && kt == 0u) {
+             const uint16_t mb = (kr < valid_in_blk)
+@@ -1084,9 +1089,10 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
+     const ggml_tensor * mask    = dst->src[3];
+     const ggml_tensor * kv_rows = dst->src[5];
+ 
+-    // Sparse-gather path for long context (L > 2048, L <= 65536, no external kv_rows):
+-    // compacts visible key indices per query row so top-2048 sparse masks skip 8x dense masked KV tiles.
+-    const bool use_sparse_gather = (kv_rows == nullptr) && (cfg.L > gqa16_d256_fa::SPARSE_MAX_VIS) && (cfg.L <= 65536u);
++    // Sparse-gather path for long context (L > 4096, L <= 65536, no external kv_rows):
++    // compacts visible key indices per query row so top-2048 sparse masks skip 4-8x dense masked KV tiles.
++    // At L <= 4096, the 8-row/WG dense kernel is faster and needs no vis_idx scratch.
++    const bool use_sparse_gather = (kv_rows == nullptr) && (cfg.L > 4096u) && (cfg.L <= 65536u);
+     if (use_sparse_gather) {
+         const size_t align256 = 256;
+         auto align_up_256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+@@ -1121,7 +1127,7 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
+             const size_t per_row_bytes = sizeof(uint32_t) + (size_t) gqa16_d256_fa::SPARSE_MAX_VIS * sizeof(uint16_t);
+             const size_t usable = ggml_cuda_fattn_gqa::SCRATCH_BYTES - 2 * align256;
+             const uint32_t cap_rows = (uint32_t) (usable / ((size_t) cfg.S * per_row_bytes));
+-            max_r_chunk = std::max(1u, std::min(cfg.R, cap_rows));
++            max_r_chunk = std::max(1u, std::min(cfg.R, std::min(cap_rows, 2048u)));
+             const size_t cnt_bytes = align_up_256((size_t) cfg.S * max_r_chunk * sizeof(uint32_t));
+             const size_t idx_bytes = align_up_256((size_t) cfg.S * max_r_chunk * gqa16_d256_fa::SPARSE_MAX_VIS * sizeof(uint16_t));
+             req_bytes = cnt_bytes + idx_bytes;
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 2fe5a0bd7..a0cdcca21 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1665,6 +1665,85 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
+     args.store_ss = store->nb[2]/sizeof(float);
+     args.n_dst    = n_dst;
+ 
++    // Optional Wave 2E fusion: fuse trailing VIEW+L2_NORM(q), VIEW+L2_NORM(k), VIEW+CONT(v)
++    // directly into ssm_conv_state_f4_qkv_l2norm, completely skipping the intermediate mixed buffer!
++    static const bool disable_qkv_l2 = []() {
++        const char * env = getenv("GGML_CUDA_DISABLE_SSM_QKV_L2_FUSE");
++        return env != nullptr && atoi(env) != 0;
++    }();
++    if (!disable_qkv_l2 && i + 15 < cgraph->n_nodes &&
++        ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 &&
++        (C % 512 == 0) &&
++        ((args.x_st & 3) == 0) && ((args.x_ss & 3) == 0) &&
++        ((args.state_sj & 3) == 0) && ((args.state_ss & 3) == 0) &&
++        ((args.store_sj & 3) == 0) && ((args.store_ss & 3) == 0) &&
++        (((uintptr_t) args.x & 15u) == 0u) &&
++        (((uintptr_t) args.state & 15u) == 0u) &&
++        (((uintptr_t) args.store & 15u) == 0u)) {
++        const ggml_tensor * vq = cgraph->nodes[i + 10];
++        ggml_tensor *       q  = cgraph->nodes[i + 11];
++        const ggml_tensor * vk = cgraph->nodes[i + 12];
++        ggml_tensor *       k  = cgraph->nodes[i + 13];
++        const ggml_tensor * vv = cgraph->nodes[i + 14];
++        ggml_tensor *       v  = cgraph->nodes[i + 15];
++
++        if (vq->op == GGML_OP_VIEW && q->op == GGML_OP_L2_NORM &&
++            vk->op == GGML_OP_VIEW && k->op == GGML_OP_L2_NORM &&
++            vv->op == GGML_OP_VIEW && v->op == GGML_OP_CONT &&
++            vq->view_src == silu && vk->view_src == silu && vv->view_src == silu &&
++            q->src[0] == vq && k->src[0] == vk && v->src[0] == vv &&
++            ggml_node_get_use_count(cgraph, i + 9) == 3 && (silu->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
++            ggml_node_has_n_uses(cgraph, i + 10, 1) &&
++            ggml_node_has_n_uses(cgraph, i + 12, 1) &&
++            ggml_node_has_n_uses(cgraph, i + 14, 1) &&
++            q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
++            ggml_is_contiguous(q) && ggml_is_contiguous(k) && ggml_is_contiguous(v) &&
++            vq->ne[0] == 128 && vk->ne[0] == 128 &&
++            vq->ne[3] == n_t * S && vk->ne[3] == n_t * S && vv->ne[3] == n_t * S) {
++            const int64_t q_w = vq->ne[0] * vq->ne[1] * vq->ne[2];
++            const int64_t k_w = vk->ne[0] * vk->ne[1] * vk->ne[2];
++            const int64_t v_w = vv->ne[0] * vv->ne[1] * vv->ne[2];
++            const int64_t q_end = q_w;
++            const int64_t k_end = q_w + k_w;
++            const bool layout_ok =
++                (q_w % 128 == 0) && (k_w % 128 == 0) && (v_w % 4 == 0) && (q_w + k_w + v_w == C) &&
++                vq->view_offs == 0 &&
++                vk->view_offs == (size_t) q_end * sizeof(float) &&
++                vv->view_offs == (size_t) k_end * sizeof(float) &&
++                vq->nb[1] == (size_t) vq->ne[0] * sizeof(float) &&
++                vq->nb[2] == (size_t) (vq->ne[0] * vq->ne[1]) * sizeof(float) &&
++                vq->nb[3] == silu->nb[1] &&
++                vk->nb[1] == (size_t) vk->ne[0] * sizeof(float) &&
++                vk->nb[2] == (size_t) (vk->ne[0] * vk->ne[1]) * sizeof(float) &&
++                vk->nb[3] == silu->nb[1] &&
++                vv->nb[1] == (size_t) vv->ne[0] * sizeof(float) &&
++                vv->nb[2] == (size_t) (vv->ne[0] * vv->ne[1]) * sizeof(float) &&
++                vv->nb[3] == silu->nb[1] &&
++                ggml_nelements(q) == q_w * n_t * S &&
++                ggml_nelements(k) == k_w * n_t * S &&
++                ggml_nelements(v) == v_w * n_t * S &&
++                (((uintptr_t) q->data & 15u) == 0u) &&
++                (((uintptr_t) k->data & 15u) == 0u) &&
++                (((uintptr_t) v->data & 15u) == 0u);
++            if (layout_ok) {
++                bool overlap = ggml_cuda_tensors_overlap(q, k) || ggml_cuda_tensors_overlap(q, v) || ggml_cuda_tensors_overlap(k, v);
++                for (const ggml_tensor * src : { hist, cols, x, w }) {
++                    if (ggml_cuda_tensors_overlap(q, src) || ggml_cuda_tensors_overlap(k, src) || ggml_cuda_tensors_overlap(v, src)) {
++                        overlap = true;
++                    }
++                }
++                if (!overlap) {
++                    float eps_q = 0.0f, eps_k = 0.0f;
++                    memcpy(&eps_q, q->op_params, sizeof(float));
++                    memcpy(&eps_k, k->op_params, sizeof(float));
++                    ggml_cuda_fusion_count(cuda_ctx->device, "SSM_CONV_HIST_QKV_L2NORM");
++                    ggml_cuda_op_ssm_conv_state_qkv_l2norm(*cuda_ctx, args, w, C, n_t, S, q_end, k_end, eps_q, eps_k, q, k, v);
++                    return 15;
++                }
++            }
++        }
++    }
++
+     ggml_cuda_fusion_count(cuda_ctx->device, "SSM_CONV_HIST");
+     ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
+     return n - 1;
+@@ -1929,6 +2008,26 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx,
+ 
+     if (ggml_cuda_gather_nodes(cgraph, moved, end, state)) {
+         params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x), silu);
++        if (hist && silu_idx + 6 < cgraph->n_nodes) {
++            const ggml_tensor * vq = cgraph->nodes[silu_idx + 1];
++            ggml_tensor *       q  = cgraph->nodes[silu_idx + 2];
++            const ggml_tensor * vk = cgraph->nodes[silu_idx + 3];
++            ggml_tensor *       k  = cgraph->nodes[silu_idx + 4];
++            const ggml_tensor * vv = cgraph->nodes[silu_idx + 5];
++            ggml_tensor *       v  = cgraph->nodes[silu_idx + 6];
++            if (vq->op == GGML_OP_VIEW && q->op == GGML_OP_L2_NORM &&
++                vk->op == GGML_OP_VIEW && k->op == GGML_OP_L2_NORM &&
++                vv->op == GGML_OP_VIEW && v->op == GGML_OP_CONT &&
++                vq->view_src == silu && vk->view_src == silu && vv->view_src == silu &&
++                q->src[0] == vq && k->src[0] == vk && v->src[0] == vv) {
++                for (ggml_tensor * dst_t : { q, k, v }) {
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x), dst_t);
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(win->src[0]), dst_t);
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(win->src[1]), dst_t);
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(conv->src[1]), dst_t);
++                }
++            }
++        }
+     }
+ }
+ 
+@@ -2769,6 +2868,56 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+                 ggml_cuda_tensors_overlap(hc_write.update, hc_write.dst)) {
+                 // memory aliases in an unsupported way; fall back
+             } else {
++                static const bool disable_hc_wr_fuse = []() {
++                    const char * env = getenv("GGML_CUDA_DISABLE_HC_WRITE_READ_FUSE");
++                    return env != nullptr && atoi(env) != 0;
++                }();
++                if (!disable_hc_wr_fuse && hc_write.last_idx + 1 < cgraph->n_nodes) {
++                    ggml_cuda_hc_read_match hc_read1;
++                    if (ggml_cuda_match_hc_read_rms_norm(cgraph, hc_write.last_idx + 1, hc_read1) &&
++                        hc_read1.streams == hc_write.dst &&
++                        hc_read1.dst->ne[1] >= 17 &&
++                        hc_read1.dst->ne[0] <= 4096 && (hc_read1.dst->ne[0] & 3) == 0 &&
++                        ggml_cuda_convert_scratch(hc_read1.dst) == nullptr &&
++                        !ggml_cuda_tensors_overlap(hc_write.mix, hc_read1.dst) &&
++                        !ggml_cuda_tensors_overlap(hc_write.weights, hc_read1.dst) &&
++                        !ggml_cuda_tensors_overlap(hc_write.streams, hc_read1.dst) &&
++                        !ggml_cuda_tensors_overlap(hc_write.update, hc_read1.dst) &&
++                        !ggml_cuda_tensors_overlap(hc_write.dst, hc_read1.dst) &&
++                        !ggml_cuda_tensors_overlap(hc_read1.weights, hc_read1.dst) &&
++                        (!hc_read1.norm_w || !ggml_cuda_tensors_overlap(hc_read1.norm_w, hc_read1.dst))) {
++                        ggml_cuda_hc_read_match hc_read2;
++                        bool has_read2 = false;
++                        if (hc_read1.last_idx + 1 < cgraph->n_nodes &&
++                            ggml_cuda_match_hc_read_rms_norm(cgraph, hc_read1.last_idx + 1, hc_read2) &&
++                            hc_read2.streams == hc_write.dst &&
++                            hc_read2.dst->ne[0] == hc_read1.dst->ne[0] &&
++                            hc_read2.dst->ne[1] == hc_read1.dst->ne[1] &&
++                            ggml_cuda_convert_scratch(hc_read2.dst) == nullptr &&
++                            !ggml_cuda_tensors_overlap(hc_write.mix, hc_read2.dst) &&
++                            !ggml_cuda_tensors_overlap(hc_write.weights, hc_read2.dst) &&
++                            !ggml_cuda_tensors_overlap(hc_write.streams, hc_read2.dst) &&
++                            !ggml_cuda_tensors_overlap(hc_write.update, hc_read2.dst) &&
++                            !ggml_cuda_tensors_overlap(hc_write.dst, hc_read2.dst) &&
++                            !ggml_cuda_tensors_overlap(hc_read1.dst, hc_read2.dst) &&
++                            !ggml_cuda_tensors_overlap(hc_read1.weights, hc_read2.dst) &&
++                            (!hc_read1.norm_w || !ggml_cuda_tensors_overlap(hc_read1.norm_w, hc_read2.dst)) &&
++                            !ggml_cuda_tensors_overlap(hc_read2.weights, hc_read2.dst) &&
++                            (!hc_read2.norm_w || !ggml_cuda_tensors_overlap(hc_read2.norm_w, hc_read2.dst))) {
++                            has_read2 = true;
++                        }
++                        ggml_cuda_fusion_count(cuda_ctx->device, has_read2 ? "HC_WRITE+2xHC_READ_RMS_NORM" : "HC_WRITE+HC_READ_RMS_NORM");
++                        ggml_cuda_op_hc_write_read_rms_norm(
++                            *cuda_ctx,
++                            hc_write.mix, hc_write.weights, hc_write.streams, hc_write.update, hc_write.dst,
++                            hc_read1.weights, hc_read1.norm_w, hc_read1.dst, hc_read1.eps,
++                            has_read2 ? hc_read2.weights : nullptr,
++                            has_read2 ? hc_read2.norm_w  : nullptr,
++                            has_read2 ? hc_read2.dst     : nullptr,
++                            has_read2 ? hc_read2.eps     : 0.0f);
++                        return (has_read2 ? hc_read2.last_idx : hc_read1.last_idx) - i;
++                    }
++                }
+                 ggml_cuda_fusion_count(cuda_ctx->device, "HC_WRITE");
+                 ggml_cuda_op_hc_write(*cuda_ctx, hc_write.mix, hc_write.weights, hc_write.streams, hc_write.update, hc_write.dst);
+                 return hc_write.last_idx - i;
+@@ -3541,7 +3690,33 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hc_write.weights), hc_write.dst);
+                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hc_write.streams), hc_write.dst);
+                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hc_write.update), hc_write.dst);
+-                i = hc_write.last_idx;
++                int next_i = hc_write.last_idx;
++                ggml_cuda_hc_read_match hc_read1;
++                if (hc_write.last_idx + 1 < cgraph->n_nodes &&
++                    ggml_cuda_match_hc_read_rms_norm(cgraph, hc_write.last_idx + 1, hc_read1) &&
++                    hc_read1.streams == hc_write.dst) {
++                    for (const ggml_tensor * t : { hc_write.mix, hc_write.weights, hc_write.streams, hc_write.update,
++                                                   (const ggml_tensor *) hc_write.dst, hc_read1.weights, hc_read1.norm_w }) {
++                        if (t) {
++                            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), hc_read1.dst);
++                        }
++                    }
++                    next_i = hc_read1.last_idx;
++                    ggml_cuda_hc_read_match hc_read2;
++                    if (hc_read1.last_idx + 1 < cgraph->n_nodes &&
++                        ggml_cuda_match_hc_read_rms_norm(cgraph, hc_read1.last_idx + 1, hc_read2) &&
++                        hc_read2.streams == hc_write.dst) {
++                        for (const ggml_tensor * t : { hc_write.mix, hc_write.weights, hc_write.streams, hc_write.update,
++                                                       (const ggml_tensor *) hc_write.dst, hc_read1.weights, hc_read1.norm_w,
++                                                       (const ggml_tensor *) hc_read1.dst, hc_read2.weights, hc_read2.norm_w }) {
++                            if (t) {
++                                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), hc_read2.dst);
++                            }
++                        }
++                        next_i = hc_read2.last_idx;
++                    }
++                }
++                i = next_i;
+                 continue;
+             }
+         }
+diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.cu
+index d5a7cfa7c..d554beec3 100644
+--- a/ggml/src/ggml-cuda/hc_residual.cu
++++ b/ggml/src/ggml-cuda/hc_residual.cu
+@@ -251,6 +251,191 @@ static __global__ void hc_write_f32_kernel(
+     }
+ }
+ 
++template <bool has_read2>
++__launch_bounds__(HC_READ_BLOCK_SIZE, 2)
++static __global__ void hc_write_read_rms_norm_f32_kernel(
++        const float * __restrict__ mix,
++        const float * __restrict__ w_write,
++        const float * __restrict__ streams,
++        const float * __restrict__ update,
++        float       * __restrict__ streams_dst,
++        const float * __restrict__ w_read1,
++        const float * __restrict__ norm_w1,
++        float       * __restrict__ dst1,
++        const float * __restrict__ w_read2,
++        const float * __restrict__ norm_w2,
++        float       * __restrict__ dst2,
++        const int n_embd,
++        const int64_t dst1_stride,
++        const int64_t dst2_stride,
++        const float eps1,
++        const float eps2) {
++    const int tid = threadIdx.x;
++    const int tok = blockIdx.x;
++
++    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
++    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
++    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
++    const float ww0 = w_write[0], ww1 = w_write[1], ww2 = w_write[2];
++    const float wr1_0 = w_read1[0], wr1_1 = w_read1[1], wr1_2 = w_read1[2];
++    float wr2_0 = 0.0f, wr2_1 = 0.0f, wr2_2 = 0.0f;
++    if constexpr (has_read2) {
++        wr2_0 = w_read2[0];
++        wr2_1 = w_read2[1];
++        wr2_2 = w_read2[2];
++    }
++
++    const int n_vec4 = n_embd >> 2;
++    const float4 * __restrict__ s4_tok  = reinterpret_cast<const float4 *>(streams + static_cast<int64_t>(tok) * n_embd * 3);
++    const float4 * __restrict__ u4_tok  = reinterpret_cast<const float4 *>(update  + static_cast<int64_t>(tok) * n_embd);
++    float4       * __restrict__ sd4_tok = reinterpret_cast<float4 *>(streams_dst   + static_cast<int64_t>(tok) * n_embd * 3);
++    float4       * __restrict__ d1_tok  = reinterpret_cast<float4 *>(dst1 + static_cast<int64_t>(tok) * dst1_stride);
++    float4       * __restrict__ d2_tok  = has_read2 ? reinterpret_cast<float4 *>(dst2 + static_cast<int64_t>(tok) * dst2_stride) : nullptr;
++
++    float4 reg1[HC_READ_MAX_REG / 4];
++    float4 reg2[has_read2 ? (HC_READ_MAX_REG / 4) : 1];
++    float sum_sq1 = 0.0f;
++    float sum_sq2 = 0.0f;
++
++#pragma unroll
++    for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++        const int v = tid + r * HC_READ_BLOCK_SIZE;
++        if (v < n_vec4) {
++            const float4 sA = s4_tok[v * 3 + 0]; // [s0_0, s1_0, s2_0, s0_1]
++            const float4 sB = s4_tok[v * 3 + 1]; // [s1_1, s2_1, s0_2, s1_2]
++            const float4 sC = s4_tok[v * 3 + 2]; // [s2_2, s0_3, s1_3, s2_3]
++            const float4 u  = u4_tok[v];
++
++            float4 oA, oB, oC;
++            oA.x = fmaf(ww0, u.x, fmaf(m02, sA.z, fmaf(m01, sA.y, m00 * sA.x)));
++            oA.y = fmaf(ww1, u.x, fmaf(m12, sA.z, fmaf(m11, sA.y, m10 * sA.x)));
++            oA.z = fmaf(ww2, u.x, fmaf(m22, sA.z, fmaf(m21, sA.y, m20 * sA.x)));
++
++            oA.w = fmaf(ww0, u.y, fmaf(m02, sB.y, fmaf(m01, sB.x, m00 * sA.w)));
++            oB.x = fmaf(ww1, u.y, fmaf(m12, sB.y, fmaf(m11, sB.x, m10 * sA.w)));
++            oB.y = fmaf(ww2, u.y, fmaf(m22, sB.y, fmaf(m21, sB.x, m20 * sA.w)));
++
++            oB.z = fmaf(ww0, u.z, fmaf(m02, sC.x, fmaf(m01, sB.w, m00 * sB.z)));
++            oB.w = fmaf(ww1, u.z, fmaf(m12, sC.x, fmaf(m11, sB.w, m10 * sB.z)));
++            oC.x = fmaf(ww2, u.z, fmaf(m22, sC.x, fmaf(m21, sB.w, m20 * sB.z)));
++
++            oC.y = fmaf(ww0, u.w, fmaf(m02, sC.w, fmaf(m01, sC.z, m00 * sC.y)));
++            oC.z = fmaf(ww1, u.w, fmaf(m12, sC.w, fmaf(m11, sC.z, m10 * sC.y)));
++            oC.w = fmaf(ww2, u.w, fmaf(m22, sC.w, fmaf(m21, sC.z, m20 * sC.y)));
++
++            sd4_tok[v * 3 + 0] = oA;
++            sd4_tok[v * 3 + 1] = oB;
++            sd4_tok[v * 3 + 2] = oC;
++
++            float4 val1;
++            val1.x = fmaf(wr1_2, oA.z, fmaf(wr1_1, oA.y, wr1_0 * oA.x));
++            val1.y = fmaf(wr1_2, oB.y, fmaf(wr1_1, oB.x, wr1_0 * oA.w));
++            val1.z = fmaf(wr1_2, oC.x, fmaf(wr1_1, oB.w, wr1_0 * oB.z));
++            val1.w = fmaf(wr1_2, oC.w, fmaf(wr1_1, oC.z, wr1_0 * oC.y));
++            reg1[r] = val1;
++            sum_sq1 = fmaf(val1.x, val1.x, fmaf(val1.y, val1.y, fmaf(val1.z, val1.z, fmaf(val1.w, val1.w, sum_sq1))));
++
++            if constexpr (has_read2) {
++                float4 val2;
++                val2.x = fmaf(wr2_2, oA.z, fmaf(wr2_1, oA.y, wr2_0 * oA.x));
++                val2.y = fmaf(wr2_2, oB.y, fmaf(wr2_1, oB.x, wr2_0 * oA.w));
++                val2.z = fmaf(wr2_2, oC.x, fmaf(wr2_1, oB.w, wr2_0 * oB.z));
++                val2.w = fmaf(wr2_2, oC.w, fmaf(wr2_1, oC.z, wr2_0 * oC.y));
++                reg2[r] = val2;
++                sum_sq2 = fmaf(val2.x, val2.x, fmaf(val2.y, val2.y, fmaf(val2.z, val2.z, fmaf(val2.w, val2.w, sum_sq2))));
++            }
++        }
++    }
++
++    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++    constexpr int n_warps   = HC_READ_BLOCK_SIZE / warp_size;
++    __shared__ float smem_sum1[n_warps];
++    __shared__ float smem_sum2[has_read2 ? n_warps : 1];
++
++    sum_sq1 = warp_reduce_sum<warp_size>(sum_sq1);
++    if constexpr (has_read2) {
++        sum_sq2 = warp_reduce_sum<warp_size>(sum_sq2);
++    }
++    if (tid % warp_size == 0) {
++        smem_sum1[tid / warp_size] = sum_sq1;
++        if constexpr (has_read2) {
++            smem_sum2[tid / warp_size] = sum_sq2;
++        }
++    }
++    __syncthreads();
++
++    float total_sq1 = (tid < n_warps) ? smem_sum1[tid] : 0.0f;
++    float total_sq2 = 0.0f;
++    if constexpr (has_read2) {
++        total_sq2 = (tid < n_warps) ? smem_sum2[tid] : 0.0f;
++    }
++    if (tid < warp_size) {
++        total_sq1 = warp_reduce_sum<warp_size>(total_sq1);
++        if constexpr (has_read2) {
++            total_sq2 = warp_reduce_sum<warp_size>(total_sq2);
++        }
++        if (tid == 0) {
++            smem_sum1[0] = rsqrtf(total_sq1 / static_cast<float>(n_embd) + eps1);
++            if constexpr (has_read2) {
++                smem_sum2[0] = rsqrtf(total_sq2 / static_cast<float>(n_embd) + eps2);
++            }
++        }
++    }
++    __syncthreads();
++
++    const float inv_rms1 = smem_sum1[0];
++    if (norm_w1 != nullptr) {
++        const float4 * __restrict__ nw4 = reinterpret_cast<const float4 *>(norm_w1);
++#pragma unroll
++        for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++            const int v = tid + r * HC_READ_BLOCK_SIZE;
++            if (v < n_vec4) {
++                const float4 nw = nw4[v];
++                const float4 x  = reg1[r];
++                d1_tok[v] = make_float4(x.x * inv_rms1 * nw.x, x.y * inv_rms1 * nw.y,
++                                        x.z * inv_rms1 * nw.z, x.w * inv_rms1 * nw.w);
++            }
++        }
++    } else {
++#pragma unroll
++        for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++            const int v = tid + r * HC_READ_BLOCK_SIZE;
++            if (v < n_vec4) {
++                const float4 x = reg1[r];
++                d1_tok[v] = make_float4(x.x * inv_rms1, x.y * inv_rms1, x.z * inv_rms1, x.w * inv_rms1);
++            }
++        }
++    }
++
++    if constexpr (has_read2) {
++        const float inv_rms2 = smem_sum2[0];
++        if (norm_w2 != nullptr) {
++            const float4 * __restrict__ nw4 = reinterpret_cast<const float4 *>(norm_w2);
++#pragma unroll
++            for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++                const int v = tid + r * HC_READ_BLOCK_SIZE;
++                if (v < n_vec4) {
++                    const float4 nw = nw4[v];
++                    const float4 x  = reg2[r];
++                    d2_tok[v] = make_float4(x.x * inv_rms2 * nw.x, x.y * inv_rms2 * nw.y,
++                                            x.z * inv_rms2 * nw.z, x.w * inv_rms2 * nw.w);
++                }
++            }
++        } else {
++#pragma unroll
++            for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++                const int v = tid + r * HC_READ_BLOCK_SIZE;
++                if (v < n_vec4) {
++                    const float4 x = reg2[r];
++                    d2_tok[v] = make_float4(x.x * inv_rms2, x.y * inv_rms2, x.z * inv_rms2, x.w * inv_rms2);
++                }
++            }
++        }
++    } else {
++        GGML_UNUSED_VARS(w_read2, norm_w2, dst2, dst2_stride, eps2, d2_tok, reg2, sum_sq2);
++    }
++}
++
+ } // namespace
+ 
+ void ggml_cuda_op_hc_read_rms_norm(
+@@ -341,3 +526,68 @@ void ggml_cuda_op_hc_write(
+         static_cast<float *>(dst->data),
+         n_cols);
+ }
++
++void ggml_cuda_op_hc_write_read_rms_norm(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * mix,
++        const ggml_tensor * w_write,
++        const ggml_tensor * streams,
++        const ggml_tensor * update,
++        ggml_tensor * streams_dst,
++        const ggml_tensor * w_read1,
++        const ggml_tensor * norm_w1,
++        ggml_tensor * dst1,
++        float eps1,
++        const ggml_tensor * w_read2,
++        const ggml_tensor * norm_w2,
++        ggml_tensor * dst2,
++        float eps2) {
++    GGML_ASSERT(mix->type == GGML_TYPE_F32 && w_write->type == GGML_TYPE_F32);
++    GGML_ASSERT(streams->type == GGML_TYPE_F32 && update->type == GGML_TYPE_F32 && streams_dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(w_read1->type == GGML_TYPE_F32 && dst1->type == GGML_TYPE_F32);
++    GGML_ASSERT(norm_w1 == nullptr || norm_w1->type == GGML_TYPE_F32);
++    GGML_ASSERT(streams->ne[0] == 3 && streams_dst->ne[0] == 3);
++
++    const int n_embd   = static_cast<int>(dst1->ne[0]);
++    const int n_tokens = static_cast<int>(dst1->ne[1] * dst1->ne[2] * dst1->ne[3]);
++    GGML_ASSERT(n_embd <= HC_READ_BLOCK_SIZE * HC_READ_MAX_REG && (n_embd & 3) == 0);
++
++    const int64_t dst1_stride = dst1->nb[1] / sizeof(float);
++    const int64_t dst2_stride = dst2 ? (dst2->nb[1] / sizeof(float)) : 0;
++
++    const dim3 grid_dims(n_tokens, 1, 1);
++    const dim3 block_dims(HC_READ_BLOCK_SIZE, 1, 1);
++    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
++
++    if (dst2 != nullptr) {
++        ggml_cuda_kernel_launch(
++            hc_write_read_rms_norm_f32_kernel<true>, launch_params,
++            static_cast<const float *>(mix->data),
++            static_cast<const float *>(w_write->data),
++            static_cast<const float *>(streams->data),
++            static_cast<const float *>(update->data),
++            static_cast<float *>(streams_dst->data),
++            static_cast<const float *>(w_read1->data),
++            norm_w1 ? static_cast<const float *>(norm_w1->data) : nullptr,
++            static_cast<float *>(dst1->data),
++            static_cast<const float *>(w_read2->data),
++            norm_w2 ? static_cast<const float *>(norm_w2->data) : nullptr,
++            static_cast<float *>(dst2->data),
++            n_embd, dst1_stride, dst2_stride, eps1, eps2);
++    } else {
++        ggml_cuda_kernel_launch(
++            hc_write_read_rms_norm_f32_kernel<false>, launch_params,
++            static_cast<const float *>(mix->data),
++            static_cast<const float *>(w_write->data),
++            static_cast<const float *>(streams->data),
++            static_cast<const float *>(update->data),
++            static_cast<float *>(streams_dst->data),
++            static_cast<const float *>(w_read1->data),
++            norm_w1 ? static_cast<const float *>(norm_w1->data) : nullptr,
++            static_cast<float *>(dst1->data),
++            static_cast<const float *>(nullptr),
++            static_cast<const float *>(nullptr),
++            static_cast<float *>(nullptr),
++            n_embd, dst1_stride, int64_t(0), eps1, 0.0f);
++    }
++}
+diff --git a/ggml/src/ggml-cuda/hc_residual.cuh b/ggml/src/ggml-cuda/hc_residual.cuh
+index 122698434..69e202170 100644
+--- a/ggml/src/ggml-cuda/hc_residual.cuh
++++ b/ggml/src/ggml-cuda/hc_residual.cuh
+@@ -23,3 +23,22 @@ void ggml_cuda_op_hc_write(
+     const ggml_tensor * streams,
+     const ggml_tensor * update,
+     ggml_tensor * dst);
++
++// Fused 3-stream hyper-connection write + 1 or 2 immediate read+RMSNorms on the updated streams.
++// Eliminates reading back the 3-stream residual buffer once (or twice on MoE shortcut layers).
++// Requires n_embd <= 4096 and (n_embd % 4) == 0. Safe when streams_dst aliases streams.
++void ggml_cuda_op_hc_write_read_rms_norm(
++    ggml_backend_cuda_context & ctx,
++    const ggml_tensor * mix,
++    const ggml_tensor * w_write,
++    const ggml_tensor * streams,
++    const ggml_tensor * update,
++    ggml_tensor * streams_dst,
++    const ggml_tensor * w_read1,
++    const ggml_tensor * norm_w1,
++    ggml_tensor * dst1,
++    float eps1,
++    const ggml_tensor * w_read2 = nullptr,
++    const ggml_tensor * norm_w2 = nullptr,
++    ggml_tensor * dst2 = nullptr,
++    float eps2 = 0.0f);
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cu b/ggml/src/ggml-cuda/ssm-conv.cu
+index f6094d5fa..bbb4a7c2c 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cu
++++ b/ggml/src/ggml-cuda/ssm-conv.cu
+@@ -1,5 +1,6 @@
+ #include "common-context.cuh"
+ #include "common-launch.cuh"
++#include "common-reduce.cuh"
+ #include "convert.cuh"
+ #include "ssm-conv.cuh"
+ #include "unary.cuh"
+@@ -237,16 +238,11 @@ static __global__ void __launch_bounds__(threads) ssm_conv_state_f4(
+     const float4 * s_seq4  = reinterpret_cast<const float4 *>(args.state + bidx * args.state_ss + c4);
+     const float4 * x_seq4  = reinterpret_cast<const float4 *>(args.x + bidx * args.x_ss + c4);
+ 
+-    float4 w[d_conv];
+     ggml_cuda_pdl_sync();
+-#pragma unroll
+-    for (size_t j = 0; j < d_conv; j++) {
+-        w[j] = make_float4(
+-            w_base[0 * stride_w + j],
+-            w_base[1 * stride_w + j],
+-            w_base[2 * stride_w + j],
+-            w_base[3 * stride_w + j]);
+-    }
++    const float4 w0 = make_float4(w_base[0 * stride_w + 0], w_base[1 * stride_w + 0], w_base[2 * stride_w + 0], w_base[3 * stride_w + 0]);
++    const float4 w1 = make_float4(w_base[0 * stride_w + 1], w_base[1 * stride_w + 1], w_base[2 * stride_w + 1], w_base[3 * stride_w + 1]);
++    const float4 w2 = make_float4(w_base[0 * stride_w + 2], w_base[1 * stride_w + 2], w_base[2 * stride_w + 2], w_base[3 * stride_w + 2]);
++    const float4 w3 = make_float4(w_base[0 * stride_w + 3], w_base[1 * stride_w + 3], w_base[2 * stride_w + 3], w_base[3 * stride_w + 3]);
+ 
+     float4 win0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+     float4 win1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+@@ -273,10 +269,10 @@ static __global__ void __launch_bounds__(threads) ssm_conv_state_f4(
+     for (int64_t i = t_begin; i < t_end; i++) {
+         const float4 x3 = col4(i + 3);
+ 
+-        const float sx = fmaf(x3.x, w[3].x, fmaf(x2.x, w[2].x, fmaf(x1.x, w[1].x, x0.x * w[0].x)));
+-        const float sy = fmaf(x3.y, w[3].y, fmaf(x2.y, w[2].y, fmaf(x1.y, w[1].y, x0.y * w[0].y)));
+-        const float sz = fmaf(x3.z, w[3].z, fmaf(x2.z, w[2].z, fmaf(x1.z, w[1].z, x0.z * w[0].z)));
+-        const float sw = fmaf(x3.w, w[3].w, fmaf(x2.w, w[2].w, fmaf(x1.w, w[1].w, x0.w * w[0].w)));
++        const float sx = fmaf(x3.x, w3.x, fmaf(x2.x, w2.x, fmaf(x1.x, w1.x, x0.x * w0.x)));
++        const float sy = fmaf(x3.y, w3.y, fmaf(x2.y, w2.y, fmaf(x1.y, w1.y, x0.y * w0.y)));
++        const float sz = fmaf(x3.z, w3.z, fmaf(x2.z, w2.z, fmaf(x1.z, w1.z, x0.z * w0.z)));
++        const float sw = fmaf(x3.w, w3.w, fmaf(x2.w, w2.w, fmaf(x1.w, w1.w, x0.w * w0.w)));
+         y_base4[i * stride_y4] = make_float4(
+             ggml_cuda_op_silu_single(sx),
+             ggml_cuda_op_silu_single(sy),
+@@ -297,6 +293,115 @@ static __global__ void __launch_bounds__(threads) ssm_conv_state_f4(
+     }
+ }
+ 
++// Fused vectorized float4 ssm_conv_state + SiLU + in-wave L2-norm(q, k) + direct contiguous split(v).
++// 128 threads = 4 waves of 32 lanes; each lane processes 4 channels -> 1 wave = 128 channels = 1 full d=128 head!
++// Zero LDS, zero extra barriers, zero spills, wave-uniform q/k/v region selection.
++template <size_t threads, size_t d_conv>
++static __global__ void __launch_bounds__(threads) ssm_conv_state_f4_qkv_l2norm(
++        const ggml_cuda_ssm_conv_state<float> args,
++        const float * __restrict__ w_ptr,
++        const int src1_nb1,
++        float * __restrict__ q_dst,
++        float * __restrict__ k_dst,
++        float * __restrict__ v_dst,
++        const int64_t C,
++        const int64_t n_t,
++        const int64_t q_end,
++        const int64_t k_end,
++        const float eps_q,
++        const float eps_k) {
++    ggml_cuda_pdl_lc();
++    const int tid  = threadIdx.x;
++    const int bidx = blockIdx.x;
++    const int bidy = blockIdx.y;
++
++    const int64_t t_begin = (int64_t) blockIdx.z * conv_state_seg;
++    const int64_t t_end   = min(n_t, t_begin + conv_state_seg);
++    if (t_begin >= n_t) {
++        return;
++    }
++
++    const int64_t c4 = ((int64_t) bidy * threads + tid) * 4;
++
++    const int stride_w = src1_nb1 / (int) sizeof(float);
++    const int x_st4    = (int) (args.x_st >> 2);
++    const int s_sj4    = (int) (args.state_sj >> 2);
++    const int st_sj4   = (int) (args.store_sj >> 2);
++
++    const float *  w_base = w_ptr + c4 * stride_w;
++    const float4 * s_seq4 = reinterpret_cast<const float4 *>(args.state + bidx * args.state_ss + c4);
++    const float4 * x_seq4 = reinterpret_cast<const float4 *>(args.x + bidx * args.x_ss + c4);
++
++    const bool is_q = (c4 < q_end);
++    const bool is_k = (!is_q && c4 < k_end);
++    const int64_t out_stride4 = is_q ? (q_end >> 2) : (is_k ? ((k_end - q_end) >> 2) : ((C - k_end) >> 2));
++    const int64_t out_col4    = is_q ? (c4 >> 2)    : (is_k ? ((c4 - q_end) >> 2)    : ((c4 - k_end) >> 2));
++    float4 * out_base4 = reinterpret_cast<float4 *>(is_q ? q_dst : (is_k ? k_dst : v_dst))
++                       + (bidx * n_t) * out_stride4 + out_col4;
++    const float eps_sq = is_q ? (eps_q * eps_q) : (eps_k * eps_k);
++
++    ggml_cuda_pdl_sync();
++    const float4 w0 = make_float4(w_base[0 * stride_w + 0], w_base[1 * stride_w + 0], w_base[2 * stride_w + 0], w_base[3 * stride_w + 0]);
++    const float4 w1 = make_float4(w_base[0 * stride_w + 1], w_base[1 * stride_w + 1], w_base[2 * stride_w + 1], w_base[3 * stride_w + 1]);
++    const float4 w2 = make_float4(w_base[0 * stride_w + 2], w_base[1 * stride_w + 2], w_base[2 * stride_w + 2], w_base[3 * stride_w + 2]);
++    const float4 w3 = make_float4(w_base[0 * stride_w + 3], w_base[1 * stride_w + 3], w_base[2 * stride_w + 3], w_base[3 * stride_w + 3]);
++
++    float4 win0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    float4 win1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    float4 win2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    if (t_begin == 0) {
++        const int64_t jc0 = args.cols ? args.cols[bidx * args.cols_ss + 0] : 0;
++        const int64_t jc1 = args.cols ? args.cols[bidx * args.cols_ss + 1] : 1;
++        const int64_t jc2 = args.cols ? args.cols[bidx * args.cols_ss + 2] : 2;
++        win0 = s_seq4[jc0 * s_sj4];
++        win1 = s_seq4[jc1 * s_sj4];
++        win2 = s_seq4[jc2 * s_sj4];
++    }
++
++    // Write final state window immediately for tile 0 so win0..win2 do not stay live across the entire token loop!
++    if (t_begin == 0) {
++        float4 * store4 = reinterpret_cast<float4 *>(args.store + bidx * args.store_ss + c4);
++        const int64_t first = (int64_t) d_conv - 1 + n_t - args.n_dst;
++        for (int64_t k = 0; k < args.n_dst; k++) {
++            const int64_t kk = first + k;
++            store4[k * st_sj4] = (kk < 3) ? (kk == 0 ? win0 : (kk == 1 ? win1 : win2)) : x_seq4[(kk - 3) * x_st4];
++        }
++    }
++
++    float4 x0 = (t_begin == 0) ? win0 : x_seq4[(t_begin - 3) * x_st4];
++    float4 x1 = (t_begin == 0) ? win1 : x_seq4[(t_begin - 2) * x_st4];
++    float4 x2 = (t_begin == 0) ? win2 : x_seq4[(t_begin - 1) * x_st4];
++    for (int64_t i = t_begin; i < t_end; i++) {
++        const float4 x3 = x_seq4[i * x_st4];
++
++        const float sx = fmaf(x3.x, w3.x, fmaf(x2.x, w2.x, fmaf(x1.x, w1.x, x0.x * w0.x)));
++        const float sy = fmaf(x3.y, w3.y, fmaf(x2.y, w2.y, fmaf(x1.y, w1.y, x0.y * w0.y)));
++        const float sz = fmaf(x3.z, w3.z, fmaf(x2.z, w2.z, fmaf(x1.z, w1.z, x0.z * w0.z)));
++        const float sw = fmaf(x3.w, w3.w, fmaf(x2.w, w2.w, fmaf(x1.w, w1.w, x0.w * w0.w)));
++
++        float4 y = make_float4(
++            ggml_cuda_op_silu_single(sx),
++            ggml_cuda_op_silu_single(sy),
++            ggml_cuda_op_silu_single(sz),
++            ggml_cuda_op_silu_single(sw));
++
++        if (is_q || is_k) {
++            float sum_sq = fmaf(y.x, y.x, fmaf(y.y, y.y, fmaf(y.z, y.z, y.w * y.w)));
++            sum_sq = warp_reduce_sum<32>(sum_sq);
++            const float inv = rsqrtf(fmaxf(sum_sq, eps_sq));
++            y.x *= inv;
++            y.y *= inv;
++            y.z *= inv;
++            y.w *= inv;
++        }
++        out_base4[i * out_stride4] = y;
++
++        x0 = x1;
++        x1 = x2;
++        x2 = x3;
++    }
++}
++
+ template <typename T>
+ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state<T> & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst) {
+     const int64_t nc  = conv_w->ne[0];
+@@ -342,6 +447,34 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
+ template void ggml_cuda_op_ssm_conv_state<float>(ggml_backend_cuda_context &, const ggml_cuda_ssm_conv_state<float> &, const ggml_tensor *, ggml_tensor *);
+ template void ggml_cuda_op_ssm_conv_state<nv_bfloat16>(ggml_backend_cuda_context &, const ggml_cuda_ssm_conv_state<nv_bfloat16> &, const ggml_tensor *, ggml_tensor *);
+ 
++void ggml_cuda_op_ssm_conv_state_qkv_l2norm(
++        ggml_backend_cuda_context & ctx,
++        const ggml_cuda_ssm_conv_state<float> & args,
++        const ggml_tensor * conv_w,
++        int64_t C,
++        int64_t n_t,
++        int64_t n_s,
++        int64_t q_end,
++        int64_t k_end,
++        float eps_q,
++        float eps_k,
++        ggml_tensor * q_dst,
++        ggml_tensor * k_dst,
++        ggml_tensor * v_dst) {
++    const int threads = 128;
++    GGML_ASSERT(conv_w->ne[0] == 4 && C % (threads * 4) == 0);
++    GGML_ASSERT(q_end % 128 == 0 && k_end % 128 == 0 && q_end < k_end && k_end < C);
++    GGML_ASSERT(ggml_cuda_info().devices[ctx.device].warp_size == 32);
++
++    const dim3 blocks(n_s, C / (threads * 4), (n_t + conv_state_seg - 1) / conv_state_seg);
++    const ggml_cuda_kernel_launch_params launch_params(blocks, threads, 0, ctx.stream());
++    ggml_cuda_kernel_launch(
++        ssm_conv_state_f4_qkv_l2norm<threads, 4>, launch_params,
++        args, (const float *) conv_w->data, (int) conv_w->nb[1],
++        (float *) q_dst->data, (float *) k_dst->data, (float *) v_dst->data,
++        C, n_t, q_end, k_end, eps_q, eps_k);
++}
++
+ template <typename T, bool apply_silu>
+ static void ssm_conv_cuda(const T * src0, const float * src1, const float * bias, const int src0_nb0, const int src0_nb1,
+                           const int src0_nb2, const int src1_nb1, T * dst, const int dst_nb0, const int dst_nb1,
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cuh b/ggml/src/ggml-cuda/ssm-conv.cuh
+index f13f74ea0..caa4a3c2a 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cuh
++++ b/ggml/src/ggml-cuda/ssm-conv.cuh
+@@ -25,3 +25,20 @@ struct ggml_cuda_ssm_conv_state {
+ 
+ template <typename T>
+ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state<T> & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst);
++
++// Fused ssm_conv_state + SiLU + in-wave L2-norm(q, k) + contiguous split(v) for GDP (d=128, F32, 4 channels/thread).
++// Writes directly into q_dst [0..q_end), k_dst [q_end..k_end), v_dst [k_end..C), completely skipping the intermediate mixed buffer.
++void ggml_cuda_op_ssm_conv_state_qkv_l2norm(
++    ggml_backend_cuda_context & ctx,
++    const ggml_cuda_ssm_conv_state<float> & args,
++    const ggml_tensor * conv_w,
++    int64_t C,
++    int64_t n_t,
++    int64_t n_s,
++    int64_t q_end,
++    int64_t k_end,
++    float eps_q,
++    float eps_k,
++    ggml_tensor * q_dst,
++    ggml_tensor * k_dst,
++    ggml_tensor * v_dst);
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index cad619336..9e15e8b69 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -445,10 +445,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+         return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
+                 width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
+     };
+-    // Single-pass ggml_l2_norm replaces rms_norm + scale (halves L2-norm DRAM traffic and kernel launches).
++    // Single-pass ggml_l2_norm + contiguous value right after mixed so SSM_CONV_HIST can fuse Q/K L2-norm + V split directly.
+     auto * q     = ggml_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
+     auto * k     = ggml_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
+-    auto * value = part(h*d*(1 + r), v, r);
++    auto * value = ggml_cont_4d(ctx0, part(h*d*(1 + r), v, r), v, h, t*r, s);
+     ggml_tensor * beta_raw  = nullptr;
+     ggml_tensor * alpha_raw = nullptr;
+     if (l.ssm_beta_alpha_cat) {
+@@ -472,7 +472,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+     auto * out = build_recurrent_attn(inp, states,
+             ggml_reshape_4d(ctx0, q,     d, h, t,   s),
+             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
+-            ggml_cont_4d(ctx0, value, v, h, t*r, s),
++            value,
+             ggml_reshape_4d(ctx0, g,     1, h, t,   s),
+             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+     out = ggml_reshape_2d(ctx0, out, v*h, n_tokens);
+-- 
+2.98.0
+
