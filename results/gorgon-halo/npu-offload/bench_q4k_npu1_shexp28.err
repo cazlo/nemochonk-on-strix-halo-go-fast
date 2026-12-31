@@ -1,0 +1,4 @@
+ggml_cuda_init: found 1 ROCm devices (Total VRAM: 163840 MiB):
+  Device 0: AMD Radeon Graphics, gfx1151 (0x1151), VMM: no, Wave Size: 32, VRAM: 163840 MiB
+[npu] XDNA2 co-prefill READY (xclbins=/npu, min_m=512, split_m=256, zero_copy=0, deferred_join=1)
+[npu] packed XDNA2 weight #1 blk.3.ffn_down_shexp.weight [4096 x 3072 -> op=down_256_iu4] (64.39 MiB BO)

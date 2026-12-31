@@ -1,0 +1,215 @@
+{
+  "timestamp_utc": "20261231T015948Z",
+  "phase": "phase1",
+  "tier": "tier2",
+  "ssh_host": "strix-halo",
+  "container": "localhost/llama-hip-build:e5037f89c946",
+  "model": "$WORK_DIR/models/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+  "git_rev": "c0b0cb50f",
+  "kv_unified": false,
+  "requant_trunk_q4k": false,
+  "pre_snapshot": {
+    "timestamp": 1798682389.22633,
+    "loadavg_1m": 1.47,
+    "loadavg_5m": 1.93,
+    "loadavg_15m": 3.04,
+    "gpu": {
+      "card_device": "/sys/class/drm/card1/device",
+      "gpu_busy_percent": 44,
+      "vram_used_bytes": 402198528,
+      "vram_total_bytes": 536870912,
+      "gtt_used_bytes": 262721536,
+      "gtt_total_bytes": 134217728000,
+      "sclk": "1: 1653Mhz *",
+      "mclk": "2: 1000Mhz *",
+      "fclk": "0: 400Mhz",
+      "socclk": "0: 600Mhz",
+      "dpm_level": "auto",
+      "dpm_state": "performance"
+    },
+    "gpu_processes": [
+      {
+        "pid": 2784,
+        "comm": "kwin_wayland",
+        "cmdline": "/usr/bin/kwin_wayland --wayland-fd 7 --socket wayland-1 --xwayland-fd 8 --xwayland-fd 9 --xwayland-display :0 --xwayland-initfd 11 --xwayland-init-display :1 --",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 2813,
+        "comm": "plasmashell",
+        "cmdline": "/usr/bin/plasmashell --no-respawn",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 2940,
+        "comm": "Xwayland",
+        "cmdline": "/usr/bin/Xwayland :0 -auth /run/user/1000/xauth_obFNdJ -listenfd 8 -listenfd 9 -displayfd 103 -wm 105 -initfd 11 -rootless",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      }
+    ],
+    "kfd_process_count": 0
+  },
+  "passed": true,
+  "results": {
+    "tier2": {
+      "tier": "tier2_speed_and_roofline",
+      "repeats": 3,
+      "prefill": {
+        "pp4096": {
+          "stats_tok_s": {
+            "n": 3,
+            "values": [
+              780.0064,
+              804.4466,
+              840.9479
+            ],
+            "median": 804.4466,
+            "iqr": 60.9415,
+            "min": 780.0064,
+            "max": 840.9479,
+            "spread_pct": 7.58,
+            "high_variance": true
+          },
+          "runs": [
+            {
+              "repeat": 1,
+              "tok_s": 780.006413,
+              "returncode": 0,
+              "elapsed_sec": 41.692,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_KFD_PROCS(1)",
+                "NOISY_CONCURRENT_KFD(2)"
+              ]
+            },
+            {
+              "repeat": 2,
+              "tok_s": 804.446592,
+              "returncode": 0,
+              "elapsed_sec": 31.812,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(14%)"
+              ]
+            },
+            {
+              "repeat": 3,
+              "tok_s": 840.947902,
+              "returncode": 0,
+              "elapsed_sec": 17.075,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(41%)"
+              ]
+            }
+          ]
+        },
+        "pp16384": {
+          "stats_tok_s": {
+            "n": 3,
+            "values": [
+              785.8883,
+              787.8848,
+              781.7747
+            ],
+            "median": 785.8883,
+            "iqr": 6.1101,
+            "min": 781.7747,
+            "max": 787.8848,
+            "spread_pct": 0.78,
+            "high_variance": false
+          },
+          "runs": [
+            {
+              "repeat": 1,
+              "tok_s": 785.888271,
+              "returncode": 0,
+              "elapsed_sec": 48.713,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(44%)"
+              ]
+            },
+            {
+              "repeat": 2,
+              "tok_s": 787.884829,
+              "returncode": 0,
+              "elapsed_sec": 49.297,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(43%)"
+              ]
+            },
+            {
+              "repeat": 3,
+              "tok_s": 781.774746,
+              "returncode": 0,
+              "elapsed_sec": 48.858,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(44%)"
+              ]
+            }
+          ]
+        }
+      },
+      "decode": {
+        "tg256_ar": {
+          "stats_tok_s": {
+            "n": 3,
+            "values": [
+              30.7826,
+              30.8485,
+              30.9062
+            ],
+            "median": 30.8485,
+            "iqr": 0.1236,
+            "min": 30.7826,
+            "max": 30.9062,
+            "spread_pct": 0.4,
+            "high_variance": false
+          },
+          "runs": [
+            {
+              "repeat": 1,
+              "tok_s": 30.782608,
+              "returncode": 0,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(44%)"
+              ]
+            },
+            {
+              "repeat": 2,
+              "tok_s": 30.848548,
+              "returncode": 0,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(45%)"
+              ]
+            },
+            {
+              "repeat": 3,
+              "tok_s": 30.906166,
+              "returncode": 0,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(45%)"
+              ]
+            }
+          ]
+        }
+      },
+      "rocprofv3": {}
+    }
+  }
+}

@@ -1,0 +1,1678 @@
+From b6b18ebbb309a8ef1b52a65a64ef485bec09e76b Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:00:12 -0800
+Subject: [PATCH 07/19] hip: Phase 4 NemoChonk MXFP4 MoE, v_perm_b32 LUT,
+ 3-stream HC fusion, and Shortcut MoE overlap (gfx1151)
+
+---
+ ggml/src/ggml-cuda/fusion.cu         | 365 ++++++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu      | 257 ++++++++++++++++-
+ ggml/src/ggml-cuda/hc_residual.cu    | 210 ++++++++++++++
+ ggml/src/ggml-cuda/hc_residual.cuh   |  25 ++
+ ggml/src/ggml-cuda/mmvq.cu           |   6 +
+ ggml/src/ggml-cuda/nemochonk_moe.cu  | 401 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/nemochonk_moe.cuh |  21 ++
+ ggml/src/ggml-cuda/vecdotq.cuh       |  40 +++
+ tests/test-backend-ops/fusion.cpp    | 154 ++++++++++
+ tests/test-backend-ops/gemm.cpp      |   7 +
+ 10 files changed, 1482 insertions(+), 4 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/hc_residual.cu
+ create mode 100644 ggml/src/ggml-cuda/hc_residual.cuh
+ create mode 100644 ggml/src/ggml-cuda/nemochonk_moe.cu
+ create mode 100644 ggml/src/ggml-cuda/nemochonk_moe.cuh
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index c5683b743..dd514cba3 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -6,12 +6,14 @@
+ #include "dsv4-hc.cuh"
+ #include "fp8.cuh"
+ #include "gated_delta_net.cuh"
++#include "hc_residual.cuh"
+ #include "inkling2.cuh"
+ #include "mm.cuh"
+ #include "mmq-few.cuh"
+ #include "mmvf.cuh"
+ #include "mmvq.cuh"
+ #include "moe-weighted-reduction.cuh"
++#include "nemochonk_moe.cuh"
+ #include "norm.cuh"
+ #include "rope.cuh"
+ #include "snake.cuh"
+@@ -2293,6 +2295,297 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
+     return n - 1;
+ }
+ 
++// NemoChonk fused MoE: MUL_MAT_ID(up, MXFP4) -> SCALE(1/limit) -> TANH -> SCALE(limit) -> RELU -> SQR -> MUL_MAT_ID(down, MXFP4)
++struct ggml_cuda_nemochonk_moe_match {
++    const ggml_tensor * up_exps    = nullptr;
++    const ggml_tensor * down_exps  = nullptr;
++    const ggml_tensor * latent     = nullptr;
++    const ggml_tensor * ids        = nullptr;
++    ggml_tensor *       dst        = nullptr;
++    float               relu_clamp = 16.0f;
++    int                 node_count = 0; // nodes_to_skip + 1
++};
++
++static bool ggml_cuda_match_nemochonk_moe(const ggml_cgraph * cgraph, int i, int device, ggml_cuda_nemochonk_moe_match & out) {
++#if !defined(GGML_USE_HIP)
++    GGML_UNUSED_VARS(cgraph, i, device, out);
++    return false;
++#else
++    const int cc = ggml_cuda_info().devices[device].cc;
++    if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) {
++        return false;
++    }
++    if (i + 6 >= cgraph->n_nodes) {
++        return false;
++    }
++    const ggml_op ops[7] = {
++        GGML_OP_MUL_MAT_ID,
++        GGML_OP_SCALE,
++        GGML_OP_UNARY,
++        GGML_OP_SCALE,
++        GGML_OP_UNARY,
++        GGML_OP_SQR,
++        GGML_OP_MUL_MAT_ID,
++    };
++    const int idxs[7] = { i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6 };
++    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 7, ops, &idxs[6], 1)) {
++        return false;
++    }
++
++    const ggml_tensor * up     = cgraph->nodes[i + 0];
++    const ggml_tensor * scale1 = cgraph->nodes[i + 1];
++    const ggml_tensor * tanh_n = cgraph->nodes[i + 2];
++    const ggml_tensor * scale2 = cgraph->nodes[i + 3];
++    const ggml_tensor * relu_n = cgraph->nodes[i + 4];
++    const ggml_tensor * sqr_n  = cgraph->nodes[i + 5];
++    ggml_tensor *       down   = cgraph->nodes[i + 6];
++
++    if (scale1->src[0] != up || tanh_n->src[0] != scale1 || scale2->src[0] != tanh_n ||
++        relu_n->src[0] != scale2 || sqr_n->src[0] != relu_n || down->src[1] != sqr_n) {
++        return false;
++    }
++    if (ggml_get_unary_op(tanh_n) != GGML_UNARY_OP_TANH || ggml_get_unary_op(relu_n) != GGML_UNARY_OP_RELU) {
++        return false;
++    }
++    const float s1 = ggml_get_op_params_f32(scale1, 0);
++    const float b1 = ggml_get_op_params_f32(scale1, 1);
++    const float s2 = ggml_get_op_params_f32(scale2, 0);
++    const float b2 = ggml_get_op_params_f32(scale2, 1);
++    if (b1 != 0.0f || b2 != 0.0f || s2 <= 0.0f || fabsf(s1 * s2 - 1.0f) > 1e-4f) {
++        return false;
++    }
++
++    const ggml_tensor * up_exps   = up->src[0];
++    const ggml_tensor * latent    = up->src[1];
++    const ggml_tensor * ids       = up->src[2];
++    const ggml_tensor * down_exps = down->src[0];
++    if (ids == nullptr || down->src[2] != ids) {
++        return false;
++    }
++    if (up_exps->type != GGML_TYPE_MXFP4 || down_exps->type != GGML_TYPE_MXFP4 ||
++        latent->type != GGML_TYPE_F32 || down->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (ggml_get_src_scale(up, 0) != nullptr || ggml_get_src_scale(down, 0) != nullptr) {
++        return false;
++    }
++    if (latent->ne[1] != 1 || latent->ne[3] != 1 || up_exps->ne[3] != 1 || down_exps->ne[3] != 1) {
++        return false;
++    }
++    // Decode / small batch (ne2 <= 8), latent K <= 4096 (e.g. 768), intermediate f <= 2048.
++    if (down->ne[2] > 8 || up_exps->ne[0] % QK_MXFP4 != 0 || up_exps->ne[0] > 4096 ||
++        up_exps->ne[1] % QK8_1 != 0 || up_exps->ne[1] > 2048 || down_exps->ne[0] != up_exps->ne[1]) {
++        return false;
++    }
++
++    out.up_exps    = up_exps;
++    out.down_exps  = down_exps;
++    out.latent     = latent;
++    out.ids        = ids;
++    out.dst        = down;
++    out.relu_clamp = s2;
++    out.node_count = 7;
++    return true;
++#endif
++}
++
++// 3-stream hyper-connection read + RMSNorm (+ optional norm weight multiply):
++//   sum = mul_mat(weights[3], streams[3, n_embd*T]) -> reshape [n_embd, T] -> rms_norm -> optional mul(norm_w[n_embd])
++struct ggml_cuda_hc_read_match {
++    const ggml_tensor * weights   = nullptr;
++    const ggml_tensor * streams   = nullptr;
++    const ggml_tensor * norm_w    = nullptr;
++    ggml_tensor *       dst       = nullptr;
++    float               eps       = 0.0f;
++    int                 last_idx  = 0;
++};
++
++static bool ggml_cuda_match_hc_read_rms_norm(const ggml_cgraph * cgraph, int i, ggml_cuda_hc_read_match & out) {
++    const ggml_tensor * sum = cgraph->nodes[i];
++    if (sum->op != GGML_OP_MUL_MAT || (sum->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
++        ggml_get_src_scale(sum, 0) != nullptr) {
++        return false;
++    }
++    const ggml_tensor * weights = sum->src[0];
++    const ggml_tensor * streams = sum->src[1];
++    if (weights->type != GGML_TYPE_F32 || streams->type != GGML_TYPE_F32 || sum->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (weights->ne[0] != 3 || weights->ne[1] != 1 || weights->ne[2] != 1 || weights->ne[3] != 1) {
++        return false;
++    }
++    if (streams->ne[0] != 3 || streams->ne[2] != 1 || streams->ne[3] != 1) {
++        return false;
++    }
++    if (!ggml_is_contiguous(weights) || !ggml_is_contiguous(streams)) {
++        return false;
++    }
++    if (!ggml_node_has_n_uses(cgraph, i, 1)) {
++        return false;
++    }
++
++    int j = i + 1;
++    int reshape_idx = -1;
++    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
++        if (cgraph->nodes[j]->op == GGML_OP_RESHAPE && cgraph->nodes[j]->src[0] == sum) {
++            reshape_idx = j;
++        }
++        ++j;
++    }
++    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_RMS_NORM) {
++        return false;
++    }
++    ggml_tensor * rms = cgraph->nodes[j];
++    if ((rms->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || rms->type != GGML_TYPE_F32 || !ggml_is_contiguous(rms)) {
++        return false;
++    }
++    if (reshape_idx >= 0) {
++        const ggml_tensor * reshaped = cgraph->nodes[reshape_idx];
++        if (rms->src[0] != reshaped || ggml_node_get_use_count(cgraph, reshape_idx) != 1 ||
++            (reshaped->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
++            return false;
++        }
++    } else if (rms->src[0] != sum) {
++        return false;
++    }
++    if (ggml_nelements(rms) != streams->ne[1] || rms->ne[2] != 1 || rms->ne[3] != 1) {
++        return false;
++    }
++
++    float eps = 0.0f;
++    memcpy(&eps, rms->op_params, sizeof(float));
++
++    ggml_tensor * dst = rms;
++    const ggml_tensor * norm_w = nullptr;
++    int last_idx = j;
++
++    // Optionally fuse trailing MUL with norm weight [n_embd].
++    int k = j + 1;
++    while (k < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
++        ++k;
++    }
++    if (k < cgraph->n_nodes && cgraph->nodes[k]->op == GGML_OP_MUL &&
++        (cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
++        ggml_node_has_n_uses(cgraph, j, 1)) {
++        ggml_tensor * mul = cgraph->nodes[k];
++        const ggml_tensor * cand_w = nullptr;
++        if (mul->src[0] == rms && mul->src[1] != rms) {
++            cand_w = mul->src[1];
++        } else if (mul->src[1] == rms && mul->src[0] != rms) {
++            cand_w = mul->src[0];
++        }
++        if (cand_w != nullptr && cand_w->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
++            ggml_is_contiguous(cand_w) && ggml_is_contiguous(mul) &&
++            ggml_is_vector(cand_w) && cand_w->ne[0] == rms->ne[0] && ggml_are_same_shape(rms, mul)) {
++            norm_w   = cand_w;
++            dst      = mul;
++            last_idx = k;
++        }
++    }
++
++    out.weights  = weights;
++    out.streams  = streams;
++    out.norm_w   = norm_w;
++    out.dst      = dst;
++    out.eps      = eps;
++    out.last_idx = last_idx;
++    return true;
++}
++
++// 3-stream hyper-connection write:
++//   streams_new = add(mul_mat(mix[3,3], streams[3,N]), mul_mat(w[1,3], u[1,N]))
++struct ggml_cuda_hc_write_match {
++    const ggml_tensor * mix      = nullptr;
++    const ggml_tensor * weights  = nullptr;
++    const ggml_tensor * streams  = nullptr;
++    const ggml_tensor * update   = nullptr;
++    ggml_tensor *       dst      = nullptr;
++    int                 last_idx = 0;
++};
++
++static bool ggml_cuda_match_hc_write(const ggml_cgraph * cgraph, int i, ggml_cuda_hc_write_match & out) {
++    const ggml_tensor * mm_a = cgraph->nodes[i];
++    if (mm_a->op != GGML_OP_MUL_MAT || (mm_a->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
++        ggml_get_src_scale(mm_a, 0) != nullptr || mm_a->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (!ggml_node_has_n_uses(cgraph, i, 1)) {
++        return false;
++    }
++
++    int j = i + 1;
++    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
++        ++j;
++    }
++    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL_MAT) {
++        return false;
++    }
++    const ggml_tensor * mm_b = cgraph->nodes[j];
++    if ((mm_b->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_get_src_scale(mm_b, 0) != nullptr ||
++        mm_b->type != GGML_TYPE_F32 || !ggml_node_has_n_uses(cgraph, j, 1)) {
++        return false;
++    }
++
++    int k = j + 1;
++    while (k < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
++        ++k;
++    }
++    if (k >= cgraph->n_nodes || cgraph->nodes[k]->op != GGML_OP_ADD) {
++        return false;
++    }
++    ggml_tensor * add = cgraph->nodes[k];
++    if ((add->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add)) {
++        return false;
++    }
++    if (!((add->src[0] == mm_a && add->src[1] == mm_b) || (add->src[0] == mm_b && add->src[1] == mm_a))) {
++        return false;
++    }
++
++    auto is_mix_mm = [](const ggml_tensor * mm) -> bool {
++        const ggml_tensor * a = mm->src[0];
++        const ggml_tensor * b = mm->src[1];
++        return a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
++               ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
++               a->ne[0] == 3 && a->ne[1] == 3 && a->ne[2] == 1 && a->ne[3] == 1 &&
++               b->ne[0] == 3 && b->ne[2] == 1 && b->ne[3] == 1;
++    };
++    auto is_upd_mm = [](const ggml_tensor * mm) -> bool {
++        const ggml_tensor * a = mm->src[0];
++        const ggml_tensor * b = mm->src[1];
++        return a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
++               ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
++               a->ne[0] == 1 && a->ne[1] == 3 && a->ne[2] == 1 && a->ne[3] == 1 &&
++               b->ne[0] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
++    };
++
++    const ggml_tensor * mm_mix = nullptr;
++    const ggml_tensor * mm_upd = nullptr;
++    if (is_mix_mm(mm_a) && is_upd_mm(mm_b)) {
++        mm_mix = mm_a;
++        mm_upd = mm_b;
++    } else if (is_mix_mm(mm_b) && is_upd_mm(mm_a)) {
++        mm_mix = mm_b;
++        mm_upd = mm_a;
++    } else {
++        return false;
++    }
++
++    const ggml_tensor * streams = mm_mix->src[1];
++    const ggml_tensor * update  = mm_upd->src[1];
++    if (streams->ne[1] != update->ne[1] || add->ne[0] != 3 || add->ne[1] != streams->ne[1] ||
++        add->ne[2] != 1 || add->ne[3] != 1) {
++        return false;
++    }
++
++    out.mix      = mm_mix->src[0];
++    out.streams  = streams;
++    out.weights  = mm_upd->src[0];
++    out.update   = update;
++    out.dst      = add;
++    out.last_idx = k;
++    return true;
++}
++
+ // try and fuse nodes and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+@@ -2301,6 +2594,45 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+ 
+     ggml_tensor * node = cgraph->nodes[i];
+ 
++    if (node->op == GGML_OP_MUL_MAT) {
++        ggml_cuda_hc_read_match hc_read;
++        if (ggml_cuda_match_hc_read_rms_norm(cgraph, i, hc_read)) {
++            if (!ggml_cuda_tensors_overlap(hc_read.weights, hc_read.dst) &&
++                !ggml_cuda_tensors_overlap(hc_read.streams, hc_read.dst) &&
++                (!hc_read.norm_w || !ggml_cuda_tensors_overlap(hc_read.norm_w, hc_read.dst))) {
++                ggml_cuda_fusion_count(cuda_ctx->device, hc_read.norm_w ? "HC_READ+RMS_NORM+MUL" : "HC_READ+RMS_NORM");
++                ggml_cuda_op_hc_read_rms_norm(*cuda_ctx, hc_read.weights, hc_read.streams, hc_read.norm_w, hc_read.dst, hc_read.eps);
++                return hc_read.last_idx - i;
++            }
++        }
++        ggml_cuda_hc_write_match hc_write;
++        if (ggml_cuda_match_hc_write(cgraph, i, hc_write)) {
++            const bool streams_in_place = hc_write.streams->data == hc_write.dst->data;
++            if ((!streams_in_place && ggml_cuda_tensors_overlap(hc_write.streams, hc_write.dst)) ||
++                ggml_cuda_tensors_overlap(hc_write.mix, hc_write.dst) ||
++                ggml_cuda_tensors_overlap(hc_write.weights, hc_write.dst) ||
++                ggml_cuda_tensors_overlap(hc_write.update, hc_write.dst)) {
++                // memory aliases in an unsupported way; fall back
++            } else {
++                ggml_cuda_fusion_count(cuda_ctx->device, "HC_WRITE");
++                ggml_cuda_op_hc_write(*cuda_ctx, hc_write.mix, hc_write.weights, hc_write.streams, hc_write.update, hc_write.dst);
++                return hc_write.last_idx - i;
++            }
++        }
++    }
++
++    if (node->op == GGML_OP_MUL_MAT_ID) {
++        ggml_cuda_nemochonk_moe_match moe;
++        if (ggml_cuda_match_nemochonk_moe(cgraph, i, cuda_ctx->device, moe)) {
++            const int output_idx = i + moe.node_count - 1;
++            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, moe.node_count, &output_idx, 1)) {
++                ggml_cuda_fusion_count(cuda_ctx->device, "NEMOCHONK_MOE_UP_ACT_DOWN");
++                ggml_cuda_nemochonk_moe_fused_up_act_down(*cuda_ctx, moe.up_exps, moe.down_exps, moe.latent, moe.ids, moe.dst, moe.relu_clamp);
++                return moe.node_count - 1;
++            }
++        }
++    }
++
+     if (node->op == GGML_OP_GET_ROWS) {
+         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
+             return n;
+@@ -3008,6 +3340,39 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+             continue;
+         }
+ 
++        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
++            ggml_cuda_hc_read_match hc_read;
++            if (ggml_cuda_match_hc_read_rms_norm(cgraph, i, hc_read)) {
++                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hc_read.weights), hc_read.dst);
++                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hc_read.streams), hc_read.dst);
++                if (hc_read.norm_w) {
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hc_read.norm_w), hc_read.dst);
++                }
++                i = hc_read.last_idx;
++                continue;
++            }
++            ggml_cuda_hc_write_match hc_write;
++            if (ggml_cuda_match_hc_write(cgraph, i, hc_write)) {
++                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hc_write.mix), hc_write.dst);
++                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hc_write.weights), hc_write.dst);
++                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hc_write.streams), hc_write.dst);
++                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hc_write.update), hc_write.dst);
++                i = hc_write.last_idx;
++                continue;
++            }
++        }
++
++        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID) {
++            ggml_cuda_nemochonk_moe_match moe;
++            if (ggml_cuda_match_nemochonk_moe(cgraph, i, cuda_ctx->device, moe)) {
++                for (const ggml_tensor * t : { moe.up_exps, moe.down_exps, moe.latent, moe.ids }) {
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), moe.dst);
++                }
++                i += moe.node_count - 1;
++                continue;
++            }
++        }
++
+         ggml_cuda_moe_weighted_reduction_match match;
+         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index c75c41ad6..e5f7826e6 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3060,18 +3060,270 @@ static bool ggml_cuda_graph_opt_enabled() {
+     return enabled;
+ }
+ 
++// GGML_CUDA_SHORTCUT_MOE_OVERLAP=1 (default on) schedules NemoChonk Shortcut MoE
++// (hc_moe_read -> routed MoE -> ffn_routed_norm -> ffn_latent_up) on a secondary stream
++// via hipEventRecord/hipStreamWaitEvent so it overlaps with GDP/MQA + shared FFN.
++// Safe under both eager execution and HIP/CUDA graph capture.
++static bool ggml_cuda_shortcut_moe_overlap_enabled() {
++    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_SHORTCUT_MOE_OVERLAP", 1) != 0;
++    return enabled;
++}
++
++static void ggml_cuda_optimize_shortcut_moe_overlap(
++        ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
++    if (!ggml_cuda_shortcut_moe_overlap_enabled() || cgraph->n_nodes < 8) {
++        return;
++    }
++
++    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
++
++    const auto is_noop = [](const ggml_tensor * node) -> bool {
++        return ggml_is_empty(node) || node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE ||
++               node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE;
++    };
++
++    const auto depends_on = [](const ggml_tensor * dst, const ggml_tensor * src) -> bool {
++        for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
++            if (dst->src[s] == src) {
++                return true;
++            }
++        }
++        const ggml_tensor * dst2 = dst->view_src ? dst->view_src : dst;
++        const ggml_tensor * src2 = src->view_src ? src->view_src : src;
++        return dst2 == src2;
++    };
++
++    const auto is_stateful_or_attn_op = [](const ggml_tensor * node) -> bool {
++        switch (node->op) {
++            case GGML_OP_CPY:
++            case GGML_OP_SET_ROWS:
++            case GGML_OP_SSM_CONV:
++            case GGML_OP_SSM_SCAN:
++            case GGML_OP_GATED_DELTA_NET:
++            case GGML_OP_FLASH_ATTN_EXT:
++            case GGML_OP_LIGHTNING_INDEXER:
++                return true;
++            default:
++                return false;
++        }
++    };
++
++    std::unordered_map<const ggml_tensor *, int> node_idx;
++    node_idx.reserve(cgraph->n_nodes);
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        node_idx[cgraph->nodes[i]] = i;
++    }
++
++    std::vector<std::pair<int, int>> active_ranges;
++    ggml_cuda_stream_context & stream_ctx = cuda_ctx->stream_context();
++
++    for (int join_idx = 0; join_idx < cgraph->n_nodes; ++join_idx) {
++        ggml_tensor * join_node = cgraph->nodes[join_idx];
++        if (join_node->op != GGML_OP_ADD || !join_node->src[0] || !join_node->src[1]) {
++            continue;
++        }
++
++        // Look back for the nearest 3-stream residual fork node (ne[0] == 3, F32)
++        // that is a common ancestor of both join_node->src[0] and join_node->src[1].
++        const int search_lo = std::max(0, join_idx - 256);
++
++        // Mark ancestors of src[0] and src[1] within [search_lo, join_idx).
++        const int span = join_idx - search_lo;
++        std::vector<uint8_t> anc0(span, 0), anc1(span, 0);
++        auto mark_anc = [&](const ggml_tensor * root, std::vector<uint8_t> & anc) {
++            auto it = node_idx.find(root);
++            if (it == node_idx.end() || it->second < search_lo || it->second >= join_idx) {
++                return;
++            }
++            anc[it->second - search_lo] = 1;
++            for (int k = it->second; k >= search_lo; --k) {
++                if (!anc[k - search_lo]) {
++                    continue;
++                }
++                const ggml_tensor * n = cgraph->nodes[k];
++                for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                    if (n->src[s]) {
++                        auto sit = node_idx.find(n->src[s]);
++                        if (sit != node_idx.end() && sit->second >= search_lo && sit->second < k) {
++                            anc[sit->second - search_lo] = 1;
++                        }
++                    }
++                }
++                if (n->view_src) {
++                    auto vit = node_idx.find(n->view_src);
++                    if (vit != node_idx.end() && vit->second >= search_lo && vit->second < k) {
++                        anc[vit->second - search_lo] = 1;
++                    }
++                }
++            }
++        };
++        mark_anc(join_node->src[0], anc0);
++        mark_anc(join_node->src[1], anc1);
++
++        // Find the latest common ancestor with 3-stream residual shape [3, N] F32.
++        int fork_idx = -1;
++        for (int k = join_idx - 1; k >= search_lo; --k) {
++            if (anc0[k - search_lo] && anc1[k - search_lo]) {
++                const ggml_tensor * cand = cgraph->nodes[k];
++                if (!is_noop(cand) && cand->type == GGML_TYPE_F32 &&
++                    cand->ne[0] == 3 && cand->ne[2] == 1 && cand->ne[3] == 1) {
++                    fork_idx = k;
++                    break;
++                }
++            }
++        }
++        if (fork_idx < 0 || join_idx - fork_idx < 4) {
++            continue;
++        }
++
++        // Skip if this [fork_idx, join_idx] overlaps an already-scheduled concurrent region.
++        bool overlaps_range = false;
++        for (const auto & [s, e] : active_ranges) {
++            if (!(join_idx <= s || fork_idx >= e)) {
++                overlaps_range = true;
++                break;
++            }
++        }
++        const ggml_tensor * fork_node = cgraph->nodes[fork_idx];
++        if (overlaps_range || stream_ctx.concurrent_events.find(fork_node) != stream_ctx.concurrent_events.end()) {
++            continue;
++        }
++
++        // Determine which side (anc0 vs anc1) is the routed MoE branch (contains MUL_MAT_ID).
++        bool side0_has_mmid = false, side1_has_mmid = false;
++        for (int k = fork_idx + 1; k < join_idx; ++k) {
++            if (cgraph->nodes[k]->op == GGML_OP_MUL_MAT_ID) {
++                if (anc0[k - search_lo] && !anc1[k - search_lo]) {
++                    side0_has_mmid = true;
++                }
++                if (anc1[k - search_lo] && !anc0[k - search_lo]) {
++                    side1_has_mmid = true;
++                }
++            }
++        }
++        if (side0_has_mmid == side1_has_mmid) {
++            continue; // Need exactly one side to be the routed MoE branch.
++        }
++        const std::vector<uint8_t> & moe_anc = side0_has_mmid ? anc0 : anc1;
++
++        std::vector<ggml_tensor *> branch_moe;
++        std::vector<ggml_tensor *> branch_main;
++        bool valid = true;
++        for (int k = fork_idx + 1; k < join_idx; ++k) {
++            ggml_tensor * n = cgraph->nodes[k];
++            const bool in_moe = moe_anc[k - search_lo] != 0;
++            if (in_moe) {
++                if (is_stateful_or_attn_op(n)) {
++                    valid = false;
++                    break;
++                }
++                if (n->op == GGML_OP_MUL_MAT_ID && ggml_cuda_mul_mat_id_needs_sync(n, cc)) {
++                    valid = false;
++                    break;
++                }
++                branch_moe.push_back(n);
++            } else {
++                branch_main.push_back(n);
++            }
++        }
++        if (!valid || branch_moe.empty() || branch_main.empty()) {
++            continue;
++        }
++
++        // Verify strict independence between branch_moe and branch_main.
++        for (const ggml_tensor * m : branch_moe) {
++            for (const ggml_tensor * a : branch_main) {
++                if (depends_on(m, a) || depends_on(a, m)) {
++                    valid = false;
++                    break;
++                }
++            }
++            if (!valid) {
++                break;
++            }
++        }
++        if (!valid) {
++            continue;
++        }
++
++        // Verify no node in branch_moe is consumed after join_idx.
++        for (int k = join_idx + 1; k < cgraph->n_nodes && valid; ++k) {
++            const ggml_tensor * after = cgraph->nodes[k];
++            for (const ggml_tensor * m : branch_moe) {
++                if (depends_on(after, m)) {
++                    valid = false;
++                    break;
++                }
++            }
++        }
++        if (!valid) {
++            continue;
++        }
++
++        // Reorder [fork_idx + 1, join_idx) to [branch_moe..., branch_main...] so stream 1
++        // launches Shortcut MoE asynchronously first while stream 2 runs GDP/MQA + shared FFN,
++        // preserving exact intra-branch order for fusion.
++        int pos = fork_idx + 1;
++        for (ggml_tensor * n : branch_moe) {
++            cgraph->nodes[pos++] = n;
++            node_idx[n] = pos - 1;
++        }
++        for (ggml_tensor * n : branch_main) {
++            cgraph->nodes[pos++] = n;
++            node_idx[n] = pos - 1;
++        }
++
++        // Extend buffer lifetimes across both branches until join_node so ggml-alloc never aliases
++        // stream 1 and stream 2 buffers.
++        if (params && params->add_alloc_dep) {
++            for (ggml_tensor * n : branch_moe) {
++                params->add_alloc_dep(params->user_data, n, join_node);
++            }
++            for (ggml_tensor * n : branch_main) {
++                params->add_alloc_dep(params->user_data, n, join_node);
++            }
++        }
++
++        ggml_cuda_set_device(cuda_ctx->device);
++        ggml_cuda_concurrent_event concurrent_event(2);
++        concurrent_event.join_node = join_node;
++        concurrent_event.original_order.reserve(branch_moe.size() + branch_main.size());
++        for (const ggml_tensor * n : branch_moe) {
++            concurrent_event.stream_mapping[n] = 1;
++            concurrent_event.original_order.push_back(n);
++        }
++        for (const ggml_tensor * n : branch_main) {
++            concurrent_event.stream_mapping[n] = 2;
++            concurrent_event.original_order.push_back(n);
++        }
++
++        stream_ctx.concurrent_events.emplace(fork_node, std::move(concurrent_event));
++        active_ranges.emplace_back(fork_idx, join_idx);
++        GGML_LOG_DEBUG("%s: scheduled dual-stream Shortcut MoE overlap [%d..%d] (%zu moe, %zu main)\n",
++                       __func__, fork_idx, join_idx, branch_moe.size(), branch_main.size());
++    }
++}
++
+ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+ 
+     ggml_cuda_internal_async_reorder(cgraph);
+ 
++    ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
++    stream_context.reset();
++
+     if (!ggml_cuda_fusion_disabled(cuda_ctx->device)) {
+         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
+         // TODO: consolidate fusion paths in graph_optimize and graph_compute
+         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
++    }
+ 
++    // Schedule dual-stream Shortcut MoE overlap (safe for both eager and HIP/CUDA graph capture).
++    ggml_cuda_optimize_shortcut_moe_overlap(cuda_ctx, cgraph, params);
++
++    if (!ggml_cuda_fusion_disabled(cuda_ctx->device)) {
+         // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
+-        if (!ggml_cuda_graph_opt_enabled()) {
++        if (!ggml_cuda_graph_opt_enabled() && stream_context.concurrent_events.empty()) {
+             ggml_cuda_convert_add_scratch(cgraph, params);
+         }
+     }
+@@ -3090,9 +3342,6 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+         return;
+     }
+ 
+-    ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
+-    stream_context.reset();
+-
+     if (!use_cuda_graph) {
+         return;
+     }
+diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.cu
+new file mode 100644
+index 000000000..dd8d8af2b
+--- /dev/null
++++ b/ggml/src/ggml-cuda/hc_residual.cu
+@@ -0,0 +1,210 @@
++#include "hc_residual.cuh"
++
++#include "common-launch.cuh"
++#include "common-reduce.cuh"
++
++#include <cmath>
++#include <cstdint>
++
++namespace {
++
++constexpr int HC_READ_BLOCK_SIZE = 256;
++constexpr int HC_READ_MAX_REG    = 16; // 256 * 16 = 4096 elements single-pass in registers
++
++template <bool single_pass>
++__launch_bounds__(HC_READ_BLOCK_SIZE, 2)
++static __global__ void hc_read_rms_norm_f32_kernel(
++        const float * __restrict__ weights,
++        const float * __restrict__ streams,
++        const float * __restrict__ norm_w,
++        float       * __restrict__ dst,
++        const int n_embd,
++        const int64_t dst_stride,
++        const float eps) {
++    const int tid = threadIdx.x;
++    const int tok = blockIdx.x;
++
++    const float w0 = weights[0];
++    const float w1 = weights[1];
++    const float w2 = weights[2];
++
++    const float * __restrict__ s_tok = streams + static_cast<int64_t>(tok) * n_embd * 3;
++    float       * __restrict__ d_tok = dst + static_cast<int64_t>(tok) * dst_stride;
++
++    float reg[single_pass ? HC_READ_MAX_REG : 1];
++    float sum_sq = 0.0f;
++
++    if constexpr (single_pass) {
++        int r = 0;
++        for (int k = tid; k < n_embd; k += HC_READ_BLOCK_SIZE, ++r) {
++            const float * sp = s_tok + static_cast<int64_t>(k) * 3;
++            const float v = fmaf(w2, sp[2], fmaf(w1, sp[1], w0 * sp[0]));
++            reg[r] = v;
++            sum_sq = fmaf(v, v, sum_sq);
++        }
++    } else {
++        for (int k = tid; k < n_embd; k += HC_READ_BLOCK_SIZE) {
++            const float * sp = s_tok + static_cast<int64_t>(k) * 3;
++            const float v = fmaf(w2, sp[2], fmaf(w1, sp[1], w0 * sp[0]));
++            sum_sq = fmaf(v, v, sum_sq);
++        }
++    }
++
++    // Block-level reduction of sum_sq.
++    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++    constexpr int n_warps   = HC_READ_BLOCK_SIZE / warp_size;
++    __shared__ float smem_sum[n_warps];
++
++    sum_sq = warp_reduce_sum<warp_size>(sum_sq);
++    if (tid % warp_size == 0) {
++        smem_sum[tid / warp_size] = sum_sq;
++    }
++    __syncthreads();
++
++    float total_sq = 0.0f;
++    if (tid < n_warps) {
++        total_sq = smem_sum[tid];
++    }
++    if (tid < warp_size) {
++        total_sq = warp_reduce_sum<warp_size>(total_sq);
++        if (tid == 0) {
++            smem_sum[0] = rsqrtf(total_sq / static_cast<float>(n_embd) + eps);
++        }
++    }
++    __syncthreads();
++
++    const float inv_rms = smem_sum[0];
++
++    if constexpr (single_pass) {
++        int r = 0;
++        if (norm_w != nullptr) {
++            for (int k = tid; k < n_embd; k += HC_READ_BLOCK_SIZE, ++r) {
++                d_tok[k] = reg[r] * inv_rms * norm_w[k];
++            }
++        } else {
++            for (int k = tid; k < n_embd; k += HC_READ_BLOCK_SIZE, ++r) {
++                d_tok[k] = reg[r] * inv_rms;
++            }
++        }
++    } else {
++        if (norm_w != nullptr) {
++            for (int k = tid; k < n_embd; k += HC_READ_BLOCK_SIZE) {
++                const float * sp = s_tok + static_cast<int64_t>(k) * 3;
++                const float v = fmaf(w2, sp[2], fmaf(w1, sp[1], w0 * sp[0]));
++                d_tok[k] = v * inv_rms * norm_w[k];
++            }
++        } else {
++            for (int k = tid; k < n_embd; k += HC_READ_BLOCK_SIZE) {
++                const float * sp = s_tok + static_cast<int64_t>(k) * 3;
++                const float v = fmaf(w2, sp[2], fmaf(w1, sp[1], w0 * sp[0]));
++                d_tok[k] = v * inv_rms;
++            }
++        }
++    }
++}
++
++constexpr int HC_WRITE_BLOCK_SIZE = 256;
++
++__launch_bounds__(HC_WRITE_BLOCK_SIZE, 2)
++static __global__ void hc_write_f32_kernel(
++        const float * __restrict__ mix,
++        const float * __restrict__ weights,
++        const float * __restrict__ streams,
++        const float * __restrict__ update,
++        float       * __restrict__ dst,
++        const int64_t n_cols) {
++    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
++    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
++    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
++    const float w0  = weights[0];
++    const float w1  = weights[1];
++    const float w2  = weights[2];
++
++    const int64_t stride = static_cast<int64_t>(gridDim.x) * HC_WRITE_BLOCK_SIZE;
++    for (int64_t j = static_cast<int64_t>(blockIdx.x) * HC_WRITE_BLOCK_SIZE + threadIdx.x; j < n_cols; j += stride) {
++        const int64_t base = j * 3;
++        const float s0 = streams[base + 0];
++        const float s1 = streams[base + 1];
++        const float s2 = streams[base + 2];
++        const float u  = update[j];
++
++        const float d0 = fmaf(w0, u, fmaf(m02, s2, fmaf(m01, s1, m00 * s0)));
++        const float d1 = fmaf(w1, u, fmaf(m12, s2, fmaf(m11, s1, m10 * s0)));
++        const float d2 = fmaf(w2, u, fmaf(m22, s2, fmaf(m21, s1, m20 * s0)));
++
++        dst[base + 0] = d0;
++        dst[base + 1] = d1;
++        dst[base + 2] = d2;
++    }
++}
++
++} // namespace
++
++void ggml_cuda_op_hc_read_rms_norm(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * weights,
++        const ggml_tensor * streams,
++        const ggml_tensor * norm_w,
++        ggml_tensor * dst,
++        float eps) {
++    GGML_ASSERT(weights->type == GGML_TYPE_F32 && streams->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(norm_w == nullptr || norm_w->type == GGML_TYPE_F32);
++    GGML_ASSERT(streams->ne[0] == 3);
++    GGML_ASSERT(ggml_is_contiguous(weights) && ggml_is_contiguous(streams));
++    GGML_ASSERT(norm_w == nullptr || ggml_is_contiguous(norm_w));
++
++    const int n_embd   = static_cast<int>(dst->ne[0]);
++    const int n_tokens = static_cast<int>(dst->ne[1] * dst->ne[2] * dst->ne[3]);
++    const int64_t dst_stride = dst->nb[1] / sizeof(float);
++
++    const dim3 grid_dims(n_tokens, 1, 1);
++    const dim3 block_dims(HC_READ_BLOCK_SIZE, 1, 1);
++    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
++
++    if (n_embd <= HC_READ_BLOCK_SIZE * HC_READ_MAX_REG) {
++        ggml_cuda_kernel_launch(
++            hc_read_rms_norm_f32_kernel<true>, launch_params,
++            static_cast<const float *>(weights->data),
++            static_cast<const float *>(streams->data),
++            norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
++            static_cast<float *>(dst->data),
++            n_embd, dst_stride, eps);
++    } else {
++        ggml_cuda_kernel_launch(
++            hc_read_rms_norm_f32_kernel<false>, launch_params,
++            static_cast<const float *>(weights->data),
++            static_cast<const float *>(streams->data),
++            norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
++            static_cast<float *>(dst->data),
++            n_embd, dst_stride, eps);
++    }
++}
++
++void ggml_cuda_op_hc_write(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * mix,
++        const ggml_tensor * weights,
++        const ggml_tensor * streams,
++        const ggml_tensor * update,
++        ggml_tensor * dst) {
++    GGML_ASSERT(mix->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32);
++    GGML_ASSERT(streams->type == GGML_TYPE_F32 && update->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(streams->ne[0] == 3 && dst->ne[0] == 3);
++    GGML_ASSERT(ggml_is_contiguous(mix) && ggml_is_contiguous(weights) &&
++                ggml_is_contiguous(streams) && ggml_is_contiguous(update) && ggml_is_contiguous(dst));
++
++    const int64_t n_cols = streams->ne[1] * streams->ne[2] * streams->ne[3];
++    const int64_t n_blocks = (n_cols + HC_WRITE_BLOCK_SIZE - 1) / HC_WRITE_BLOCK_SIZE;
++    const dim3 grid_dims(static_cast<unsigned int>(n_blocks > 65535 ? 65535 : n_blocks), 1, 1);
++    const dim3 block_dims(HC_WRITE_BLOCK_SIZE, 1, 1);
++    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
++
++    ggml_cuda_kernel_launch(
++        hc_write_f32_kernel, launch_params,
++        static_cast<const float *>(mix->data),
++        static_cast<const float *>(weights->data),
++        static_cast<const float *>(streams->data),
++        static_cast<const float *>(update->data),
++        static_cast<float *>(dst->data),
++        n_cols);
++}
+diff --git a/ggml/src/ggml-cuda/hc_residual.cuh b/ggml/src/ggml-cuda/hc_residual.cuh
+new file mode 100644
+index 000000000..122698434
+--- /dev/null
++++ b/ggml/src/ggml-cuda/hc_residual.cuh
+@@ -0,0 +1,25 @@
++#pragma once
++
++#include "common-context.cuh"
++
++// Fused 3-stream hyper-connection read + RMSNorm (+ optional norm weight multiply):
++//   sum[j] = sum_{s=0..2} weights[s] * streams[3*j + s]
++//   out[t, k] = rms_norm(sum[t, :], eps)[k] * (norm_w ? norm_w[k] : 1.0f)
++void ggml_cuda_op_hc_read_rms_norm(
++    ggml_backend_cuda_context & ctx,
++    const ggml_tensor * weights,
++    const ggml_tensor * streams,
++    const ggml_tensor * norm_w,
++    ggml_tensor * dst,
++    float eps);
++
++// Fused 3-stream hyper-connection write:
++//   dst[3*j + r] = sum_{c=0..2} mix[r*3 + c] * streams[3*j + c] + weights[r] * update[j]
++// Safe when dst aliases streams.
++void ggml_cuda_op_hc_write(
++    ggml_backend_cuda_context & ctx,
++    const ggml_tensor * mix,
++    const ggml_tensor * weights,
++    const ggml_tensor * streams,
++    const ggml_tensor * update,
++    ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 3108d45fd..72186549c 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -8,6 +8,7 @@
+ #include "convert.cuh"
+ #include "quantize.cuh"
+ #include "fusion.cuh"
++#include "nemochonk_moe.cuh"
+ #include "unary.cuh"
+ 
+ #include <cstdint>
+@@ -1141,6 +1142,11 @@ void ggml_cuda_mul_mat_vec_q(
+     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+     const void * src1_q8_1_d = ggml_cuda_mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
+ 
++    if (!fusion && ggml_cuda_should_use_nemochonk_moe_mmid(src0, src1, ids, dst, ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
++        ggml_cuda_nemochonk_moe_mmid(ctx, src0, src1, ids, dst, src1_q8_1_d, ne10_padded);
++        return;
++    }
++
+     const int64_t s01 = src0->nb[1] / ts_src0;
+     const int64_t s11 = ne10_padded / QK8_1;
+     const int64_t s1  =  dst->nb[1] / ts_dst;
+diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_moe.cu
+new file mode 100644
+index 000000000..bb8a32b1f
+--- /dev/null
++++ b/ggml/src/ggml-cuda/nemochonk_moe.cu
+@@ -0,0 +1,401 @@
++#include "nemochonk_moe.cuh"
++
++#include "common-arch.cuh"
++#include "common-launch.cuh"
++#include "common-math.cuh"
++#include "common-reduce.cuh"
++#include "fusion.cuh"
++#include "quantize.cuh"
++#include "vecdotq.cuh"
++
++#include <cmath>
++#include <cstdint>
++
++namespace {
++
++constexpr int NEMOCHONK_MOE_WARP_SIZE   = 32;
++constexpr int NEMOCHONK_MOE_NWARPS      = 8;  // 8 wave32s / block = 256 threads
++constexpr int NEMOCHONK_MOE_MAX_SMEM_BK = 128; // up to K=4096 cached in LDS (4608 bytes)
++constexpr int NEMOCHONK_MOE_MAX_F_INTER = 2048;
++
++static __device__ __forceinline__ float nemochonk_warp_reduce_sum_w32(float x) {
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++    x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
++    x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x);
++    x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(x);
++    x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x);
++    const uint32_t bits = __float_as_uint(x);
++    const uint32_t peer = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false);
++    x += __uint_as_float(peer);
++    return x;
++#else
++    return warp_reduce_sum<NEMOCHONK_MOE_WARP_SIZE>(x);
++#endif
++}
++
++static __device__ __forceinline__ float nemochonk_warp_reduce_max_w32(float x) {
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++    x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x));
++    x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x));
++    x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(x));
++    x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x));
++    const uint32_t bits = __float_as_uint(x);
++    const uint32_t peer = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false);
++    x = fmaxf(x, __uint_as_float(peer));
++    return x;
++#else
++#pragma unroll
++    for (int offset = 16; offset > 0; offset >>= 1) {
++        x = fmaxf(x, ggml_cuda_shfl_xor(x, offset, NEMOCHONK_MOE_WARP_SIZE));
++    }
++    return x;
++#endif
++}
++
++static __device__ __forceinline__ float nemochonk_dot_mxfp4_q8_1_block(
++        const block_mxfp4 * __restrict__ bq4, const block_q8_1 * __restrict__ bq8) {
++    const int * q8 = reinterpret_cast<const int *>(bq8->qs);
++    int sumi = 0;
++#pragma unroll
++    for (int l = 0; l < 4; ++l) {
++        const int aux_q4 = get_int_b1(bq4->qs, l);
++#if defined(GGML_USE_HIP) && (defined(RDNA3_5) || defined(__gfx1151__))
++        const int2 v = get_int_from_table_16_mxfp4_rdna35(static_cast<uint32_t>(aux_q4));
++#else
++        const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
++#endif
++        sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
++        sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
++    }
++    const float d = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f * __low2float(bq8->ds);
++    return d * static_cast<float>(sumi);
++}
++
++// Multi-wave (8 wave32s/block) MXFP4 x Q8_1 MUL_MAT_ID kernel.
++// Each block computes 8 output rows (1 wave32 per row) for a given (expert_slot, token).
++// When n_blocks <= NEMOCHONK_MOE_MAX_SMEM_BK (e.g. K=768 -> 24 blocks), the Q8_1 input vector
++// is cooperatively loaded into LDS once per block and shared across all 8 waves.
++template <bool use_lds_y>
++__launch_bounds__(NEMOCHONK_MOE_NWARPS * NEMOCHONK_MOE_WARP_SIZE, 2)
++static __global__ void nemochonk_moe_mmid_mxfp4_q8_1_kernel(
++        const block_mxfp4 * __restrict__ vx,
++        const block_q8_1  * __restrict__ vy,
++        const int32_t     * __restrict__ ids,
++        float             * __restrict__ dst,
++        const int n_blocks,
++        const int nrows_x,
++        const int nchannels_y,
++        const int64_t stride_row_x,
++        const int64_t stride_exp_x,
++        const int64_t stride_ch_y,
++        const int64_t stride_tok_y,
++        const int64_t stride_slot_dst,
++        const int64_t stride_tok_dst,
++        const int64_t ids_stride) {
++#if defined(GGML_USE_HIP) && !defined(RDNA3) && !defined(RDNA3_5) && !defined(__gfx1151__) && !defined(RDNA4) && !defined(RDNA4_M)
++    // Wave64 targets do not dispatch to this wave32 kernel.
++    NO_DEVICE_CODE;
++    return;
++#endif
++    const int lane        = threadIdx.x; // 0..31
++    const int warp_id     = threadIdx.y; // 0..7
++    const int tid         = warp_id * NEMOCHONK_MOE_WARP_SIZE + lane;
++    const int row         = static_cast<int>(blockIdx.x) * NEMOCHONK_MOE_NWARPS + warp_id;
++    const int expert_slot = static_cast<int>(blockIdx.y);
++    const int token       = static_cast<int>(blockIdx.z);
++
++    const int32_t expert_id = ids[static_cast<int64_t>(token) * ids_stride + expert_slot];
++    if (expert_id < 0) {
++        if (lane == 0 && row < nrows_x) {
++            dst[static_cast<int64_t>(token) * stride_tok_dst +
++                static_cast<int64_t>(expert_slot) * stride_slot_dst + row] = 0.0f;
++        }
++        return;
++    }
++
++    const int y_ch = (nchannels_y == 1) ? 0 : (expert_slot % nchannels_y);
++    const block_q8_1 * __restrict__ y_global =
++        vy + static_cast<int64_t>(token) * stride_tok_y + static_cast<int64_t>(y_ch) * stride_ch_y;
++
++    __shared__ block_q8_1 smem_y[use_lds_y ? NEMOCHONK_MOE_MAX_SMEM_BK : 1];
++
++    const block_q8_1 * y_ptr = y_global;
++    if constexpr (use_lds_y) {
++        // Cooperative coalesced 32-bit copy of n_blocks * sizeof(block_q8_1) into LDS.
++        static_assert(sizeof(block_q8_1) % sizeof(uint32_t) == 0, "block_q8_1 must be 4-byte aligned");
++        const int n_words = n_blocks * static_cast<int>(sizeof(block_q8_1) / sizeof(uint32_t));
++        const uint32_t * src_u32 = reinterpret_cast<const uint32_t *>(y_global);
++        uint32_t       * dst_u32 = reinterpret_cast<uint32_t *>(smem_y);
++        for (int w = tid; w < n_words; w += NEMOCHONK_MOE_NWARPS * NEMOCHONK_MOE_WARP_SIZE) {
++            dst_u32[w] = src_u32[w];
++        }
++        __syncthreads();
++        y_ptr = smem_y;
++    }
++
++    if (row >= nrows_x) {
++        return;
++    }
++
++    const block_mxfp4 * __restrict__ x_row =
++        vx + static_cast<int64_t>(expert_id) * stride_exp_x + static_cast<int64_t>(row) * stride_row_x;
++
++    float sumf = 0.0f;
++    for (int ib = lane; ib < n_blocks; ib += NEMOCHONK_MOE_WARP_SIZE) {
++        sumf += nemochonk_dot_mxfp4_q8_1_block(x_row + ib, y_ptr + ib);
++    }
++
++    sumf = nemochonk_warp_reduce_sum_w32(sumf);
++
++    if (lane == 0) {
++        dst[static_cast<int64_t>(token) * stride_tok_dst +
++            static_cast<int64_t>(expert_slot) * stride_slot_dst + row] = sumf;
++    }
++}
++
++// Fused MoE kernel: w1 (MXFP4) -> clamped_relu2(limit * tanh(x / limit)) -> LDS Q8_1 quant -> w2 (MXFP4).
++// Grid: (1, n_expert_used, n_tokens), Block: (32, 8) = 8 wave32s.
++__launch_bounds__(NEMOCHONK_MOE_NWARPS * NEMOCHONK_MOE_WARP_SIZE, 2)
++static __global__ void nemochonk_moe_fused_up_act_down_kernel(
++        const block_mxfp4 * __restrict__ w_up,
++        const block_mxfp4 * __restrict__ w_down,
++        const block_q8_1  * __restrict__ y_in,
++        const int32_t     * __restrict__ ids,
++        float             * __restrict__ dst,
++        const int n_blocks_in,
++        const int n_ff_inter,
++        const int n_out,
++        const int64_t up_stride_row,
++        const int64_t up_stride_exp,
++        const int64_t down_stride_row,
++        const int64_t down_stride_exp,
++        const int64_t y_stride_tok,
++        const int64_t dst_stride_slot,
++        const int64_t dst_stride_tok,
++        const int64_t ids_stride,
++        const float relu_clamp,
++        const float inv_relu_clamp) {
++#if defined(GGML_USE_HIP) && !defined(RDNA3) && !defined(RDNA3_5) && !defined(__gfx1151__) && !defined(RDNA4) && !defined(RDNA4_M)
++    NO_DEVICE_CODE;
++    return;
++#endif
++    const int lane        = threadIdx.x; // 0..31
++    const int warp_id     = threadIdx.y; // 0..7
++    const int tid         = warp_id * NEMOCHONK_MOE_WARP_SIZE + lane;
++    const int expert_slot = static_cast<int>(blockIdx.y);
++    const int token       = static_cast<int>(blockIdx.z);
++
++    float * dst_slot = dst + static_cast<int64_t>(token) * dst_stride_tok +
++                             static_cast<int64_t>(expert_slot) * dst_stride_slot;
++
++    const int32_t expert_id = ids[static_cast<int64_t>(token) * ids_stride + expert_slot];
++    if (expert_id < 0) {
++        for (int r = tid; r < n_out; r += NEMOCHONK_MOE_NWARPS * NEMOCHONK_MOE_WARP_SIZE) {
++            dst_slot[r] = 0.0f;
++        }
++        return;
++    }
++
++    __shared__ float smem_act[NEMOCHONK_MOE_MAX_F_INTER];
++    __shared__ union {
++        block_q8_1 y_lat[NEMOCHONK_MOE_MAX_SMEM_BK];
++        block_q8_1 act_q8[NEMOCHONK_MOE_MAX_F_INTER / QK8_1];
++    } smem_q8;
++
++    // 1. Load latent Q8_1 input vector into LDS once.
++    const block_q8_1 * y_tok = y_in + static_cast<int64_t>(token) * y_stride_tok;
++    {
++        const int n_words = n_blocks_in * static_cast<int>(sizeof(block_q8_1) / sizeof(uint32_t));
++        const uint32_t * src_u32 = reinterpret_cast<const uint32_t *>(y_tok);
++        uint32_t       * dst_u32 = reinterpret_cast<uint32_t *>(smem_q8.y_lat);
++        for (int w = tid; w < n_words; w += NEMOCHONK_MOE_NWARPS * NEMOCHONK_MOE_WARP_SIZE) {
++            dst_u32[w] = src_u32[w];
++        }
++    }
++    __syncthreads();
++
++    // 2. Stage 1: w_up (MXFP4) x latent (Q8_1) + clamped_relu2(limit * tanh(x / limit)).
++    const block_mxfp4 * up_exp = w_up + static_cast<int64_t>(expert_id) * up_stride_exp;
++    for (int row = warp_id; row < n_ff_inter; row += NEMOCHONK_MOE_NWARPS) {
++        const block_mxfp4 * x_row = up_exp + static_cast<int64_t>(row) * up_stride_row;
++        float sumf = 0.0f;
++        for (int ib = lane; ib < n_blocks_in; ib += NEMOCHONK_MOE_WARP_SIZE) {
++            sumf += nemochonk_dot_mxfp4_q8_1_block(x_row + ib, smem_q8.y_lat + ib);
++        }
++        sumf = nemochonk_warp_reduce_sum_w32(sumf);
++        if (lane == 0) {
++            const float y = sumf > 0.0f ? (relu_clamp * tanhf(sumf * inv_relu_clamp)) : 0.0f;
++            smem_act[row] = y * y;
++        }
++    }
++    __syncthreads();
++
++    // 3. Stage 2: Quantize smem_act[0..n_ff_inter) to Q8_1 in LDS (reusing smem_q8).
++    const int n_blocks_ff = n_ff_inter / QK8_1;
++    for (int ib = warp_id; ib < n_blocks_ff; ib += NEMOCHONK_MOE_NWARPS) {
++        const float val = smem_act[ib * QK8_1 + lane];
++        const float amax = nemochonk_warp_reduce_max_w32(fabsf(val));
++        const float d = amax / 127.0f;
++        const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
++        smem_q8.act_q8[ib].qs[lane] = static_cast<int8_t>(roundf(val * inv_d));
++        if (lane == 0) {
++            smem_q8.act_q8[ib].ds = make_half2(__float2half(d), __float2half(0.0f));
++        }
++    }
++    __syncthreads();
++
++    // 4. Stage 3: w_down (MXFP4) x act_q8 (Q8_1 in LDS) -> dst.
++    const block_mxfp4 * down_exp = w_down + static_cast<int64_t>(expert_id) * down_stride_exp;
++    for (int row = warp_id; row < n_out; row += NEMOCHONK_MOE_NWARPS) {
++        const block_mxfp4 * x_row = down_exp + static_cast<int64_t>(row) * down_stride_row;
++        float sumf = 0.0f;
++        for (int ib = lane; ib < n_blocks_ff; ib += NEMOCHONK_MOE_WARP_SIZE) {
++            sumf += nemochonk_dot_mxfp4_q8_1_block(x_row + ib, smem_q8.act_q8 + ib);
++        }
++        sumf = nemochonk_warp_reduce_sum_w32(sumf);
++        if (lane == 0) {
++            dst_slot[row] = sumf;
++        }
++    }
++}
++
++} // namespace
++
++bool ggml_cuda_should_use_nemochonk_moe_mmid(
++        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc) {
++#if !defined(GGML_USE_HIP)
++    GGML_UNUSED_VARS(src0, src1, ids, dst, cc);
++    return false;
++#else
++    if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) {
++        return false;
++    }
++    if (!ids || src0->type != GGML_TYPE_MXFP4 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1) {
++        return false;
++    }
++    if (src0->ne[0] % QK_MXFP4 != 0) {
++        return false;
++    }
++    return true;
++#endif
++}
++
++void ggml_cuda_nemochonk_moe_mmid(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
++        const void * src1_q8_1_d, int64_t ne10_padded) {
++    GGML_ASSERT(src0->type == GGML_TYPE_MXFP4);
++    GGML_ASSERT(src1->type == GGML_TYPE_F32);
++    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
++    GGML_ASSERT(ids != nullptr);
++
++    const size_t ts_src0 = ggml_type_size(src0->type);
++    const size_t ts_dst  = ggml_type_size(dst->type);
++
++    const int n_blocks        = static_cast<int>(src0->ne[0] / QK_MXFP4);
++    const int nrows_x         = static_cast<int>(src0->ne[1]);
++    const int n_expert_used   = static_cast<int>(dst->ne[1]);
++    const int n_tokens        = static_cast<int>(dst->ne[2]);
++    const int nchannels_y     = static_cast<int>(src1->ne[1]);
++
++    const int64_t stride_row_x    = src0->nb[1] / ts_src0;
++    const int64_t stride_exp_x    = src0->nb[2] / ts_src0;
++    const int64_t stride_ch_y     = ne10_padded / QK8_1;
++    const int64_t stride_tok_y    = src1->ne[1] * stride_ch_y;
++    const int64_t stride_slot_dst = dst->nb[1] / ts_dst;
++    const int64_t stride_tok_dst  = dst->nb[2] / ts_dst;
++    const int64_t ids_stride      = ids->nb[1] / ggml_type_size(ids->type);
++
++    const int nblocks_x = (nrows_x + NEMOCHONK_MOE_NWARPS - 1) / NEMOCHONK_MOE_NWARPS;
++    const dim3 grid_dims(nblocks_x, n_expert_used, n_tokens);
++    const dim3 block_dims(NEMOCHONK_MOE_WARP_SIZE, NEMOCHONK_MOE_NWARPS);
++    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
++
++    if (n_blocks <= NEMOCHONK_MOE_MAX_SMEM_BK) {
++        ggml_cuda_kernel_launch(
++            nemochonk_moe_mmid_mxfp4_q8_1_kernel<true>, launch_params,
++            static_cast<const block_mxfp4 *>(src0->data),
++            static_cast<const block_q8_1 *>(src1_q8_1_d),
++            static_cast<const int32_t *>(ids->data),
++            static_cast<float *>(dst->data),
++            n_blocks, nrows_x, nchannels_y,
++            stride_row_x, stride_exp_x, stride_ch_y, stride_tok_y,
++            stride_slot_dst, stride_tok_dst, ids_stride);
++    } else {
++        ggml_cuda_kernel_launch(
++            nemochonk_moe_mmid_mxfp4_q8_1_kernel<false>, launch_params,
++            static_cast<const block_mxfp4 *>(src0->data),
++            static_cast<const block_q8_1 *>(src1_q8_1_d),
++            static_cast<const int32_t *>(ids->data),
++            static_cast<float *>(dst->data),
++            n_blocks, nrows_x, nchannels_y,
++            stride_row_x, stride_exp_x, stride_ch_y, stride_tok_y,
++            stride_slot_dst, stride_tok_dst, ids_stride);
++    }
++}
++
++void ggml_cuda_nemochonk_moe_fused_up_act_down(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * up_exps, const ggml_tensor * down_exps,
++        const ggml_tensor * latent, const ggml_tensor * ids,
++        ggml_tensor * dst, float relu_clamp) {
++    GGML_ASSERT(up_exps->type == GGML_TYPE_MXFP4 && down_exps->type == GGML_TYPE_MXFP4);
++    GGML_ASSERT(latent->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(latent->ne[1] == 1 && latent->ne[3] == 1);
++    GGML_ASSERT(up_exps->ne[0] % QK_MXFP4 == 0 && up_exps->ne[0] <= NEMOCHONK_MOE_MAX_SMEM_BK * QK_MXFP4);
++    GGML_ASSERT(up_exps->ne[1] % QK8_1 == 0 && up_exps->ne[1] <= NEMOCHONK_MOE_MAX_F_INTER);
++    GGML_ASSERT(down_exps->ne[0] == up_exps->ne[1]);
++
++    cudaStream_t stream = ctx.stream();
++
++    const int64_t ne10        = latent->ne[0];
++    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
++    ggml_cuda_pool_alloc<char> latent_q8_1(ctx.pool());
++    const void * latent_q8_1_d = ggml_cuda_convert_lookup(ctx, latent, GGML_TYPE_Q8_1);
++    if (!latent_q8_1_d) {
++        const size_t ts_lat = ggml_type_size(latent->type);
++        latent_q8_1.alloc(latent->ne[3] * latent->ne[2] * latent->ne[1] * ne10_padded * sizeof(block_q8_1) / QK8_1);
++        quantize_row_q8_1_cuda(
++            latent->data, latent->type, latent_q8_1.get(),
++            latent->ne[0], latent->nb[1] / ts_lat, latent->nb[2] / ts_lat, latent->nb[3] / ts_lat,
++            ne10_padded, latent->ne[1], latent->ne[2], latent->ne[3], stream);
++        latent_q8_1_d = latent_q8_1.get();
++    }
++
++    const size_t ts_mxfp4 = ggml_type_size(GGML_TYPE_MXFP4);
++    const size_t ts_dst   = ggml_type_size(dst->type);
++
++    const int n_blocks_in   = static_cast<int>(up_exps->ne[0] / QK_MXFP4);
++    const int n_ff_inter    = static_cast<int>(up_exps->ne[1]);
++    const int n_out         = static_cast<int>(down_exps->ne[1]);
++    const int n_expert_used = static_cast<int>(dst->ne[1]);
++    const int n_tokens      = static_cast<int>(dst->ne[2]);
++
++    const int64_t up_stride_row   = up_exps->nb[1] / ts_mxfp4;
++    const int64_t up_stride_exp   = up_exps->nb[2] / ts_mxfp4;
++    const int64_t down_stride_row = down_exps->nb[1] / ts_mxfp4;
++    const int64_t down_stride_exp = down_exps->nb[2] / ts_mxfp4;
++    const int64_t y_stride_tok    = ne10_padded / QK8_1;
++    const int64_t dst_stride_slot = dst->nb[1] / ts_dst;
++    const int64_t dst_stride_tok  = dst->nb[2] / ts_dst;
++    const int64_t ids_stride      = ids->nb[1] / ggml_type_size(ids->type);
++
++    const dim3 grid_dims(1, n_expert_used, n_tokens);
++    const dim3 block_dims(NEMOCHONK_MOE_WARP_SIZE, NEMOCHONK_MOE_NWARPS);
++    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, stream);
++
++    ggml_cuda_kernel_launch(
++        nemochonk_moe_fused_up_act_down_kernel, launch_params,
++        static_cast<const block_mxfp4 *>(up_exps->data),
++        static_cast<const block_mxfp4 *>(down_exps->data),
++        static_cast<const block_q8_1 *>(latent_q8_1_d),
++        static_cast<const int32_t *>(ids->data),
++        static_cast<float *>(dst->data),
++        n_blocks_in, n_ff_inter, n_out,
++        up_stride_row, up_stride_exp, down_stride_row, down_stride_exp,
++        y_stride_tok, dst_stride_slot, dst_stride_tok, ids_stride,
++        relu_clamp, 1.0f / relu_clamp);
++}
+diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cuh b/ggml/src/ggml-cuda/nemochonk_moe.cuh
+new file mode 100644
+index 000000000..f45511edc
+--- /dev/null
++++ b/ggml/src/ggml-cuda/nemochonk_moe.cuh
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include "common-context.cuh"
++
++// Returns true if the standalone multi-wave MXFP4 x Q8_1 MUL_MAT_ID kernel should handle this op.
++bool ggml_cuda_should_use_nemochonk_moe_mmid(
++    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc);
++
++// Standalone multi-wave (8 wave32s/block) MXFP4 x Q8_1 MUL_MAT_ID kernel optimized for latent-768 MoE.
++void ggml_cuda_nemochonk_moe_mmid(
++    ggml_backend_cuda_context & ctx,
++    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
++    const void * src1_q8_1_d, int64_t ne10_padded);
++
++// Fused w1 (MXFP4) -> clamped_relu2(limit * tanh(x / limit)) -> LDS Q8_1 quant -> w2 (MXFP4)
++// across top-k routed experts.
++void ggml_cuda_nemochonk_moe_fused_up_act_down(
++    ggml_backend_cuda_context & ctx,
++    const ggml_tensor * up_exps, const ggml_tensor * down_exps,
++    const ggml_tensor * latent, const ggml_tensor * ids,
++    ggml_tensor * dst, float relu_clamp);
+diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
+index 281357593..5c32d5040 100644
+--- a/ggml/src/ggml-cuda/vecdotq.cuh
++++ b/ggml/src/ggml-cuda/vecdotq.cuh
+@@ -185,6 +185,37 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q8_0_16_q8_1_
+     return d8_1*sumf;
+ }
+ 
++#if defined(GGML_USE_HIP) && (defined(RDNA3_5) || defined(__gfx1151__))
++// Register-resident v_perm_b32 LUT for kvalues_mxfp4 on RDNA 3.5 (gfx1151).
++// Eliminates constant-memory loads from kvalues_mxfp4[16] and produces packed int8x4
++// values directly for v_dot4_i32_iu8 (ggml_cuda_dp4a / sdot4).
++static __device__ __forceinline__ int2 get_int_from_table_16_mxfp4_rdna35(const uint32_t q4) {
++    // entries 0..7:  {0,  1,  2,  3,  4,  6,  8,  12}
++    // entries 8..15: {0, -1, -2, -3, -4, -6, -8, -12}
++    constexpr uint32_t L0 = 0x03020100u;
++    constexpr uint32_t L1 = 0x0c080604u;
++    constexpr uint32_t L2 = 0xfdfeff00u;
++    constexpr uint32_t L3 = 0xf4f8fafcu;
++
++    const uint32_t n_lo   = q4 & 0x0F0F0F0Fu;
++    const uint32_t n_hi   = (q4 >> 4) & 0x0F0F0F0Fu;
++    const uint32_t sel_lo = n_lo & 0x07070707u;
++    const uint32_t sel_hi = n_hi & 0x07070707u;
++
++    const uint32_t pA_lo = __builtin_amdgcn_perm(L1, L0, sel_lo);
++    const uint32_t pB_lo = __builtin_amdgcn_perm(L3, L2, sel_lo);
++    const uint32_t m_lo  = ((n_lo >> 3) & 0x01010101u) * 0xFFu;
++    const uint32_t res_x = (pA_lo & ~m_lo) | (pB_lo & m_lo);
++
++    const uint32_t pA_hi = __builtin_amdgcn_perm(L1, L0, sel_hi);
++    const uint32_t pB_hi = __builtin_amdgcn_perm(L3, L2, sel_hi);
++    const uint32_t m_hi  = ((n_hi >> 3) & 0x01010101u) * 0xFFu;
++    const uint32_t res_y = (pA_hi & ~m_hi) | (pB_hi & m_hi);
++
++    return make_int2(static_cast<int>(res_x), static_cast<int>(res_y));
++}
++#endif // defined(GGML_USE_HIP) && (defined(RDNA3_5) || defined(__gfx1151__))
++
+ template <int vdr>
+ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
+     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+@@ -198,7 +229,11 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
+ #pragma unroll
+     for (int l = 0; l < vdr; ++l) {
+         const int aux_q4 = get_int_b1(bq4->qs, iqs + l);
++#if defined(GGML_USE_HIP) && (defined(RDNA3_5) || defined(__gfx1151__))
++        const int2 v = get_int_from_table_16_mxfp4_rdna35(static_cast<uint32_t>(aux_q4));
++#else
+         const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
++#endif
+ 
+         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
+@@ -223,8 +258,13 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
+         const int32_t iqs0 = iqs + 2*i;
+         const int32_t iqs1 = iqs0 + 1;
+         const int32_t is = iqs0 >> 1;
++#if defined(GGML_USE_HIP) && (defined(RDNA3_5) || defined(__gfx1151__))
++        const int2 v0 = get_int_from_table_16_mxfp4_rdna35(static_cast<uint32_t>(get_int_b4(bq4->qs, iqs0)));
++        const int2 v1 = get_int_from_table_16_mxfp4_rdna35(static_cast<uint32_t>(get_int_b4(bq4->qs, iqs1)));
++#else
+         const int2 v0 = get_int_from_table_16(get_int_b4(bq4->qs, iqs0), kvalues_mxfp4);
+         const int2 v1 = get_int_from_table_16(get_int_b4(bq4->qs, iqs1), kvalues_mxfp4);
++#endif
+         const block_q8_1 * bq8 = bq8_1 + (is >> 1);
+         const int32_t i8 = ((is & 1) << 2);
+ 
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index f178c38ab..c08b3e7ea 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -4356,6 +4356,148 @@ struct test_l2_norm_batch : public test_case {
+ #pragma optimize("", off)
+ #endif
+ 
++// NemoChonk 3-stream hyper-connection read + RMSNorm (+ optional norm weight) fusion
++struct test_hc_read_rms_norm : public test_case {
++    const int64_t n_embd;
++    const int64_t n_tokens;
++    const bool    with_norm_w;
++    const float   eps;
++
++    std::string vars() override {
++        return VARS_TO_STR4(n_embd, n_tokens, with_norm_w, eps);
++    }
++
++    std::string op_desc(ggml_tensor *) override {
++        return "HC_READ_RMS_NORM";
++    }
++
++    test_hc_read_rms_norm(int64_t n_embd = 3072, int64_t n_tokens = 1, bool with_norm_w = true, float eps = 1e-6f)
++        : n_embd(n_embd), n_tokens(n_tokens), with_norm_w(with_norm_w), eps(eps) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * weights = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
++        ggml_set_name(weights, "weights");
++        ggml_tensor * streams = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, n_embd * n_tokens);
++        ggml_set_name(streams, "streams");
++
++        ggml_tensor * sum = ggml_mul_mat(ctx, weights, streams);
++        ggml_tensor * cur = ggml_rms_norm(ctx, ggml_reshape_2d(ctx, sum, n_embd, n_tokens), eps);
++        if (with_norm_w) {
++            ggml_tensor * norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
++            ggml_set_name(norm_w, "norm_w");
++            cur = ggml_mul(ctx, cur, norm_w);
++        }
++        ggml_set_name(cur, "out");
++        return cur;
++    }
++
++    double max_nmse_err() override {
++        return 1e-5;
++    }
++
++    bool run_whole_graph() override {
++        return true;
++    }
++};
++
++// NemoChonk 3-stream hyper-connection write fusion
++struct test_hc_write : public test_case {
++    const int64_t n_embd;
++    const int64_t n_tokens;
++
++    std::string vars() override {
++        return VARS_TO_STR2(n_embd, n_tokens);
++    }
++
++    std::string op_desc(ggml_tensor *) override {
++        return "HC_WRITE";
++    }
++
++    test_hc_write(int64_t n_embd = 3072, int64_t n_tokens = 1)
++        : n_embd(n_embd), n_tokens(n_tokens) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * mix     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 3);
++        ggml_tensor * weights = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
++        ggml_tensor * streams = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, n_embd * n_tokens);
++        ggml_tensor * update  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_set_name(mix, "mix");
++        ggml_set_name(weights, "weights");
++        ggml_set_name(streams, "streams");
++        ggml_set_name(update, "update");
++
++        ggml_tensor * w = ggml_reshape_2d(ctx, weights, 1, 3);
++        ggml_tensor * u = ggml_reshape_2d(ctx, update, 1, n_embd * n_tokens);
++        ggml_tensor * out = ggml_add(ctx, ggml_mul_mat(ctx, mix, streams), ggml_mul_mat(ctx, w, u));
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    double max_nmse_err() override {
++        return 1e-5;
++    }
++
++    bool run_whole_graph() override {
++        return true;
++    }
++};
++
++// NemoChonk fused latent-768 MXFP4 MoE: up -> clamped_relu2(16*tanh(x/16)) -> down
++struct test_nemochonk_moe_fused : public test_case {
++    const int64_t n_expert;
++    const int64_t n_used;
++    const int64_t k_latent;
++    const int64_t n_ff;
++    const int64_t n_tokens;
++    const float   limit;
++
++    std::string vars() override {
++        return VARS_TO_STR6(n_expert, n_used, k_latent, n_ff, n_tokens, limit);
++    }
++
++    std::string op_desc(ggml_tensor *) override {
++        return "NEMOCHONK_MOE_FUSED";
++    }
++
++    test_nemochonk_moe_fused(int64_t n_expert = 512, int64_t n_used = 10, int64_t k_latent = 768,
++                             int64_t n_ff = 512, int64_t n_tokens = 1, float limit = 16.0f)
++        : n_expert(n_expert), n_used(n_used), k_latent(k_latent), n_ff(n_ff), n_tokens(n_tokens), limit(limit) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * up_exps   = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, k_latent, n_ff, n_expert);
++        ggml_tensor * down_exps = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, n_ff, k_latent, n_expert);
++        ggml_tensor * latent    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k_latent, 1, n_tokens);
++        ggml_tensor * ids_full  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_tokens);
++        ggml_set_name(up_exps,   "up_exps");
++        ggml_set_name(down_exps, "down_exps");
++        ggml_set_name(latent,    "latent");
++        ggml_set_name(ids_full,  "ids");
++
++        ggml_tensor * ids = ggml_view_2d(ctx, ids_full, n_used, n_tokens, ids_full->nb[1], 0);
++        ggml_tensor * cur = ggml_mul_mat_id(ctx, up_exps, latent, ids);
++        cur = ggml_scale(ctx, cur, 1.0f / limit);
++        cur = ggml_tanh(ctx, cur);
++        cur = ggml_scale(ctx, cur, limit);
++        cur = ggml_relu(ctx, cur);
++        cur = ggml_sqr(ctx, cur);
++        ggml_tensor * out = ggml_mul_mat_id(ctx, down_exps, cur, ids);
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        init_mul_mat_id_tensors(ctx, n_expert, false);
++    }
++
++    double max_nmse_err() override {
++        return 5e-3;
++    }
++
++    bool run_whole_graph() override {
++        return true;
++    }
++};
++
+ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+ 
+     // fused relu + sqr (squared ReLU)
+@@ -5349,6 +5491,18 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
++
++    // NemoChonk 3-stream hyper-connection read+RMSNorm and write fusions
++    for (int64_t n_tokens : {1, 4, 16}) {
++        test_cases.emplace_back(new test_hc_read_rms_norm(3072, n_tokens, true));
++        test_cases.emplace_back(new test_hc_read_rms_norm(3072, n_tokens, false));
++        test_cases.emplace_back(new test_hc_write(3072, n_tokens));
++    }
++
++    // NemoChonk fused latent-768 MXFP4 MoE (up -> clamped_relu2 -> down)
++    for (int64_t n_tokens : {1, 4}) {
++        test_cases.emplace_back(new test_nemochonk_moe_fused(512, 10, 768, 512, n_tokens, 16.0f));
++    }
+ }
+ #ifdef _MSC_VER
+ #pragma optimize("", on)
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index a3122b1c5..46300b16d 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -2462,6 +2462,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+         }
+     }
+ 
++    // NemoChonk latent-768 MXFP4 MoE shapes: n_expert=512, top-k=10, K=768 (up) and K=512 -> M=768 (down)
++    for (int n : {1, 4}) {
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, true,  512, n, 768, 0, false, false));
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, false, 768, n, 512, 0, false, false));
++    }
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, true, 512, 1, 768, 0, false, true));
++
+ 
+     for (ggml_type type_a : base_types) {
+         for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+-- 
+2.98.0
+

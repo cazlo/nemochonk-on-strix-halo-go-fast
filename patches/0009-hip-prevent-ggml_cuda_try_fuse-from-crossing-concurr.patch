@@ -1,0 +1,48 @@
+From 0f8db55e5901930f42459acbeb817618e57ded22 Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:54:46 -0800
+Subject: [PATCH 09/19] hip: prevent ggml_cuda_try_fuse from crossing
+ concurrent_event join_node/stream boundary
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index e5f7826e6..4328dc3ea 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2861,7 +2861,29 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ 
+                 ggml_cuda_internal_async_join(*cuda_ctx, node);
+ 
+-                int nodes_to_skip = ggml_cuda_fusion_disabled(cuda_ctx->device) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
++                bool block_fusion = ggml_cuda_fusion_disabled(cuda_ctx->device);
++                if (!block_fusion && is_concurrent_event_active) {
++                    // Never fuse across the concurrent-event join_node (would skip cudaStreamWaitEvent
++                    // and race stream 1 vs stream 2) or across a stream boundary.
++                    const int cur_s = cuda_ctx->curr_stream_no;
++                    const int check_end = std::min(cgraph->n_nodes, i + 8);
++                    for (int k = i + 1; k < check_end; ++k) {
++                        const ggml_tensor * kn = cgraph->nodes[k];
++                        if (kn == concurrent_event->join_node) {
++                            block_fusion = true;
++                            break;
++                        }
++                        auto sit = concurrent_event->stream_mapping.find(kn);
++                        if (sit == concurrent_event->stream_mapping.end() || sit->second != cur_s) {
++                            if (k == i + 1) {
++                                block_fusion = true;
++                            }
++                            break;
++                        }
++                    }
++                }
++
++                int nodes_to_skip = block_fusion ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+ 
+                 // only the first node of a fused group can join
+                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
+-- 
+2.98.0
+

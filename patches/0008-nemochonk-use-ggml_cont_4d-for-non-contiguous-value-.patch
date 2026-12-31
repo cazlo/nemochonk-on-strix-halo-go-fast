@@ -1,0 +1,26 @@
+From 2739d655bbc66255b27463109fff2f564ea13611 Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:26:52 -0800
+Subject: [PATCH 08/19] nemochonk: use ggml_cont_4d for non-contiguous value
+ view in build_gdp
+
+---
+ src/models/nemochonk.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index f8396f34b..06a86ddf2 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -439,7 +439,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+     auto * out = build_recurrent_attn(inp, states,
+             ggml_reshape_4d(ctx0, q,     d, h, t,   s),
+             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
+-            ggml_reshape_4d(ctx0, value, v, h, t*r, s),
++            ggml_cont_4d(ctx0, value, v, h, t*r, s),
+             ggml_reshape_4d(ctx0, g,     1, h, t,   s),
+             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+     out = ggml_reshape_2d(ctx0, out, v*h, n_tokens);
+-- 
+2.98.0
+

@@ -1,0 +1,137 @@
+{
+  "files": [
+    "/srv/nas/ai/models/nemochonk/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+    "/srv/nas/ai/models/nemochonk/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf"
+  ],
+  "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+  "trusted_repo_ok": true,
+  "hashes": [
+    {
+      "file": "/srv/nas/ai/models/nemochonk/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+      "size_bytes": 49524185280,
+      "expected_size_bytes": 49524185280,
+      "expected_sha256": "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d",
+      "pointer_file": "/srv/nas/ai/models/nemochonk/lfs-pointers/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf.lfs",
+      "actual_sha256": "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d",
+      "verified": true
+    },
+    {
+      "file": "/srv/nas/ai/models/nemochonk/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+      "size_bytes": 3858659584,
+      "expected_size_bytes": 3858659584,
+      "expected_sha256": "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4",
+      "pointer_file": "/srv/nas/ai/models/nemochonk/lfs-pointers/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf.lfs",
+      "actual_sha256": "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4",
+      "verified": true
+    }
+  ],
+  "architecture": {
+    "mode": "full",
+    "architecture": "nemochonk",
+    "embedding_length": 3072,
+    "block_count": 40,
+    "distinct_blk_indices": 40,
+    "max_blk_index": 39,
+    "n_routed_experts": 512,
+    "expert_feed_forward_length": [
+      0,
+      0,
+      0,
+      4096,
+      4096,
+      4096,
+      0,
+      4096,
+      4096,
+      4096,
+      4096,
+      0,
+      4096,
+      4096,
+      4096,
+      4096,
+      0,
+      4096,
+      4096,
+      4096,
+      4096,
+      0,
+      4096,
+      4096,
+      4096,
+      4096,
+      0,
+      4096,
+      4096,
+      4096,
+      4096,
+      0,
+      4096,
+      4096,
+      4096,
+      0,
+      4096,
+      4096,
+      0,
+      0
+    ],
+    "vocab_size": 262144,
+    "total_tensors": 1048,
+    "quant_by_family": {
+      "attn_output": {
+        "Q8_0": 40
+      },
+      "attn_trunk": {
+        "Q8_0": 152,
+        "F32": 120
+      },
+      "embed_output": {
+        "Q8_0": 2,
+        "F32": 1
+      },
+      "ffn_trunk": {
+        "Q8_0": 120,
+        "F32": 96
+      },
+      "gdp_recurrent": {
+        "F32": 96,
+        "Q8_0": 64
+      },
+      "lightning_indexer": {
+        "Q8_0": 16,
+        "F32": 40
+      },
+      "moe_experts": {
+        "MXFP4": 56
+      },
+      "moe_router": {
+        "F32": 28
+      },
+      "norms": {
+        "F32": 160
+      },
+      "other": {
+        "F32": 57
+      }
+    }
+  },
+  "chat_template": {
+    "present": true,
+    "length_chars": 10060,
+    "sha256": "efbd88e232fd71fa7cdf80842031aa757bc98fe8c97a01c94dd592ee6b57df76",
+    "markers": {
+      "TOOL_CALLS": true,
+      "ARGS": true,
+      "THINK": true
+    },
+    "dumped_to": "/tmp/nemochonk-prov/ud_q4_k_xl_chat_template.txt"
+  },
+  "errors": [
+    "tensor token_embd.weight dims=[3072, 262144, 1, 1] != expected [3072, 262144]",
+    "tensor output.weight dims=[3072, 262144, 1, 1] != expected [3072, 262144]",
+    "block_count=40 not in expected NemoChonk set {44, 45, 72}",
+    "expert_feed_forward_length=[0, 0, 0, 4096, 4096, 4096, 0, 4096, 4096, 4096, 4096, 0, 4096, 4096, 4096, 4096, 0, 4096, 4096, 4096, 4096, 0, 4096, 4096, 4096, 4096, 0, 4096, 4096, 4096, 4096, 0, 4096, 4096, 4096, 0, 4096, 4096, 0, 0] != expected 768"
+  ],
+  "warnings": [],
+  "passed": false
+}

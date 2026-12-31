@@ -1,0 +1,539 @@
+{
+  "timestamp_utc": "20261231T022326Z",
+  "phase": "phase0",
+  "tier": "tier2",
+  "ssh_host": "gorgon-halo",
+  "container": "localhost/llama-hip-build:e5037f89c946",
+  "model": "$WORK_DIR/models/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+  "git_rev": "4a1463166",
+  "kv_unified": false,
+  "requant_trunk_q4k": false,
+  "pre_snapshot": {
+    "timestamp": 1798683807.0665112,
+    "loadavg_1m": 1.96,
+    "loadavg_5m": 2.89,
+    "loadavg_15m": 4.89,
+    "gpu": {
+      "card_device": "/sys/class/drm/card1/device",
+      "gpu_busy_percent": 0,
+      "vram_used_bytes": 605233152,
+      "vram_total_bytes": 4294967296,
+      "gtt_used_bytes": 179290112,
+      "gtt_total_bytes": 99086901248,
+      "sclk": "0: 600Mhz *",
+      "mclk": "1: 800Mhz *",
+      "fclk": "2: 1200Mhz *",
+      "socclk": "0: 600Mhz *",
+      "dpm_level": "auto",
+      "dpm_state": "performance"
+    },
+    "gpu_processes": [
+      {
+        "pid": 3003,
+        "comm": "plasmashell",
+        "cmdline": "/usr/bin/plasmashell --no-respawn",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 3200,
+        "comm": "plasma-keyboard",
+        "cmdline": "/usr/bin/plasma-keyboard",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 3237,
+        "comm": "Xwayland",
+        "cmdline": "/usr/bin/Xwayland :0 -auth /run/user/1000/xauth_nfISpk -listenfd 8 -listenfd 9 -displayfd 111 -wm 113 -initfd 11 -rootless",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 3611,
+        "comm": "xwaylandvideobr",
+        "cmdline": "/usr/bin/xwaylandvideobridge",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      }
+    ],
+    "kfd_process_count": 0
+  },
+  "passed": true,
+  "results": {
+    "tier2": {
+      "tier": "tier2_speed_and_roofline",
+      "repeats": 3,
+      "prefill": {
+        "pp4096": {
+          "stats_tok_s": {
+            "n": 3,
+            "values": [
+              846.2181,
+              849.4094,
+              854.9116
+            ],
+            "median": 849.4094,
+            "iqr": 8.6935,
+            "min": 846.2181,
+            "max": 854.9116,
+            "spread_pct": 1.02,
+            "high_variance": false
+          },
+          "runs": [
+            {
+              "repeat": 1,
+              "tok_s": 846.218122,
+              "returncode": 0,
+              "elapsed_sec": 22.321,
+              "noise_status": "CLEAN",
+              "noise_flags": []
+            },
+            {
+              "repeat": 2,
+              "tok_s": 849.40936,
+              "returncode": 0,
+              "elapsed_sec": 21.995,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(32%)"
+              ]
+            },
+            {
+              "repeat": 3,
+              "tok_s": 854.911577,
+              "returncode": 0,
+              "elapsed_sec": 15.732,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(47%)"
+              ]
+            }
+          ]
+        },
+        "pp16384": {
+          "stats_tok_s": {
+            "n": 3,
+            "values": [
+              806.9988,
+              804.872,
+              806.341
+            ],
+            "median": 806.341,
+            "iqr": 2.1268,
+            "min": 804.872,
+            "max": 806.9988,
+            "spread_pct": 0.26,
+            "high_variance": false
+          },
+          "runs": [
+            {
+              "repeat": 1,
+              "tok_s": 806.998801,
+              "returncode": 0,
+              "elapsed_sec": 47.688,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(51%)"
+              ]
+            },
+            {
+              "repeat": 2,
+              "tok_s": 804.872022,
+              "returncode": 0,
+              "elapsed_sec": 46.641,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(50%)"
+              ]
+            },
+            {
+              "repeat": 3,
+              "tok_s": 806.340953,
+              "returncode": 0,
+              "elapsed_sec": 46.521,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(50%)"
+              ]
+            }
+          ]
+        },
+        "pp32768": {
+          "stats_tok_s": {
+            "n": 3,
+            "values": [
+              749.2213,
+              743.9737,
+              735.0472
+            ],
+            "median": 743.9737,
+            "iqr": 14.1741,
+            "min": 735.0472,
+            "max": 749.2213,
+            "spread_pct": 1.91,
+            "high_variance": false
+          },
+          "runs": [
+            {
+              "repeat": 1,
+              "tok_s": 749.221291,
+              "returncode": 0,
+              "elapsed_sec": 93.368,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(51%)"
+              ]
+            },
+            {
+              "repeat": 2,
+              "tok_s": 743.973688,
+              "returncode": 0,
+              "elapsed_sec": 93.989,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(51%)"
+              ]
+            },
+            {
+              "repeat": 3,
+              "tok_s": 735.04723,
+              "returncode": 0,
+              "elapsed_sec": 95.162,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(51%)"
+              ]
+            }
+          ]
+        }
+      },
+      "decode": {
+        "tg256_ar": {
+          "stats_tok_s": {
+            "n": 3,
+            "values": [
+              31.8277,
+              31.764,
+              31.7541
+            ],
+            "median": 31.764,
+            "iqr": 0.0737,
+            "min": 31.7541,
+            "max": 31.8277,
+            "spread_pct": 0.23,
+            "high_variance": false
+          },
+          "runs": [
+            {
+              "repeat": 1,
+              "tok_s": 31.827737,
+              "returncode": 0,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(32%)"
+              ]
+            },
+            {
+              "repeat": 2,
+              "tok_s": 31.764043,
+              "returncode": 0,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(52%)"
+              ]
+            },
+            {
+              "repeat": 3,
+              "tok_s": 31.754061,
+              "returncode": 0,
+              "noise_status": "NOISY",
+              "noise_flags": [
+                "NOISY_PRE_GPU_BUSY(47%)"
+              ]
+            }
+          ]
+        }
+      },
+      "rocprofv3": {
+        "returncode": 0,
+        "prof_dir": "/tmp/rocprof_phase0_1798683777",
+        "elapsed_sec": 18.2,
+        "noise_status": "NOISY",
+        "breakdown": {
+          "csv_path": "/tmp/tmpdtoppwx_.csv",
+          "total_calls": 151887,
+          "total_gpu_ms": 11315.201,
+          "families": [
+            {
+              "family": "dense_gemm_gemv",
+              "calls": 65054,
+              "total_ms": 8479.67,
+              "pct_gpu_time": 74.94,
+              "mean_us": 130.35
+            },
+            {
+              "family": "elementwise_misc",
+              "calls": 38382,
+              "total_ms": 1131.197,
+              "pct_gpu_time": 10.0,
+              "mean_us": 29.47
+            },
+            {
+              "family": "gdp_recurrent",
+              "calls": 5184,
+              "total_ms": 901.627,
+              "pct_gpu_time": 7.97,
+              "mean_us": 173.92
+            },
+            {
+              "family": "quant_and_copy",
+              "calls": 18434,
+              "total_ms": 308.577,
+              "pct_gpu_time": 2.73,
+              "mean_us": 16.74
+            },
+            {
+              "family": "norms_hc_residual",
+              "calls": 18937,
+              "total_ms": 228.343,
+              "pct_gpu_time": 2.02,
+              "mean_us": 12.06
+            },
+            {
+              "family": "flash_attn",
+              "calls": 1296,
+              "total_ms": 172.439,
+              "pct_gpu_time": 1.52,
+              "mean_us": 133.05
+            },
+            {
+              "family": "moe_mul_mat_id",
+              "calls": 4536,
+              "total_ms": 68.076,
+              "pct_gpu_time": 0.6,
+              "mean_us": 15.01
+            },
+            {
+              "family": "lightning_indexer",
+              "calls": 64,
+              "total_ms": 25.273,
+              "pct_gpu_time": 0.22,
+              "mean_us": 394.9
+            }
+          ],
+          "top_kernels": [
+            {
+              "kernel": "void mul_mat_q<(ggml_type)39, 16, false, (ggml_prec)30, false, false, (mmq_iter_order)0>(char const*, char const*, int const*, int const*, ggml_cuda_mm_id_tile_spec const*, void*, ",
+              "family": "dense_gemm_gemv",
+              "calls": 896,
+              "total_ms": 2788.58,
+              "pct_gpu_time": 24.64,
+              "mean_us": 3112.25
+            },
+            {
+              "kernel": "void mul_mat_q<(ggml_type)8, 128, false, (ggml_prec)30, false, false, (mmq_iter_order)0>(char const*, char const*, int const*, int const*, ggml_cuda_mm_id_tile_spec const*, void*, ",
+              "family": "dense_gemm_gemv",
+              "calls": 5184,
+              "total_ms": 2531.426,
+              "pct_gpu_time": 22.37,
+              "mean_us": 488.32
+            },
+            {
+              "kernel": "void ggml_cuda_mmvq_kernel<(ggml_type)8, 1, false, (ggml_cuda_mmvq_k_mode)0>(void const*, void const*, int const*, ggml_cuda_mm_fusion_args_device, void*, ggml_type, unsigned int, ",
+              "family": "dense_gemm_gemv",
+              "calls": 21129,
+              "total_ms": 1285.089,
+              "pct_gpu_time": 11.36,
+              "mean_us": 60.82
+            },
+            {
+              "kernel": "void gated_delta_net_cuda<float, 128, false, false, false, 4, false>(float const*, float const*, float const*, float const*, float const*, float const*, float*, float*, long, long,",
+              "family": "gdp_recurrent",
+              "calls": 2592,
+              "total_ms": 714.511,
+              "pct_gpu_time": 6.31,
+              "mean_us": 275.66
+            },
+            {
+              "kernel": "void quantize_mmq_q8_1<float, (mmq_q8_1_ds_layout)0, false>(float const*, int const*, void*, long, long, long, long, long, int, int, int)",
+              "family": "dense_gemm_gemv",
+              "calls": 6656,
+              "total_ms": 708.287,
+              "pct_gpu_time": 6.26,
+              "mean_us": 106.41
+            },
+            {
+              "kernel": "void unary_op_kernel<&(op_relu_sqr(float)), float>(float const*, float*, int)",
+              "family": "elementwise_misc",
+              "calls": 4860,
+              "total_ms": 351.919,
+              "pct_gpu_time": 3.11,
+              "mean_us": 72.41
+            },
+            {
+              "kernel": "void mul_mat_small_k<float>(float const*, float const*, float*, int, int, long, long, long, long)",
+              "family": "dense_gemm_gemv",
+              "calls": 19845,
+              "total_ms": 343.569,
+              "pct_gpu_time": 3.04,
+              "mean_us": 17.31
+            },
+            {
+              "kernel": "softcap_f32(float const*, float*, float, float, int)",
+              "family": "elementwise_misc",
+              "calls": 4860,
+              "total_ms": 300.254,
+              "pct_gpu_time": 2.65,
+              "mean_us": 61.78
+            },
+            {
+              "kernel": "void ggml_cuda_mmvq_kernel<(ggml_type)39, 1, false, (ggml_cuda_mmvq_k_mode)0>(void const*, void const*, int const*, ggml_cuda_mm_fusion_args_device, void*, ggml_type, unsigned int,",
+              "family": "dense_gemm_gemv",
+              "calls": 3640,
+              "total_ms": 299.034,
+              "pct_gpu_time": 2.64,
+              "mean_us": 82.15
+            },
+            {
+              "kernel": "Cijk_Alik_Bljk_SB_MT32x32x8_SN_1LDSB0_AMAS0_BL1_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA1151_IU1_K1_KLA_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFGLC_NLCA1_NLCB1_PGR0_PLR1_SIA1_",
+              "family": "dense_gemm_gemv",
+              "calls": 512,
+              "total_ms": 298.524,
+              "pct_gpu_time": 2.64,
+              "mean_us": 583.05
+            },
+            {
+              "kernel": "void concat_cont<unsigned int, 0>(unsigned int const*, unsigned int const*, unsigned int*, long, long, long, long, long, long, long, unsigned long, unsigned long, unsigned long)",
+              "family": "quant_and_copy",
+              "calls": 5184,
+              "total_ms": 260.404,
+              "pct_gpu_time": 2.3,
+              "mean_us": 50.23
+            },
+            {
+              "kernel": "void k_bin_bcast<&(op_add(float, float)), float, float, float, float const*>(float const*, float const*, float*, unsigned int, unsigned int, unsigned int, HIP_vector_type<unsigned ",
+              "family": "elementwise_misc",
+              "calls": 6792,
+              "total_ms": 250.893,
+              "pct_gpu_time": 2.22,
+              "mean_us": 36.94
+            },
+            {
+              "kernel": "void ssm_conv_state<float, 128ul, 4ul>(ggml_cuda_ssm_conv_state<float>, float const*, int, float*, int, int, long)",
+              "family": "gdp_recurrent",
+              "calls": 2592,
+              "total_ms": 187.116,
+              "pct_gpu_time": 1.65,
+              "mean_us": 72.19
+            },
+            {
+              "kernel": "void flash_attn_ext_f16<256, 256, 8, 8, false, false, false, false, (ggml_type)1, (ggml_type)1>(HIP_vector_type<float, 2u> const*, char const*, char const*, __half const*, float co",
+              "family": "flash_attn",
+              "calls": 128,
+              "total_ms": 160.422,
+              "pct_gpu_time": 1.42,
+              "mean_us": 1253.3
+            },
+            {
+              "kernel": "void rms_norm_f32<float, 32, 1, true, false, false, true, float, void>(float const*, float*, int, int, int, long, long, long, float, float const*, long, long, long, HIP_vector_type",
+              "family": "norms_hc_residual",
+              "calls": 5184,
+              "total_ms": 142.889,
+              "pct_gpu_time": 1.26,
+              "mean_us": 27.56
+            },
+            {
+              "kernel": "pad_f32(float const*, unsigned long, unsigned long, unsigned long, unsigned long, float*, int, int, int, int, int, int, int, int, int, int, int, int, bool)",
+              "family": "elementwise_misc",
+              "calls": 7776,
+              "total_ms": 134.484,
+              "pct_gpu_time": 1.19,
+              "mean_us": 17.29
+            },
+            {
+              "kernel": "void mul_mat_q<(ggml_type)8, 128, true, (ggml_prec)30, false, false, (mmq_iter_order)0>(char const*, char const*, int const*, int const*, ggml_cuda_mm_id_tile_spec const*, void*, f",
+              "family": "dense_gemm_gemv",
+              "calls": 1024,
+              "total_ms": 105.427,
+              "pct_gpu_time": 0.93,
+              "mean_us": 102.96
+            },
+            {
+              "kernel": "void mul_mat_vec_f<float, float, 1, 256, false, false, float, float>(float const*, float const*, int const*, ggml_cuda_mm_fusion_args_device, float*, int, HIP_vector_type<unsigned ",
+              "family": "dense_gemm_gemv",
+              "calls": 1820,
+              "total_ms": 72.116,
+              "pct_gpu_time": 0.64,
+              "mean_us": 39.62
+            },
+            {
+              "kernel": "void moe_weighted_reduction<float>(float const*, float const*, float const*, float*, long, int)",
+              "family": "moe_mul_mat_id",
+              "calls": 2268,
+              "total_ms": 38.553,
+              "pct_gpu_time": 0.34,
+              "mean_us": 17.0
+            },
+            {
+              "kernel": "void mm_ids_helper<10, (ggml_type)0>(int const*, int*, int*, ggml_cuda_mm_id_tile_spec*, int, int, int, HIP_vector_type<unsigned int, 3u>, int, int, bool, int, bool, ggml_cuda_floa",
+              "family": "elementwise_misc",
+              "calls": 896,
+              "total_ms": 37.894,
+              "pct_gpu_time": 0.33,
+              "mean_us": 42.29
+            },
+            {
+              "kernel": "void rms_norm_f32<float, 1024, 1, true, true, false, false, float, void>(float const*, float*, int, int, int, long, long, long, float, float const*, long, long, long, HIP_vector_ty",
+              "family": "norms_hc_residual",
+              "calls": 1681,
+              "total_ms": 37.666,
+              "pct_gpu_time": 0.33,
+              "mean_us": 22.41
+            },
+            {
+              "kernel": "void ggml_cuda_mmvq_kernel<(ggml_type)8, 1, true, (ggml_cuda_mmvq_k_mode)0>(void const*, void const*, int const*, ggml_cuda_mm_fusion_args_device, void*, ggml_type, unsigned int, u",
+              "family": "dense_gemm_gemv",
+              "calls": 3900,
+              "total_ms": 36.637,
+              "pct_gpu_time": 0.32,
+              "mean_us": 9.39
+            },
+            {
+              "kernel": "void topk_moe_cuda<512, true>(float const*, float*, int*, float*, int, int, float, float, topk_moe_config)",
+              "family": "moe_mul_mat_id",
+              "calls": 2268,
+              "total_ms": 29.523,
+              "pct_gpu_time": 0.26,
+              "mean_us": 13.02
+            },
+            {
+              "kernel": "void cpy_scalar<&(void cpy_1_scalar<float, float>(char const*, char*))>(char const*, char*, long, long, long, long, long, long, long, long, long, long, long, long, long, long, long",
+              "family": "quant_and_copy",
+              "calls": 2592,
+              "total_ms": 28.114,
+              "pct_gpu_time": 0.25,
+              "mean_us": 10.85
+            },
+            {
+              "kernel": "void lightning_indexer_kernel_tile<8, 64, 128l, 4l, (ggml_type)1>(float const*, char const*, float const*, __half const*, float*, long, long, long, unsigned long, unsigned long, un",
+              "family": "lightning_indexer",
+              "calls": 64,
+              "total_ms": 25.273,
+              "pct_gpu_time": 0.22,
+              "mean_us": 394.9
+            }
+          ]
+        }
+      }
+    }
+  }
+}

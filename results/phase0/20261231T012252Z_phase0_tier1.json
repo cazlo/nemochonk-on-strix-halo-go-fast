@@ -1,0 +1,92 @@
+{
+  "timestamp_utc": "20261231T012252Z",
+  "phase": "phase0",
+  "tier": "tier1",
+  "ssh_host": "strix-halo",
+  "container": "localhost/llama-hip-build:e5037f89c946",
+  "model": "$MODEL_DIR/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+  "git_rev": "4a1463166",
+  "kv_unified": false,
+  "requant_trunk_q4k": false,
+  "pre_snapshot": {
+    "timestamp": 1798680172.6710334,
+    "loadavg_1m": 1.37,
+    "loadavg_5m": 2.85,
+    "loadavg_15m": 10.81,
+    "gpu": {
+      "card_device": "/sys/class/drm/card1/device",
+      "gpu_busy_percent": 30,
+      "vram_used_bytes": 402198528,
+      "vram_total_bytes": 536870912,
+      "gtt_used_bytes": 262721536,
+      "gtt_total_bytes": 134217728000,
+      "sclk": "1: 1364Mhz *",
+      "mclk": "0: 400Mhz",
+      "fclk": "0: 400Mhz",
+      "socclk": "0: 600Mhz",
+      "dpm_level": "auto",
+      "dpm_state": "performance"
+    },
+    "gpu_processes": [
+      {
+        "pid": 2784,
+        "comm": "kwin_wayland",
+        "cmdline": "/usr/bin/kwin_wayland --wayland-fd 7 --socket wayland-1 --xwayland-fd 8 --xwayland-fd 9 --xwayland-display :0 --xwayland-initfd 11 --xwayland-init-display :1 --",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 2813,
+        "comm": "plasmashell",
+        "cmdline": "/usr/bin/plasmashell --no-respawn",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 2940,
+        "comm": "Xwayland",
+        "cmdline": "/usr/bin/Xwayland :0 -auth /run/user/1000/xauth_obFNdJ -listenfd 8 -listenfd 9 -displayfd 103 -wm 105 -initfd 11 -rootless",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      }
+    ],
+    "kfd_process_count": 0
+  },
+  "passed": true,
+  "results": {
+    "tier1": {
+      "tier": "tier1_numerics",
+      "checks": {
+        "test_backend_ops": [],
+        "async_ppl_gate": {
+          "runs": {
+            "HIP_LAUNCH_BLOCKING=0": {
+              "returncode": 0,
+              "ppl": 5.0972,
+              "elapsed_sec": 349.281,
+              "noise_status": "NOISY",
+              "tail": " ROCm : NO_VMM = 1 | FA_QUANTS = q4_0-q4_0,q8_0-q8_0,f16-f16,bf16-bf16,f8_e4m3-f8_e4m3 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VBMI = 1 | AVX512_VNNI = 1 | AVX512_BF16 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | \n5.44.651.097 I perplexity: tokenizing the input ..\n5.44.833.520 I perplexity: tokenization took 182.409 ms\n5.44.833.583 I perplexity: calculating perplexity over 4 chunks, n_ctx=512, batch_size=2048, n_seq=4\n5.48.314.510 I perplexity: 3.48 seconds per pass - ETA 5.48.383.884 I Final estimate: PPL = 5.0972 +/- 0.38807\n"
+            },
+            "HIP_LAUNCH_BLOCKING=1": {
+              "returncode": 0,
+              "ppl": 5.0972,
+              "elapsed_sec": 286.265,
+              "noise_status": "NOISY",
+              "tail": " ROCm : NO_VMM = 1 | FA_QUANTS = q4_0-q4_0,q8_0-q8_0,f16-f16,bf16-bf16,f8_e4m3-f8_e4m3 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VBMI = 1 | AVX512_VNNI = 1 | AVX512_BF16 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | \n4.41.457.040 I perplexity: tokenizing the input ..\n4.41.635.334 I perplexity: tokenization took 178.278 ms\n4.41.635.705 I perplexity: calculating perplexity over 4 chunks, n_ctx=512, batch_size=2048, n_seq=4\n4.45.304.225 I perplexity: 3.67 seconds per pass - ETA 4.45.371.229 I Final estimate: PPL = 5.0972 +/- 0.38807\n"
+            }
+          },
+          "ppl_diff": 0.0,
+          "threshold": 0.01,
+          "passed": true
+        }
+      },
+      "passed": true
+    }
+  }
+}

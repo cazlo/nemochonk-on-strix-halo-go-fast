@@ -1,0 +1,441 @@
+From 14bea805b17262ccc13e75f80697d9ff39842f5b Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:36:14 -0800
+Subject: [PATCH 17/19] hip(gfx1151): grouped small-M MXFP4 MUL_MAT_ID
+ (M=9..64) + hc_read Q8_1 scratch fusion
+
+---
+ ggml/src/ggml-cuda/fusion.cu         |   3 +
+ ggml/src/ggml-cuda/hc_residual.cu    |  58 ++++++--
+ ggml/src/ggml-cuda/mm.cu             |   6 +
+ ggml/src/ggml-cuda/nemochonk_moe.cu  | 213 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/nemochonk_moe.cuh |   9 ++
+ tests/test-backend-ops/gemm.cpp      |   5 +
+ 6 files changed, 282 insertions(+), 12 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 01c289925..b716a54df 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2506,6 +2506,9 @@ static bool ggml_cuda_match_clamped_relu2_mmq(
+         if (src1->ne[1] <= 1 || mm->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
+             return false;
+         }
++        if (ggml_cuda_should_use_nemochonk_moe_grouped_mxfp4(src0, src1, ids, mm, cc)) {
++            return false;
++        }
+         if (ids->type != GGML_TYPE_I32 || ids->nb[0] != ggml_element_size(ids) || mm->nb[2] % mm->nb[1] != 0) {
+             return false;
+         }
+diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.cu
+index dd8d8af2b..dd89eea7c 100644
+--- a/ggml/src/ggml-cuda/hc_residual.cu
++++ b/ggml/src/ggml-cuda/hc_residual.cu
+@@ -2,6 +2,8 @@
+ 
+ #include "common-launch.cuh"
+ #include "common-reduce.cuh"
++#include "fusion.cuh"
++#include "quantize.cuh"
+ 
+ #include <cmath>
+ #include <cstdint>
+@@ -11,15 +13,17 @@ namespace {
+ constexpr int HC_READ_BLOCK_SIZE = 256;
+ constexpr int HC_READ_MAX_REG    = 16; // 256 * 16 = 4096 elements single-pass in registers
+ 
+-template <bool single_pass>
++template <bool single_pass, bool write_q8_1 = false>
+ __launch_bounds__(HC_READ_BLOCK_SIZE, 2)
+ static __global__ void hc_read_rms_norm_f32_kernel(
+         const float * __restrict__ weights,
+         const float * __restrict__ streams,
+         const float * __restrict__ norm_w,
+         float       * __restrict__ dst,
++        block_q8_1  * __restrict__ q8_dst,
+         const int n_embd,
+         const int64_t dst_stride,
++        const int64_t q8_stride_row,
+         const float eps) {
+     const int tid = threadIdx.x;
+     const int tok = blockIdx.x;
+@@ -76,14 +80,22 @@ static __global__ void hc_read_rms_norm_f32_kernel(
+     const float inv_rms = smem_sum[0];
+ 
+     if constexpr (single_pass) {
++        const int lane = tid % QK8_1;
++        block_q8_1 * q8_tok = write_q8_1 ? (q8_dst + static_cast<int64_t>(tok) * q8_stride_row) : nullptr;
+         int r = 0;
+-        if (norm_w != nullptr) {
+-            for (int k = tid; k < n_embd; k += HC_READ_BLOCK_SIZE, ++r) {
+-                d_tok[k] = reg[r] * inv_rms * norm_w[k];
+-            }
+-        } else {
+-            for (int k = tid; k < n_embd; k += HC_READ_BLOCK_SIZE, ++r) {
+-                d_tok[k] = reg[r] * inv_rms;
++        for (int k = tid; k < n_embd; k += HC_READ_BLOCK_SIZE, ++r) {
++            const float out = (norm_w != nullptr) ? (reg[r] * inv_rms * norm_w[k]) : (reg[r] * inv_rms);
++            d_tok[k] = out;
++            if constexpr (write_q8_1) {
++                const float amax = warp_reduce_max<QK8_1>(fabsf(out));
++                const float d    = amax / 127.0f;
++                const int8_t q   = amax == 0.0f ? 0 : static_cast<int8_t>(roundf(out / d));
++                const int sum_q  = warp_reduce_sum<QK8_1, true>(static_cast<int>(q));
++                const int ib     = k / QK8_1;
++                q8_tok[ib].qs[lane] = q;
++                if (lane == 0) {
++                    q8_tok[ib].ds = make_half2(d, d * static_cast<float>(sum_q));
++                }
+             }
+         }
+     } else {
+@@ -101,6 +113,9 @@ static __global__ void hc_read_rms_norm_f32_kernel(
+             }
+         }
+     }
++    if constexpr (!write_q8_1) {
++        GGML_UNUSED_VARS(q8_dst, q8_stride_row);
++    }
+ }
+ 
+ constexpr int HC_WRITE_BLOCK_SIZE = 256;
+@@ -162,21 +177,40 @@ void ggml_cuda_op_hc_read_rms_norm(
+     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+ 
+     if (n_embd <= HC_READ_BLOCK_SIZE * HC_READ_MAX_REG) {
++        // [TAG_CONVERT_SCRATCH] also write q8_1 rows for downstream MMVQ matmuls linked by graph_optimize
++        ggml_tensor * scratch = ggml_cuda_convert_scratch(dst);
++        const int64_t q8_stride_row = GGML_PAD(n_embd, MATRIX_ROW_PADDING) / QK8_1;
++        if (scratch != nullptr && ctx.curr_stream_no == 0 && (n_embd % QK8_1 == 0) && ggml_is_contiguous(dst) &&
++                static_cast<int64_t>(n_tokens) * q8_stride_row * static_cast<int64_t>(sizeof(block_q8_1)) <=
++                static_cast<int64_t>(ggml_nbytes(scratch))) {
++            ggml_cuda_kernel_launch(
++                hc_read_rms_norm_f32_kernel<true, true>, launch_params,
++                static_cast<const float *>(weights->data),
++                static_cast<const float *>(streams->data),
++                norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
++                static_cast<float *>(dst->data),
++                static_cast<block_q8_1 *>(scratch->data),
++                n_embd, dst_stride, q8_stride_row, eps);
++            ctx.convert_scratch_set(scratch, n_tokens, GGML_TYPE_Q8_1);
++            return;
++        }
+         ggml_cuda_kernel_launch(
+-            hc_read_rms_norm_f32_kernel<true>, launch_params,
++            hc_read_rms_norm_f32_kernel<true, false>, launch_params,
+             static_cast<const float *>(weights->data),
+             static_cast<const float *>(streams->data),
+             norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
+             static_cast<float *>(dst->data),
+-            n_embd, dst_stride, eps);
++            static_cast<block_q8_1 *>(nullptr),
++            n_embd, dst_stride, int64_t(0), eps);
+     } else {
+         ggml_cuda_kernel_launch(
+-            hc_read_rms_norm_f32_kernel<false>, launch_params,
++            hc_read_rms_norm_f32_kernel<false, false>, launch_params,
+             static_cast<const float *>(weights->data),
+             static_cast<const float *>(streams->data),
+             norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
+             static_cast<float *>(dst->data),
+-            n_embd, dst_stride, eps);
++            static_cast<block_q8_1 *>(nullptr),
++            n_embd, dst_stride, int64_t(0), eps);
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 5ae4da336..4c18f983d 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -10,6 +10,7 @@
+ #include "mmq_iu4_gfx1151.cuh"
+ #include "mmvf.cuh"
+ #include "mmvq.cuh"
++#include "nemochonk_moe.cuh"
+ #include "mm-small-k.cuh"
+ #include "mm-small-m.cuh"
+ 
+@@ -757,6 +758,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             return fold;
+         }
+ 
++        if (ggml_cuda_should_use_nemochonk_moe_grouped_mxfp4(src0, src1, ids, dst, cc)) {
++            ggml_cuda_nemochonk_moe_grouped_mxfp4(ctx, src0, src1, ids, dst);
++            return false;
++        }
++
+         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
+             return scale_fold;
+diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_moe.cu
+index b25d290f6..30b3e9a4e 100644
+--- a/ggml/src/ggml-cuda/nemochonk_moe.cu
++++ b/ggml/src/ggml-cuda/nemochonk_moe.cu
+@@ -5,6 +5,8 @@
+ #include "common-math.cuh"
+ #include "common-reduce.cuh"
+ #include "fusion.cuh"
++#include "mmid.cuh"
++#include "mmvq.cuh"
+ #include "quantize.cuh"
+ #include "vecdotq.cuh"
+ 
+@@ -240,6 +242,122 @@ static __global__ void nemochonk_moe_up_act_q8_kernel(
+     }
+ }
+ 
++// Grouped small-M_expert (tile_width = 4) coalesced MXFP4 x Q8_1 MUL_MAT_ID kernel for M = 9..64 on RDNA 3.5.
++// Uses coalesced vdr=2 (2 threads per block_mxfp4, 16 blocks per wave32 iteration) + v_perm_b32 LUT + sdot4.
++// Loads & decodes each active expert's MXFP4 weights ONCE and reuses them across all 1..4 grouped tokens in the tile.
++__launch_bounds__(128, 4)
++static __global__ void nemochonk_moe_grouped_mxfp4_q8_1_kernel(
++        const block_mxfp4               * __restrict__ vx,
++        const block_q8_1                * __restrict__ vy,
++        const int32_t                   * __restrict__ ids_src1,
++        const int32_t                   * __restrict__ ids_dst,
++        const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
++        float                           * __restrict__ dst,
++        const int n_blocks,
++        const int nrows_x,
++        const int n_expert_used,
++        const int64_t stride_row_x,
++        const int64_t stride_exp_x,
++        const int64_t stride_row_y,
++        const int64_t stride_slot_dst,
++        const int64_t stride_tok_dst) {
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++    const ggml_cuda_mm_id_tile_spec spec = tile_spec[blockIdx.y];
++    const int n_cols = spec.col_high - spec.col_low;
++    if (spec.expert < 0 || n_cols <= 0) {
++        return;
++    }
++
++    const int lane    = threadIdx.x; // 0..31
++    const int warp_id = threadIdx.y; // 0..3
++    const int row     = static_cast<int>(blockIdx.x) * 4 + warp_id;
++    if (row >= nrows_x) {
++        return;
++    }
++
++    const block_mxfp4 * __restrict__ x_row =
++        vx + static_cast<int64_t>(spec.expert) * stride_exp_x + static_cast<int64_t>(row) * stride_row_x;
++
++    // Coalesced vdr=2, qi=4: 2 threads per block_mxfp4, 16 blocks per wave32 iteration.
++    const int kbx0 = lane >> 1;      // 0..15
++    const int iqs  = (lane & 1) * 2; // 0 or 2
++
++    if (n_cols == 1) {
++        const block_q8_1 * __restrict__ y0 =
++            vy + static_cast<int64_t>(ids_src1[spec.col_low]) * stride_row_y;
++        float sumf = 0.0f;
++        for (int ib = kbx0; ib < n_blocks; ib += 16) {
++            const block_mxfp4 * bq4 = x_row + ib;
++            const block_q8_1  * bq8 = y0 + ib;
++            const int * q8 = reinterpret_cast<const int *>(bq8->qs) + iqs;
++            const int aux0 = get_int_b1(bq4->qs, iqs + 0);
++            const int aux1 = get_int_b1(bq4->qs, iqs + 1);
++            const int2 v0 = get_int_from_table_16_mxfp4_rdna35(static_cast<uint32_t>(aux0));
++            const int2 v1 = get_int_from_table_16_mxfp4_rdna35(static_cast<uint32_t>(aux1));
++            int sumi = ggml_cuda_dp4a(v0.x, q8[0], 0);
++            sumi     = ggml_cuda_dp4a(v0.y, q8[4], sumi);
++            sumi     = ggml_cuda_dp4a(v1.x, q8[1], sumi);
++            sumi     = ggml_cuda_dp4a(v1.y, q8[5], sumi);
++            const float d = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f * __low2float(bq8->ds);
++            sumf += d * static_cast<float>(sumi);
++        }
++        sumf = nemochonk_warp_reduce_sum_w32(sumf);
++        if (lane == 0) {
++            const int flat = ids_dst[spec.col_low];
++            const int tok  = flat / n_expert_used;
++            const int slot = flat - tok * n_expert_used;
++            dst[static_cast<int64_t>(tok) * stride_tok_dst +
++                static_cast<int64_t>(slot) * stride_slot_dst + row] = sumf;
++        }
++        return;
++    }
++
++    const block_q8_1 * y_ptrs[4];
++#pragma unroll
++    for (int c = 0; c < 4; ++c) {
++        const int col = min(spec.col_low + c, spec.col_high - 1);
++        y_ptrs[c] = vy + static_cast<int64_t>(ids_src1[col]) * stride_row_y;
++    }
++
++    float sumf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++    for (int ib = kbx0; ib < n_blocks; ib += 16) {
++        const block_mxfp4 * bq4 = x_row + ib;
++        const int aux0 = get_int_b1(bq4->qs, iqs + 0);
++        const int aux1 = get_int_b1(bq4->qs, iqs + 1);
++        const int2 v0 = get_int_from_table_16_mxfp4_rdna35(static_cast<uint32_t>(aux0));
++        const int2 v1 = get_int_from_table_16_mxfp4_rdna35(static_cast<uint32_t>(aux1));
++        const float e_scale = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f;
++
++#pragma unroll
++        for (int c = 0; c < 4; ++c) {
++            const block_q8_1 * bq8 = y_ptrs[c] + ib;
++            const int * q8 = reinterpret_cast<const int *>(bq8->qs) + iqs;
++            int sumi = ggml_cuda_dp4a(v0.x, q8[0], 0);
++            sumi     = ggml_cuda_dp4a(v0.y, q8[4], sumi);
++            sumi     = ggml_cuda_dp4a(v1.x, q8[1], sumi);
++            sumi     = ggml_cuda_dp4a(v1.y, q8[5], sumi);
++            sumf[c] += (e_scale * __low2float(bq8->ds)) * static_cast<float>(sumi);
++        }
++    }
++
++#pragma unroll
++    for (int c = 0; c < 4; ++c) {
++        const float s = nemochonk_warp_reduce_sum_w32(sumf[c]);
++        if (lane == 0 && c < n_cols) {
++            const int flat = ids_dst[spec.col_low + c];
++            const int tok  = flat / n_expert_used;
++            const int slot = flat - tok * n_expert_used;
++            dst[static_cast<int64_t>(tok) * stride_tok_dst +
++                static_cast<int64_t>(slot) * stride_slot_dst + row] = s;
++        }
++    }
++#else
++    GGML_UNUSED_VARS(vx, vy, ids_src1, ids_dst, tile_spec, dst, n_blocks, nrows_x, n_expert_used,
++                     stride_row_x, stride_exp_x, stride_row_y, stride_slot_dst, stride_tok_dst);
++    NO_DEVICE_CODE;
++#endif
++}
++
+ } // namespace
+ 
+ bool ggml_cuda_should_use_nemochonk_moe_mmid(
+@@ -411,3 +529,98 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
+         }
+     }
+ }
++
++bool ggml_cuda_should_use_nemochonk_moe_grouped_mxfp4(
++        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc) {
++#if !defined(GGML_USE_HIP)
++    GGML_UNUSED_VARS(src0, src1, ids, dst, cc);
++    return false;
++#else
++    if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) {
++        return false;
++    }
++    if (!ids || src0->type != GGML_TYPE_MXFP4 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (ggml_get_src_scale(dst, 0) != nullptr) {
++        return false;
++    }
++    // Target high-concurrency small-M_expert regime: M = 9..64 on MoE with >= 64 experts (e.g. NemoChonk 512 experts).
++    const int64_t n_tokens = dst->ne[2];
++    if (n_tokens <= MMVQ_MAX_BATCH_SIZE || n_tokens > 64 || src0->ne[2] < 64) {
++        return false;
++    }
++    if (src0->ne[0] % QK_MXFP4 != 0 || src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1) {
++        return false;
++    }
++    if (dst->nb[2] % dst->nb[1] != 0 || ids->type != GGML_TYPE_I32 || ids->nb[0] != ggml_element_size(ids)) {
++        return false;
++    }
++    return true;
++#endif
++}
++
++void ggml_cuda_nemochonk_moe_grouped_mxfp4(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
++    GGML_ASSERT(src0->type == GGML_TYPE_MXFP4 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(ids != nullptr && ids->type == GGML_TYPE_I32);
++
++    cudaStream_t stream = ctx.stream();
++    const size_t ts_src0 = ggml_type_size(src0->type);
++    const size_t ts_src1 = ggml_type_size(src1->type);
++    const size_t ts_dst  = ggml_type_size(dst->type);
++
++    const int64_t ne00          = src0->ne[0];
++    const int64_t ne01          = src0->ne[1];
++    const int64_t ne02          = src0->ne[2];
++    const int64_t ne10          = src1->ne[0];
++    const int64_t ne11          = src1->ne[1];
++    const int64_t ne12          = src1->ne[2];
++    const int64_t n_expert_used = ids->ne[0];
++    const int64_t ne_get_rows   = ne12 * n_expert_used;
++    constexpr int J_tile        = 4;
++
++    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
++    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows);
++    const int ntj = static_cast<int>(ggml_cuda_mm_ids_n_tiles(ne02, ne_get_rows, J_tile));
++    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
++
++    const int si1  = static_cast<int>(ids->nb[1] / ggml_element_size(ids));
++    const int sis1 = static_cast<int>(ne11);
++    const int64_t stride_slot_dst = dst->nb[1] / ts_dst;
++    const int64_t stride_tok_dst  = dst->nb[2] / ts_dst;
++
++    ggml_cuda_launch_mm_ids_helper(
++        static_cast<const int32_t *>(ids->data), ids_src1.get(), ids_dst.get(), tile_spec.get(),
++        static_cast<int>(ne02), static_cast<int>(ne12), static_cast<int>(n_expert_used), static_cast<int>(ne11),
++        J_tile, si1, sis1, /*write_inverse =*/ false,
++        dst->data, static_cast<int>(dst->ne[0]), stride_slot_dst, stride_tok_dst, dst->type, stream);
++
++    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
++    const int64_t stride_row_y = ne10_padded / QK8_1;
++    ggml_cuda_pool_alloc<block_q8_1> src1_q8_1(ctx.pool(), static_cast<size_t>(ne12 * ne11 * stride_row_y));
++    quantize_row_q8_1_cuda(
++        src1->data, src1->type, src1_q8_1.get(),
++        ne10, src1->nb[1] / ts_src1, src1->nb[2] / ts_src1, src1->nb[3] / ts_src1,
++        ne10_padded, ne11, ne12, 1, stream);
++
++    const int n_blocks = static_cast<int>(ne00 / QK_MXFP4);
++    const int nrows_x  = static_cast<int>(ne01);
++    const int64_t stride_row_x = src0->nb[1] / ts_src0;
++    const int64_t stride_exp_x = src0->nb[2] / ts_src0;
++
++    const dim3 grid_dims(static_cast<unsigned int>((nrows_x + 3) / 4), static_cast<unsigned int>(ntj), 1u);
++    const dim3 block_dims(32u, 4u, 1u);
++    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, stream);
++    ggml_cuda_kernel_launch(
++        nemochonk_moe_grouped_mxfp4_q8_1_kernel, launch_params,
++        static_cast<const block_mxfp4 *>(src0->data),
++        src1_q8_1.get(),
++        ids_src1.get(),
++        ids_dst.get(),
++        tile_spec.get(),
++        static_cast<float *>(dst->data),
++        n_blocks, nrows_x, static_cast<int>(n_expert_used),
++        stride_row_x, stride_exp_x, stride_row_y, stride_slot_dst, stride_tok_dst);
++}
+diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cuh b/ggml/src/ggml-cuda/nemochonk_moe.cuh
+index f45511edc..c974c5a8c 100644
+--- a/ggml/src/ggml-cuda/nemochonk_moe.cuh
++++ b/ggml/src/ggml-cuda/nemochonk_moe.cuh
+@@ -19,3 +19,12 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
+     const ggml_tensor * up_exps, const ggml_tensor * down_exps,
+     const ggml_tensor * latent, const ggml_tensor * ids,
+     ggml_tensor * dst, float relu_clamp);
++
++// Returns true if the grouped small-M_expert (M = 9..64) coalesced MXFP4 x Q8_1 MUL_MAT_ID kernel should handle this op.
++bool ggml_cuda_should_use_nemochonk_moe_grouped_mxfp4(
++    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc);
++
++// Grouped small-M_expert (J=4 tiles) coalesced MXFP4 x Q8_1 MUL_MAT_ID kernel on RDNA 3.5.
++void ggml_cuda_nemochonk_moe_grouped_mxfp4(
++    ggml_backend_cuda_context & ctx,
++    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index 936aaacfc..68b363251 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -2516,6 +2516,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+     for (int64_t n : {12, 16, 24, 36, 48, 64}) {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, n, 3072, {1, 1}, {1, 1}));
+     }
++    // 3) Grouped small-M_expert MXFP4 MUL_MAT_ID (M = 12..64, 512 experts, top-10)
++    for (int64_t bs : {12, 16, 24, 36, 48, 64}) {
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, true,  4096, bs, 768));
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, false,  768, bs, 4096));
++    }
+ }
+ #ifdef _MSC_VER
+ #pragma optimize("", on)
+-- 
+2.98.0
+

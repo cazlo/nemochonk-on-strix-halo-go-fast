@@ -1,0 +1,64 @@
+From bdede3001e06c31fd1d5a2fd8d0e4f32ca900a87 Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:09:24 -0800
+Subject: [PATCH 19/19] hip(gfx1151): keep_until_join dual-stream src lifetime
+ hardening + gate grouped MXFP4 to M<=16
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu     | 19 +++++++++++++++++--
+ ggml/src/ggml-cuda/nemochonk_moe.cu |  5 +++--
+ 2 files changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index ea634338f..b2721f69e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3313,11 +3313,26 @@ static void ggml_cuda_optimize_shortcut_moe_overlap(
+         // Extend buffer lifetimes across both branches until join_node so ggml-alloc never aliases
+         // stream 1 and stream 2 buffers.
+         if (params && params->add_alloc_dep) {
+-            for (ggml_tensor * n : branch_moe) {
++            auto keep_until_join = [&](ggml_tensor * n) {
+                 params->add_alloc_dep(params->user_data, n, join_node);
++                if (n->view_src) {
++                    params->add_alloc_dep(params->user_data, n->view_src, join_node);
++                }
++                for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                    ggml_tensor * src = n->src[s];
++                    if (src) {
++                        params->add_alloc_dep(params->user_data, src, join_node);
++                        if (src->view_src) {
++                            params->add_alloc_dep(params->user_data, src->view_src, join_node);
++                        }
++                    }
++                }
++            };
++            for (ggml_tensor * n : branch_moe) {
++                keep_until_join(n);
+             }
+             for (ggml_tensor * n : branch_main) {
+-                params->add_alloc_dep(params->user_data, n, join_node);
++                keep_until_join(n);
+             }
+         }
+ 
+diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_moe.cu
+index 30b3e9a4e..cc63669f1 100644
+--- a/ggml/src/ggml-cuda/nemochonk_moe.cu
++++ b/ggml/src/ggml-cuda/nemochonk_moe.cu
+@@ -545,9 +545,10 @@ bool ggml_cuda_should_use_nemochonk_moe_grouped_mxfp4(
+     if (ggml_get_src_scale(dst, 0) != nullptr) {
+         return false;
+     }
+-    // Target high-concurrency small-M_expert regime: M = 9..64 on MoE with >= 64 experts (e.g. NemoChonk 512 experts).
++    // Target small-M_expert AR regime: M = 9..16 on MoE with >= 64 experts (e.g. NemoChonk 512 experts, -np 12..16 AR).
++    // At M >= 17 (e.g. MTP-2 verify M=24..48), WMMA mul_mat_q<MXFP4> + fused CLAMPED_RELU2+MUL_MAT_ID_MMQ is faster.
+     const int64_t n_tokens = dst->ne[2];
+-    if (n_tokens <= MMVQ_MAX_BATCH_SIZE || n_tokens > 64 || src0->ne[2] < 64) {
++    if (n_tokens <= MMVQ_MAX_BATCH_SIZE || n_tokens > 16 || src0->ne[2] < 64) {
+         return false;
+     }
+     if (src0->ne[0] % QK_MXFP4 != 0 || src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1) {
+-- 
+2.98.0
+

@@ -1,0 +1,97 @@
+{
+  "timestamp_utc": "20261231T021641Z",
+  "phase": "phase4",
+  "tier": "tier4",
+  "ssh_host": "strix-halo",
+  "container": "localhost/llama-hip-build:e5037f89c946",
+  "model": "$WORK_DIR/models/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+  "git_rev": "0f8db55e5",
+  "kv_unified": true,
+  "requant_trunk_q4k": true,
+  "pre_snapshot": {
+    "timestamp": 1798683401.5648093,
+    "loadavg_1m": 5.85,
+    "loadavg_5m": 7.05,
+    "loadavg_15m": 5.54,
+    "gpu": {
+      "card_device": "/sys/class/drm/card1/device",
+      "gpu_busy_percent": 77,
+      "vram_used_bytes": 407851008,
+      "vram_total_bytes": 536870912,
+      "gtt_used_bytes": 55530864640,
+      "gtt_total_bytes": 134217728000,
+      "sclk": "1: 2393Mhz *",
+      "mclk": "2: 1000Mhz *",
+      "fclk": "0: 400Mhz",
+      "socclk": "0: 600Mhz",
+      "dpm_level": "auto",
+      "dpm_state": "performance"
+    },
+    "gpu_processes": [
+      {
+        "pid": 2784,
+        "comm": "kwin_wayland",
+        "cmdline": "/usr/bin/kwin_wayland --wayland-fd 7 --socket wayland-1 --xwayland-fd 8 --xwayland-fd 9 --xwayland-display :0 --xwayland-initfd 11 --xwayland-init-display :1 --",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 2813,
+        "comm": "plasmashell",
+        "cmdline": "/usr/bin/plasmashell --no-respawn",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 2940,
+        "comm": "Xwayland",
+        "cmdline": "/usr/bin/Xwayland :0 -auth /run/user/1000/xauth_obFNdJ -listenfd 8 -listenfd 9 -displayfd 103 -wm 105 -initfd 11 -rootless",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 2051842,
+        "comm": "llama-server",
+        "cmdline": "$WORK_DIR/integrated/build/bin/llama-server -m $WORK_DIR/models/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00",
+        "devices": [
+          "/dev/dri/renderD128",
+          "/dev/kfd"
+        ],
+        "has_kfd": true
+      }
+    ],
+    "kfd_process_count": 1
+  },
+  "passed": false,
+  "results": {
+    "tier4": {
+      "tier": "tier4_toolcall_and_coding",
+      "passed": false,
+      "tool_call_test": {
+        "passed": true,
+        "leaked_raw_markers": false,
+        "valid_tool_json": true,
+        "tool_calls": [
+          {
+            "name": "read_file",
+            "arguments": "{\"path\": \"src/models/nemochonk.cpp\", \"start_line\": 1}"
+          }
+        ],
+        "finish_reason": "tool_calls",
+        "content_preview": ""
+      },
+      "coding_test": {
+        "passed": false,
+        "completion_tokens": 511,
+        "tok_s": 43.22,
+        "content_preview": ""
+      }
+    }
+  }
+}

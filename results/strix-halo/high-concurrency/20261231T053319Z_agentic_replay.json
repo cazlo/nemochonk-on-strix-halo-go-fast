@@ -1,0 +1,88 @@
+{
+  "timestamp": "20261231T053319Z",
+  "host": "strix-halo",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+  "draft_sampling": "probabilistic",
+  "runs": [
+    {
+      "label": "AR",
+      "np": 12,
+      "draft_model": null,
+      "n_max": 0,
+      "categories": {
+        "code": {
+          "sessions": 12,
+          "turns": 24,
+          "wall_s": 51.705,
+          "total_completion_tokens": 9216,
+          "agg_wall_tok_s": 178.24,
+          "p50_ttft_ms": 2004.5,
+          "p95_ttft_ms": 2518.5,
+          "think_chunks": 9188,
+          "content_chunks": 0,
+          "tool_chunks": 0,
+          "think_phase_tok_s_avg": 16.12,
+          "content_phase_tok_s_avg": null,
+          "tool_calls_detected": 0,
+          "server": {
+            "tasks_logged": 24,
+            "prompt_tok_total": 2045,
+            "prompt_ms_total": 34186.86,
+            "prompt_tok_s_avg": 58.45,
+            "eval_tok_total": 9216,
+            "eval_ms_total": 572080.12,
+            "eval_tok_s_per_slot_avg": 16.07,
+            "draft_accepted": 0,
+            "draft_generated": 0,
+            "draft_accept_rate": null,
+            "mean_accept_len": null,
+            "graphs_reused_sum": 13572,
+            "graph_reallocs_same": 515,
+            "graph_reallocs_diff": 0,
+            "gdp_1slot_splits": 0
+          }
+        }
+      }
+    },
+    {
+      "label": "full262k-n2",
+      "np": 12,
+      "draft_model": "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+      "n_max": 2,
+      "categories": {
+        "code": {
+          "sessions": 12,
+          "turns": 24,
+          "wall_s": 58.029,
+          "total_completion_tokens": 9216,
+          "agg_wall_tok_s": 158.82,
+          "p50_ttft_ms": 1865.2,
+          "p95_ttft_ms": 2317.3,
+          "think_chunks": 9188,
+          "content_chunks": 0,
+          "tool_chunks": 0,
+          "think_phase_tok_s_avg": 14.47,
+          "content_phase_tok_s_avg": null,
+          "tool_calls_detected": 0,
+          "server": {
+            "tasks_logged": 24,
+            "prompt_tok_total": 2030,
+            "prompt_ms_total": 31981.51,
+            "prompt_tok_s_avg": 70.82,
+            "eval_tok_total": 9216,
+            "eval_ms_total": 642195.3,
+            "eval_tok_s_per_slot_avg": 14.39,
+            "draft_accepted": 4595,
+            "draft_generated": 9086,
+            "draft_accept_rate": 0.5057,
+            "mean_accept_len": 2.005,
+            "graphs_reused_sum": 6184,
+            "graph_reallocs_same": 0,
+            "graph_reallocs_diff": 0,
+            "gdp_1slot_splits": 0
+          }
+        }
+      }
+    }
+  ]
+}

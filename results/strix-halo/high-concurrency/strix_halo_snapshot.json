@@ -1,0 +1,23 @@
+{
+  "host": "strix-halo",
+  "commit": "56ee60c5f",
+  "tag": "nemochonk-high-concurrency",
+  "telemetry": {
+    "pre": {"loadavg_1m": 0.29, "gpu_busy_percent": 0, "kfd_process_count": 0},
+    "post": {"loadavg_1m": 2.70, "gpu_busy_percent": 14, "kfd_process_count": 0}
+  },
+  "llama_bench": {
+    "rq4k_0": {"pp4096": 1203.45, "pp16384": 1147.77, "tg256": 35.16},
+    "rq4k_1": {"pp4096": 1216.79, "pp16384": 1150.83, "tg256": 45.95}
+  },
+  "continuous_queue_code": {
+    "np1_AR": {"eval": 44.35, "agg_decode": 44.4, "agg_wall": 42.87, "p95_ttft_ms": 378},
+    "np1_full262k_n2": {"eval": 54.40, "agg_decode": 54.4, "agg_wall": 51.12, "p95_ttft_ms": 668, "accept": 0.4948, "mean_len": 1.995},
+    "np4_AR": {"eval": 26.89, "agg_decode": 107.6, "agg_wall": 100.68, "p95_ttft_ms": 1189},
+    "np4_full262k_n2": {"eval": 28.76, "agg_decode": 115.0, "agg_wall": 106.05, "p95_ttft_ms": 1473, "accept": 0.5059, "mean_len": 2.011},
+    "np8_AR": {"eval": 18.07, "agg_decode": 144.6, "agg_wall": 135.42, "p95_ttft_ms": 1723},
+    "np8_full262k_n2": {"eval": 18.46, "agg_decode": 147.7, "agg_wall": 132.89, "p95_ttft_ms": 2365, "accept": 0.5103, "mean_len": 2.016},
+    "np12_AR": {"eval": 16.07, "agg_decode": 192.8, "agg_wall": 178.24, "p95_ttft_ms": 2518},
+    "np12_full262k_n2": {"eval": 14.39, "agg_decode": 172.7, "agg_wall": 158.82, "p95_ttft_ms": 2317, "accept": 0.5057, "mean_len": 2.005}
+  }
+}

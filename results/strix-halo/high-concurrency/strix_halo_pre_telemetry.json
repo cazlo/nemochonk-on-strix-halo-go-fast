@@ -1,0 +1,50 @@
+{
+  "timestamp": 1798695556.3031175,
+  "loadavg_1m": 0.29,
+  "loadavg_5m": 2.1,
+  "loadavg_15m": 3.24,
+  "gpu": {
+    "card_device": "/sys/class/drm/card1/device",
+    "gpu_busy_percent": 0,
+    "vram_used_bytes": 402198528,
+    "vram_total_bytes": 536870912,
+    "gtt_used_bytes": 262721536,
+    "gtt_total_bytes": 134217728000,
+    "sclk": "1: 607Mhz *",
+    "mclk": "0: 400Mhz",
+    "fclk": "0: 400Mhz",
+    "socclk": "0: 600Mhz",
+    "dpm_level": "auto",
+    "dpm_state": "performance"
+  },
+  "gpu_processes": [
+    {
+      "pid": 2784,
+      "comm": "kwin_wayland",
+      "cmdline": "/usr/bin/kwin_wayland --wayland-fd 7 --socket wayland-1 --xwayland-fd 8 --xwayland-fd 9 --xwayland-display :0 --xwayland-initfd 11 --xwayland-init-display :1 --",
+      "devices": [
+        "/dev/dri/renderD128"
+      ],
+      "has_kfd": false
+    },
+    {
+      "pid": 2813,
+      "comm": "plasmashell",
+      "cmdline": "/usr/bin/plasmashell --no-respawn",
+      "devices": [
+        "/dev/dri/renderD128"
+      ],
+      "has_kfd": false
+    },
+    {
+      "pid": 2940,
+      "comm": "Xwayland",
+      "cmdline": "/usr/bin/Xwayland :0 -auth /run/user/1000/xauth_obFNdJ -listenfd 8 -listenfd 9 -displayfd 103 -wm 105 -initfd 11 -rootless",
+      "devices": [
+        "/dev/dri/renderD128"
+      ],
+      "has_kfd": false
+    }
+  ],
+  "kfd_process_count": 0
+}

@@ -1,0 +1,132 @@
+{
+  "timestamp_utc": "20261231T021327Z",
+  "phase": "phase4",
+  "tier": "tier3",
+  "ssh_host": "strix-halo",
+  "container": "localhost/llama-hip-build:e5037f89c946",
+  "model": "$WORK_DIR/models/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+  "git_rev": "0f8db55e5",
+  "kv_unified": true,
+  "requant_trunk_q4k": true,
+  "pre_snapshot": {
+    "timestamp": 1798683207.97315,
+    "loadavg_1m": 7.84,
+    "loadavg_5m": 8.26,
+    "loadavg_15m": 5.52,
+    "gpu": {
+      "card_device": "/sys/class/drm/card1/device",
+      "gpu_busy_percent": 99,
+      "vram_used_bytes": 523821056,
+      "vram_total_bytes": 536870912,
+      "gtt_used_bytes": 110641451008,
+      "gtt_total_bytes": 134217728000,
+      "sclk": "1: 2878Mhz *",
+      "mclk": "2: 1000Mhz *",
+      "fclk": "0: 400Mhz",
+      "socclk": "0: 600Mhz",
+      "dpm_level": "auto",
+      "dpm_state": "performance"
+    },
+    "gpu_processes": [
+      {
+        "pid": 2784,
+        "comm": "kwin_wayland",
+        "cmdline": "/usr/bin/kwin_wayland --wayland-fd 7 --socket wayland-1 --xwayland-fd 8 --xwayland-fd 9 --xwayland-display :0 --xwayland-initfd 11 --xwayland-init-display :1 --",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 2813,
+        "comm": "plasmashell",
+        "cmdline": "/usr/bin/plasmashell --no-respawn",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 2940,
+        "comm": "Xwayland",
+        "cmdline": "/usr/bin/Xwayland :0 -auth /run/user/1000/xauth_obFNdJ -listenfd 8 -listenfd 9 -displayfd 103 -wm 105 -initfd 11 -rootless",
+        "devices": [
+          "/dev/dri/renderD128"
+        ],
+        "has_kfd": false
+      },
+      {
+        "pid": 1735933,
+        "comm": "llama-server",
+        "cmdline": "$WORK_DIR/integrated/build/bin/llama-server -m $WORK_DIR/models/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00",
+        "devices": [
+          "/dev/dri/renderD128",
+          "/dev/kfd"
+        ],
+        "has_kfd": true
+      },
+      {
+        "pid": 1905273,
+        "comm": "llama-server",
+        "cmdline": "$WORK_DIR/integrated/build/bin/llama-server -m $WORK_DIR/models/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00",
+        "devices": [
+          "/dev/dri/renderD128",
+          "/dev/kfd"
+        ],
+        "has_kfd": true
+      }
+    ],
+    "kfd_process_count": 2
+  },
+  "passed": false,
+  "results": {
+    "tier3": {
+      "tier": "tier3_multislot",
+      "slots": {
+        "np1": {
+          "np": 1,
+          "ok": true,
+          "requests_ok": "1/1",
+          "wall_sec": 4.032,
+          "aggregate_tok_s": 31.74,
+          "p50_ttft_ms": 649.53,
+          "p95_ttft_ms": 649.53,
+          "gdp_1slot_splits_detected": 0,
+          "noise_status": "NOISY",
+          "noise_flags": [
+            "NOISY_PRE_GPU_BUSY(84%)",
+            "NOISY_PRE_KFD_PROCS(2)",
+            "NOISY_PRE_CPU_LOAD(11.08)",
+            "NOISY_CONCURRENT_KFD(2)"
+          ],
+          "server_log_tail": "nch_slot_: id  0 | task 0 | processing task, is_child = 0\n0.29.643.046 I slot print_timing: id  0 | task 0 | n_gen =    107, tg =  34.87 t/s, tg_3s =  35.20 t/s\n0.30.049.265 I slot print_timing: id  0 | task 0 | prompt eval time =     573.87 ms /    29 tokens (   19.79 ms per token,    50.53 tokens per second)\n0.30.049.271 I slot print_timing: id  0 | task 0 |        eval time =    3446.17 ms /   128 tokens (   27.14 ms per token,    36.85 tokens per second)\n0.30.049.272 I slot print_timing: id  0 | task 0 |       total time =    4020.05 ms /   157 tokens\n0.30.049.280 I slot print_timing: id  0 | task 0 |    graphs reused =         62\n0.30.049.281 I slot print_timing: id  0 | task 0 |   graph reallocs =          0    /     0        (same size) / (changed size)\n0.30.049.285 I slot print_timing: id  0 | task 0 | draft acceptance = 0.32984 (   63 accepted /   191 generated), mean len =  1.98\n0.30.049.351 I slot      release: id  0 | task 0 | stop processing: n_tokens = 156, truncated = 0\n"
+        },
+        "np2": {
+          "np": 2,
+          "ok": true,
+          "requests_ok": "2/2",
+          "wall_sec": 5.513,
+          "aggregate_tok_s": 46.43,
+          "p50_ttft_ms": 787.89,
+          "p95_ttft_ms": 831.91,
+          "gdp_1slot_splits_detected": 0,
+          "noise_status": "NOISY",
+          "noise_flags": [
+            "NOISY_PRE_GPU_BUSY(92%)",
+            "NOISY_PRE_KFD_PROCS(2)",
+            "NOISY_PRE_CPU_LOAD(8.64)",
+            "NOISY_CONCURRENT_KFD(2)"
+          ],
+          "server_log_tail": "= 0.37853 (   67 accepted /   177 generated), mean len =  2.14\n0.47.200.224 I slot      release: id  1 | task 2 | stop processing: n_tokens = 155, truncated = 0\n0.47.657.811 I slot print_timing: id  0 | task 0 | prompt eval time =     635.55 ms /    29 tokens (   21.92 ms per token,    45.63 tokens per second)\n0.47.657.816 I slot print_timing: id  0 | task 0 |        eval time =    4863.68 ms /   128 tokens (   38.30 ms per token,    26.11 tokens per second)\n0.47.657.823 I slot print_timing: id  0 | task 0 |       total time =    5499.22 ms /   157 tokens\n0.47.657.825 I slot print_timing: id  0 | task 0 |    graphs reused =         64\n0.47.657.825 I slot print_timing: id  0 | task 0 |   graph reallocs =          0    /     0        (same size) / (changed size)\n0.47.657.829 I slot print_timing: id  0 | task 0 | draft acceptance = 0.27536 (   57 accepted /   207 generated), mean len =  1.83\n0.47.657.999 I slot      release: id  0 | task 0 | stop processing: n_tokens = 156, truncated = 0\n"
+        },
+        "np4": {
+          "np": 4,
+          "ok": false,
+          "error": "llama-server failed to become healthy within 300s",
+          "server_log_tail": "f-00002.gguf'\n0.01.754.192 W common_fit_params: failed to fit params to free device memory: n_gpu_layers already set by user to 99, abort\n0.02.019.169 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 48614.50 MiB on device 0: cudaMalloc failed: out of memory\n0.02.019.175 E ggml_backend_buft_alloc_buffer_n_default: failed to allocate ROCm0 buffer of size 50976002688\n0.02.110.180 E llama_model_load: error loading model: unable to allocate ROCm0 buffer\n0.02.110.190 E llama_model_load_from_file_impl: failed to load model\n0.02.110.198 E cmn  common_init_: failed to load model '$WORK_DIR/models/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf'\n0.02.110.205 E srv    load_model: failed to load model, '$WORK_DIR/models/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf'\n0.02.110.233 I srv    operator(): operator(): cleaning up before exit...\n0.02.111.467 E srv  server_run_i: exiting due to model loading error\n"
+        }
+      },
+      "passed": false
+    }
+  }
+}
