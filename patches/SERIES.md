@@ -4,10 +4,11 @@
 - **Integrated Phase 1–4**: `0f8db55e5` (tag `nemochonk-p4`)
 - **Prefill-Boost v2**: `8fc4b357c` (tag `nemochonk-prefill-boost-v2`)
 - **High-Concurrency**: `56ee60c5f` (tag `nemochonk-high-concurrency`)
-- **Final Release Head**: `prefill-boost` @ `bdede3001` (tag `nemochonk-v3-final`)
+- **v3-final (PR #1)**: `bdede3001` (tag `nemochonk-v3-final`)
+- **Wave 2E Integrated (Latest, PR #2)**: `w2e-integrated` @ `d8f7472e6` (tag `nemochonk-w2e-integrated`)
 - **Target Architecture**: AMD RDNA 3.5 (`-DGGML_HIP=ON -DGPU_TARGETS=gfx1151`)
 
-## Patch Manifest (19 Patches)
+## Patch Manifest (23 Patches)
 
 | # | Milestone | Tag | Commit | Diffstat | Patch File | Summary |
 |---|---|---|---|---|---|---|
@@ -30,10 +31,14 @@
 | 0017 | v3-final | `nemochonk-v3-kernels` | `14bea805b` | 6 files, +282/-12 | `0017-hip-gfx1151-grouped-small-M-MXFP4-MUL_MAT_ID-M-9.64-.patch` | Grouped small-M MXFP4 `MUL_MAT_ID` + fused `hc_read_rms_norm_f32_kernel<true, true>` `Q8_1` scratch output |
 | 0018 | v3-final | — | `9c927e32e` | 9 files, +70/-8 | `0018-llama-bench-add-opt-in-requant-head-q6k-on-load-Q6_K.patch` | Opt-in `--requant-head-q6k` on-load `Q6_K` LM head re-quantizer (`+1.9 tok/s` AR decode -> `49.8 tok/s`) |
 | 0019 | v3-final | `nemochonk-v3-final` | `bdede3001` | 2 files, +20/-4 | `0019-hip-gfx1151-keep_until_join-dual-stream-src-lifetime.patch` | Defensive `keep_until_join` dual-stream `src`/`view_src` lifetime hardening in `ggml_cuda_optimize_shortcut_moe_overlap` + gate grouped MXFP4 to `M <= 16` (restoring `M = 24..48` `-np 12` MTP-2 to `159.7 agg wall / 176.3 agg decode tok/s`) |
+| 0020 | Wave 2 | `nemochonk-w2-integrated` | `8e30e271c` | 22 files, +4191/-170 | `0020-hip-spec-gfx1151-Wave-2-integrated-ReLU2-sparse-pair.patch` | ReLU2-sparse pair-plane W2 MoE, `M=1..16` grouped MoE, `Q4_K` `M=2..4` MMVQ fix, LoadOnce NT loads, exact Cauchy-Schwarz `Q4_G64` head screen (`M<=4`), BF16 routers, load-time GDP QKV+BA concat, `rs_replay !keep` skip, GQA16 sparse-gather, Coupled Philox4x32 Gumbel-Max sampling |
+| 0021 | Wave 2D | `nemochonk-w2d-integrated` | `ce1a7e8c0` | 10 files, +1703/-394 | `0021-hip-gfx1151-Wave-2D-integrated-in-place-W1-repack-40.patch` | In-place W1 repack + 40+ TFLOPS F16 WMMA Reg-W MXFP4 MoE prefill (`414 ms/pass`), F16 Reg-W dense `Q4_K` prefill (`M>=3072`), `float4` HC residual, vectorized `ssm_conv_state_f4`, aligned `gdp3_prefill_hip_kernel`, single-pass `ggml_l2_norm` |
+| 0022 | Wave 2E | — | `91cfb5c0b` | 1 file, +355/-457 | `0022-hip-gfx1151-Wave-2E-TileProduct-coalesced-LDS-transp.patch` | Coalesced LDS-transpose `pack_x_f32_to_f16_panel_kernel` (`23 VGPRs, 0 spills`), dequant-once-to-F16 (`Q4_K` & `Q8_0`, 0 persistent extra RAM), bank-aware local-`panel_sync()` `f16_tile_product_256x128_kernel` (`232 VGPRs, 0 spills`, `616.4 ms/pass`, **2.19x** faster than Wave 2D) |
+| 0023 | Wave 2E | `nemochonk-w2e-integrated` | `d8f7472e6` | 7 files, +622/-22 | `0023-hip-gfx1151-Wave-2E-glue-fusions-fused-HC_WRITE-1x-2.patch` | Fused `HC_WRITE + 1x/2x HC_READ_RMS_NORM` (`M >= 17`, `-39%` HC GPU time), fused `SSM_CONV_HIST_QKV_L2NORM`, and `-b 4096 -ub 4096` `fattn-gqa16-d256.cu` fix |
 
 ## Applying the Series
 
-Verified with sequential `git am` on a clean `4a1463166` checkout (`PATCH_SERIES_GIT_AM_CHECK=OK`, `TREE_IDENTICAL_TO_BDEDE3001=OK`).
+Verified with sequential `git am` on a clean `4a1463166` checkout (`PATCH_SERIES_23_GIT_AM_CHECK=OK`, `TREE_IDENTICAL_TO_D8F7472E6=OK`).
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp.git llama.cpp
@@ -49,4 +54,5 @@ To apply up to a specific milestone:
 - **Integrated Phase 1–4 (`nemochonk-p4`, `0f8db55e5`)**: `git am patches/000[1-9]-*.patch`
 - **Prefill-Boost v2 (`nemochonk-prefill-boost-v2`, `8fc4b357c`)**: `git am patches/000[1-9]-*.patch patches/001[0-4]-*.patch`
 - **High-Concurrency (`nemochonk-high-concurrency`, `56ee60c5f`)**: `git am patches/000[1-9]-*.patch patches/001[0-6]-*.patch`
-- **Full `v3-final` Stack (`nemochonk-v3-final`, `bdede3001`)**: `git am patches/*.patch`
+- **`v3-final` (PR #1, `bdede3001`)**: `git am patches/000[1-9]-*.patch patches/001[0-9]-*.patch`
+- **Full Wave 2E Integrated Stack (PR #2, `d8f7472e6`)**: `git am patches/*.patch`

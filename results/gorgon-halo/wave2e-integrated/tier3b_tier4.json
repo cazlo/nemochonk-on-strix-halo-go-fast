@@ -1,0 +1,59 @@
+{
+  "concurrency": [
+    {
+      "np": 4,
+      "reqs": 20,
+      "total_toks": 5120,
+      "wall_s": 42.03,
+      "eval_tps_per_slot": 32.98,
+      "agg_decode_tps": 131.91,
+      "agg_wall_tps": 121.82,
+      "gdp_splits": 0
+    },
+    {
+      "np": 8,
+      "reqs": 32,
+      "total_toks": 8192,
+      "wall_s": 45.58,
+      "eval_tps_per_slot": 24.53,
+      "agg_decode_tps": 196.24,
+      "agg_wall_tps": 179.75,
+      "gdp_splits": 0
+    },
+    {
+      "np": 12,
+      "reqs": 36,
+      "total_toks": 9216,
+      "wall_s": 42.12,
+      "eval_tps_per_slot": 20.05,
+      "agg_decode_tps": 240.57,
+      "agg_wall_tps": 218.78,
+      "gdp_splits": 0
+    },
+    {
+      "np": 16,
+      "reqs": 48,
+      "total_toks": 12288,
+      "wall_s": 49.68,
+      "eval_tps_per_slot": 17.05,
+      "agg_decode_tps": 272.8,
+      "agg_wall_tps": 247.36,
+      "gdp_splits": 0
+    }
+  ],
+  "tier4_toolcall": {
+    "pass": true,
+    "tool_calls": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "arguments": "{\"city\": \"Tokyo\"}"
+        },
+        "id": "0UsOWXTxSLDJdtTuyTW32qf68MpUpKNo"
+      }
+    ],
+    "leaked_markers": false,
+    "finish_reason": "tool_calls"
+  }
+}

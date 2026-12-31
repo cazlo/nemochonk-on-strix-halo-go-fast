@@ -1,0 +1,2847 @@
+From c8d238aeb6d4bb026414af9eff83b9440bc53194 Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 10:10:09 -0800
+Subject: [PATCH 21/23] hip(gfx1151): Wave 2D integrated (in-place W1 repack
+ 40+ TFLOPS F16 WMMA Reg-W MXFP4 MoE prefill, F16 Reg-W dense Q4_K prefill
+ M>=3072, float4 HC, vectorized ssm_conv/gdp3/l2_norm)
+
+---
+ ggml/src/ggml-cuda/gated_delta_net.cu         |  88 +-
+ ggml/src/ggml-cuda/hc_residual.cu             | 119 ++-
+ ggml/src/ggml-cuda/mm.cu                      |  14 +
+ ggml/src/ggml-cuda/mmq.cu                     |   7 +
+ .../nemochonk_dense_prefill_wmma.cuh          | 624 ++++++++++++++
+ ggml/src/ggml-cuda/nemochonk_moe.cu           | 173 ++--
+ .../ggml-cuda/nemochonk_moe_prefill_wmma.cu   | 795 +++++++++++-------
+ ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh | 162 +++-
+ ggml/src/ggml-cuda/ssm-conv.cu                | 110 +++
+ src/models/nemochonk.cpp                      |   5 +-
+ 10 files changed, 1703 insertions(+), 394 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/nemochonk_dense_prefill_wmma.cuh
+
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index 9a08e075c..db0ef44b5 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -545,7 +545,7 @@ gated_delta_net_gdp_cuda(const T *     q,
+ // Sequential FP32 GDP Prefill Ring Scan for NemoChonk (S_k=128, S_v=64, R=3) on RDNA 3.5:
+ // 4 slices/head (16 V-rows/WG -> 24 heads x 4 = 96 WGs across 20 WGPs), 2 wave32s/WG (64 threads),
+ // 8 lanes/V-row, 2 V-rows/lane = 32 FP32 state regs/lane (0 spills), 8-token LDS staging (18 KB -> 3 WG/WGP).
+-template <typename T>
++template <typename T, bool aligned_f4 = false>
+ __global__ void __launch_bounds__(64, 3)
+ gated_delta_net_gdp3_prefill_hip_kernel(
+         const T *     __restrict__ q,
+@@ -631,10 +631,14 @@ gated_delta_net_gdp3_prefill_hip_kernel(
+ 
+     auto load_f4 = [](const T * ptr) -> float4 {
+         if constexpr (std::is_same_v<T, float>) {
+-            if (((uintptr_t) ptr & 15u) == 0u) {
++            if constexpr (aligned_f4) {
+                 return *reinterpret_cast<const float4 *>(ptr);
++            } else {
++                if (((uintptr_t) ptr & 15u) == 0u) {
++                    return *reinterpret_cast<const float4 *>(ptr);
++                }
++                return make_float4(ptr[0], ptr[1], ptr[2], ptr[3]);
+             }
+-            return make_float4(ptr[0], ptr[1], ptr[2], ptr[3]);
+         } else {
+             return make_float4(
+                 ggml_cuda_cast<float>(ptr[0]), ggml_cuda_cast<float>(ptr[1]),
+@@ -656,8 +660,18 @@ gated_delta_net_gdp3_prefill_hip_kernel(
+             }
+         }
+ 
+-        // Cooperative load of v[n_cur][3][16]: 64 threads -> 16 cols x 4 rows/iter.
+-        {
++        // Cooperative load of v[n_cur][3][16]: vectorized float4 when aligned (4 threads/row x 12 rows = 48 threads).
++        if constexpr (std::is_same_v<T, float> && aligned_f4) {
++            const int vc4 = tid & 3;
++            const int idx = tid >> 2; // 0..15 (covers up to STAGE*R_steps = 12)
++            if (idx < n_cur * R_steps) {
++                const int tok = idx / R_steps;
++                const int j   = idx - tok * R_steps;
++                const int64_t tv = (t_base + tok) * R_steps + j;
++                *reinterpret_cast<float4 *>(&lds[buf].v[tok][j][vc4 * 4]) =
++                    *reinterpret_cast<const float4 *>(v_base_p + tv * sv2 + vc4 * 4);
++            }
++        } else {
+             const int vc = tid & 15;
+             const int vg = tid >> 4; // 0..3
+             for (int idx = vg; idx < n_cur * R_steps; idx += 4) {
+@@ -696,13 +710,7 @@ gated_delta_net_gdp3_prefill_hip_kernel(
+             const float b2    = lds[buf].coef[n][2];
+             const float g_val = lds[buf].coef[n][3];
+ 
+-            // Decay state once on j == 0.
+-#pragma unroll
+-            for (int r = 0; r < 4; ++r) {
+-                s0[r].x *= g_val; s0[r].y *= g_val; s0[r].z *= g_val; s0[r].w *= g_val;
+-                s1[r].x *= g_val; s1[r].y *= g_val; s1[r].z *= g_val; s1[r].w *= g_val;
+-            }
+-
++            // Fold decay g_val into j == 0 dot product and state update (saves 8 VALU muls/token/thread).
+             const float betas[3] = { b0, b1, b2 };
+ #pragma unroll
+             for (int j = 0; j < R_steps; ++j) {
+@@ -724,19 +732,34 @@ gated_delta_net_gdp3_prefill_hip_kernel(
+                 d0 = warp_reduce_sum<8>(d0);
+                 d1 = warp_reduce_sum<8>(d1);
+ 
+-                const float delta0 = (lds[buf].v[n][j][r_loc0] - d0) * betas[j];
+-                const float delta1 = (lds[buf].v[n][j][r_loc1] - d1) * betas[j];
+-
++                if (j == 0) {
++                    const float delta0 = (lds[buf].v[n][0][r_loc0] - g_val * d0) * b0;
++                    const float delta1 = (lds[buf].v[n][0][r_loc1] - g_val * d1) * b0;
+ #pragma unroll
+-                for (int r = 0; r < 4; ++r) {
+-                    s0[r].x = fmaf(kv[r].x, delta0, s0[r].x);
+-                    s1[r].x = fmaf(kv[r].x, delta1, s1[r].x);
+-                    s0[r].y = fmaf(kv[r].y, delta0, s0[r].y);
+-                    s1[r].y = fmaf(kv[r].y, delta1, s1[r].y);
+-                    s0[r].z = fmaf(kv[r].z, delta0, s0[r].z);
+-                    s1[r].z = fmaf(kv[r].z, delta1, s1[r].z);
+-                    s0[r].w = fmaf(kv[r].w, delta0, s0[r].w);
+-                    s1[r].w = fmaf(kv[r].w, delta1, s1[r].w);
++                    for (int r = 0; r < 4; ++r) {
++                        s0[r].x = fmaf(s0[r].x, g_val, kv[r].x * delta0);
++                        s1[r].x = fmaf(s1[r].x, g_val, kv[r].x * delta1);
++                        s0[r].y = fmaf(s0[r].y, g_val, kv[r].y * delta0);
++                        s1[r].y = fmaf(s1[r].y, g_val, kv[r].y * delta1);
++                        s0[r].z = fmaf(s0[r].z, g_val, kv[r].z * delta0);
++                        s1[r].z = fmaf(s1[r].z, g_val, kv[r].z * delta1);
++                        s0[r].w = fmaf(s0[r].w, g_val, kv[r].w * delta0);
++                        s1[r].w = fmaf(s1[r].w, g_val, kv[r].w * delta1);
++                    }
++                } else {
++                    const float delta0 = (lds[buf].v[n][j][r_loc0] - d0) * betas[j];
++                    const float delta1 = (lds[buf].v[n][j][r_loc1] - d1) * betas[j];
++#pragma unroll
++                    for (int r = 0; r < 4; ++r) {
++                        s0[r].x = fmaf(kv[r].x, delta0, s0[r].x);
++                        s1[r].x = fmaf(kv[r].x, delta1, s1[r].x);
++                        s0[r].y = fmaf(kv[r].y, delta0, s0[r].y);
++                        s1[r].y = fmaf(kv[r].y, delta1, s1[r].y);
++                        s0[r].z = fmaf(kv[r].z, delta0, s0[r].z);
++                        s1[r].z = fmaf(kv[r].z, delta1, s1[r].z);
++                        s0[r].w = fmaf(kv[r].w, delta0, s0[r].w);
++                        s1[r].w = fmaf(kv[r].w, delta1, s1[r].w);
++                    }
+                 }
+             }
+ 
+@@ -799,7 +822,22 @@ static void launch_gated_delta_net_gdp3_prefill_hip(
+     const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+     const uint3 rq3_magic   = init_fastdiv_values(rq3);
+     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, stream);
+-    ggml_cuda_kernel_launch(gated_delta_net_gdp3_prefill_hip_kernel<T>, launch_params,
++    if constexpr (std::is_same_v<T, float>) {
++        const bool is_aligned_f4 =
++            (((uintptr_t) q_d & 15u) == 0u) && (((uintptr_t) k_d & 15u) == 0u) && (((uintptr_t) v_d & 15u) == 0u) &&
++            ((sq1 & 3) == 0) && ((sq2 & 3) == 0) && ((sq3 & 3) == 0) &&
++            ((sk1 & 3) == 0) && ((sk2 & 3) == 0) && ((sk3 & 3) == 0) &&
++            ((sv1 & 3) == 0) && ((sv2 & 3) == 0) && ((sv3 & 3) == 0);
++        if (is_aligned_f4) {
++            ggml_cuda_kernel_launch(gated_delta_net_gdp3_prefill_hip_kernel<float, true>, launch_params,
++                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
++                H, n_tokens_q,
++                sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
++                neqk1_magic, rq3_magic, scale);
++            return;
++        }
++    }
++    ggml_cuda_kernel_launch(gated_delta_net_gdp3_prefill_hip_kernel<T, false>, launch_params,
+         q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+         H, n_tokens_q,
+         sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
+diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.cu
+index dd89eea7c..d5a7cfa7c 100644
+--- a/ggml/src/ggml-cuda/hc_residual.cu
++++ b/ggml/src/ggml-cuda/hc_residual.cu
+@@ -38,6 +38,73 @@ static __global__ void hc_read_rms_norm_f32_kernel(
+     float reg[single_pass ? HC_READ_MAX_REG : 1];
+     float sum_sq = 0.0f;
+ 
++    // Vectorized float4 fast path for prefill / non-q8_1 when n_embd is a multiple of 4 (e.g. 3072 = 3 * 256 * 4).
++    if constexpr (single_pass && !write_q8_1) {
++        if ((n_embd & 3) == 0) {
++            const int n_vec4 = n_embd >> 2;
++            const float4 * __restrict__ s4_tok = reinterpret_cast<const float4 *>(s_tok);
++            float4       * __restrict__ d4_tok = reinterpret_cast<float4 *>(d_tok);
++            float4 reg4[HC_READ_MAX_REG / 4];
++#pragma unroll
++            for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++                const int v = tid + r * HC_READ_BLOCK_SIZE;
++                if (v < n_vec4) {
++                    const float4 sA = s4_tok[v * 3 + 0]; // [s0_0, s1_0, s2_0, s0_1]
++                    const float4 sB = s4_tok[v * 3 + 1]; // [s1_1, s2_1, s0_2, s1_2]
++                    const float4 sC = s4_tok[v * 3 + 2]; // [s2_2, s0_3, s1_3, s2_3]
++                    float4 val;
++                    val.x = fmaf(w2, sA.z, fmaf(w1, sA.y, w0 * sA.x));
++                    val.y = fmaf(w2, sB.y, fmaf(w1, sB.x, w0 * sA.w));
++                    val.z = fmaf(w2, sC.x, fmaf(w1, sB.w, w0 * sB.z));
++                    val.w = fmaf(w2, sC.w, fmaf(w1, sC.z, w0 * sC.y));
++                    reg4[r] = val;
++                    sum_sq = fmaf(val.x, val.x, fmaf(val.y, val.y, fmaf(val.z, val.z, fmaf(val.w, val.w, sum_sq))));
++                }
++            }
++            constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++            constexpr int n_warps   = HC_READ_BLOCK_SIZE / warp_size;
++            __shared__ float smem_sum4[n_warps];
++            sum_sq = warp_reduce_sum<warp_size>(sum_sq);
++            if (tid % warp_size == 0) {
++                smem_sum4[tid / warp_size] = sum_sq;
++            }
++            __syncthreads();
++            float total_sq = (tid < n_warps) ? smem_sum4[tid] : 0.0f;
++            if (tid < warp_size) {
++                total_sq = warp_reduce_sum<warp_size>(total_sq);
++                if (tid == 0) {
++                    smem_sum4[0] = rsqrtf(total_sq / static_cast<float>(n_embd) + eps);
++                }
++            }
++            __syncthreads();
++            const float inv_rms = smem_sum4[0];
++            if (norm_w != nullptr) {
++                const float4 * __restrict__ nw4 = reinterpret_cast<const float4 *>(norm_w);
++#pragma unroll
++                for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++                    const int v = tid + r * HC_READ_BLOCK_SIZE;
++                    if (v < n_vec4) {
++                        const float4 nw = nw4[v];
++                        const float4 x  = reg4[r];
++                        d4_tok[v] = make_float4(x.x * inv_rms * nw.x, x.y * inv_rms * nw.y,
++                                                x.z * inv_rms * nw.z, x.w * inv_rms * nw.w);
++                    }
++                }
++            } else {
++#pragma unroll
++                for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++                    const int v = tid + r * HC_READ_BLOCK_SIZE;
++                    if (v < n_vec4) {
++                        const float4 x = reg4[r];
++                        d4_tok[v] = make_float4(x.x * inv_rms, x.y * inv_rms, x.z * inv_rms, x.w * inv_rms);
++                    }
++                }
++            }
++            GGML_UNUSED_VARS(q8_dst, q8_stride_row);
++            return;
++        }
++    }
++
+     if constexpr (single_pass) {
+         int r = 0;
+         for (int k = tid; k < n_embd; k += HC_READ_BLOCK_SIZE, ++r) {
+@@ -135,21 +202,52 @@ static __global__ void hc_write_f32_kernel(
+     const float w1  = weights[1];
+     const float w2  = weights[2];
+ 
++    // Fast vectorized path: each thread processes 4 consecutive cols = 12 floats (3 coalesced float4s!)
++    const int64_t n_vec4 = n_cols >> 2;
+     const int64_t stride = static_cast<int64_t>(gridDim.x) * HC_WRITE_BLOCK_SIZE;
+-    for (int64_t j = static_cast<int64_t>(blockIdx.x) * HC_WRITE_BLOCK_SIZE + threadIdx.x; j < n_cols; j += stride) {
++    const float4 * __restrict__ s4_ptr = reinterpret_cast<const float4 *>(streams);
++    const float4 * __restrict__ u4_ptr = reinterpret_cast<const float4 *>(update);
++    float4       * __restrict__ d4_ptr = reinterpret_cast<float4 *>(dst);
++
++    for (int64_t v = static_cast<int64_t>(blockIdx.x) * HC_WRITE_BLOCK_SIZE + threadIdx.x; v < n_vec4; v += stride) {
++        const float4 sA = s4_ptr[v * 3 + 0]; // [s0_0, s1_0, s2_0, s0_1]
++        const float4 sB = s4_ptr[v * 3 + 1]; // [s1_1, s2_1, s0_2, s1_2]
++        const float4 sC = s4_ptr[v * 3 + 2]; // [s2_2, s0_3, s1_3, s2_3]
++        const float4 u  = u4_ptr[v];
++
++        float4 oA, oB, oC;
++        oA.x = fmaf(w0, u.x, fmaf(m02, sA.z, fmaf(m01, sA.y, m00 * sA.x)));
++        oA.y = fmaf(w1, u.x, fmaf(m12, sA.z, fmaf(m11, sA.y, m10 * sA.x)));
++        oA.z = fmaf(w2, u.x, fmaf(m22, sA.z, fmaf(m21, sA.y, m20 * sA.x)));
++
++        oA.w = fmaf(w0, u.y, fmaf(m02, sB.y, fmaf(m01, sB.x, m00 * sA.w)));
++        oB.x = fmaf(w1, u.y, fmaf(m12, sB.y, fmaf(m11, sB.x, m10 * sA.w)));
++        oB.y = fmaf(w2, u.y, fmaf(m22, sB.y, fmaf(m21, sB.x, m20 * sA.w)));
++
++        oB.z = fmaf(w0, u.z, fmaf(m02, sC.x, fmaf(m01, sB.w, m00 * sB.z)));
++        oB.w = fmaf(w1, u.z, fmaf(m12, sC.x, fmaf(m11, sB.w, m10 * sB.z)));
++        oC.x = fmaf(w2, u.z, fmaf(m22, sC.x, fmaf(m21, sB.w, m20 * sB.z)));
++
++        oC.y = fmaf(w0, u.w, fmaf(m02, sC.w, fmaf(m01, sC.z, m00 * sC.y)));
++        oC.z = fmaf(w1, u.w, fmaf(m12, sC.w, fmaf(m11, sC.z, m10 * sC.y)));
++        oC.w = fmaf(w2, u.w, fmaf(m22, sC.w, fmaf(m21, sC.z, m20 * sC.y)));
++
++        d4_ptr[v * 3 + 0] = oA;
++        d4_ptr[v * 3 + 1] = oB;
++        d4_ptr[v * 3 + 2] = oC;
++    }
++
++    // Tail for n_cols % 4 != 0
++    const int64_t tail0 = n_vec4 << 2;
++    for (int64_t j = tail0 + static_cast<int64_t>(blockIdx.x) * HC_WRITE_BLOCK_SIZE + threadIdx.x; j < n_cols; j += stride) {
+         const int64_t base = j * 3;
+         const float s0 = streams[base + 0];
+         const float s1 = streams[base + 1];
+         const float s2 = streams[base + 2];
+         const float u  = update[j];
+-
+-        const float d0 = fmaf(w0, u, fmaf(m02, s2, fmaf(m01, s1, m00 * s0)));
+-        const float d1 = fmaf(w1, u, fmaf(m12, s2, fmaf(m11, s1, m10 * s0)));
+-        const float d2 = fmaf(w2, u, fmaf(m22, s2, fmaf(m21, s1, m20 * s0)));
+-
+-        dst[base + 0] = d0;
+-        dst[base + 1] = d1;
+-        dst[base + 2] = d2;
++        dst[base + 0] = fmaf(w0, u, fmaf(m02, s2, fmaf(m01, s1, m00 * s0)));
++        dst[base + 1] = fmaf(w1, u, fmaf(m12, s2, fmaf(m11, s1, m10 * s0)));
++        dst[base + 2] = fmaf(w2, u, fmaf(m22, s2, fmaf(m21, s1, m20 * s0)));
+     }
+ }
+ 
+@@ -228,7 +326,8 @@ void ggml_cuda_op_hc_write(
+                 ggml_is_contiguous(streams) && ggml_is_contiguous(update) && ggml_is_contiguous(dst));
+ 
+     const int64_t n_cols = streams->ne[1] * streams->ne[2] * streams->ne[3];
+-    const int64_t n_blocks = (n_cols + HC_WRITE_BLOCK_SIZE - 1) / HC_WRITE_BLOCK_SIZE;
++    const int64_t n_vec4 = (n_cols + 3) >> 2;
++    const int64_t n_blocks = (n_vec4 + HC_WRITE_BLOCK_SIZE - 1) / HC_WRITE_BLOCK_SIZE;
+     const dim3 grid_dims(static_cast<unsigned int>(n_blocks > 65535 ? 65535 : n_blocks), 1, 1);
+     const dim3 block_dims(HC_WRITE_BLOCK_SIZE, 1, 1);
+     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 3c26a296d..e749028fe 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -11,6 +11,7 @@
+ #include "mmvf.cuh"
+ #include "mmvq.cuh"
+ #include "nemochonk_moe.cuh"
++#include "nemochonk_mxfp4_layout.cuh"
+ #include "nemochonk_head_screen.cuh"
+ #include "nemochonk_moe_prefill_wmma.cuh"
+ #include "mm-small-k.cuh"
+@@ -743,12 +744,25 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+ 
+     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16)) {
++        // F16 WMMA Reg-W MoE prefill (M >= 17) on repacked W1 / W2 pair-plane weights.
++        if (ggml_cuda_should_use_nemochonk_moe_prefill_wmma(src0, src1, ids, dst, cc)) {
++            ggml_cuda_nemochonk_moe_prefill_wmma(ctx, src0, src1, ids, dst);
++            return false;
++        }
++
+         // ReLU^2-sparse pair-plane W2 (in-place repacked WEIGHTS [4096, 768, E]): must handle ALL M >= 1 consistently!
+         if (ggml_cuda_should_use_nemochonk_moe_w2_sparse_pairs(src0, src1, ids, dst, cc) &&
+                 ggml_cuda_nemochonk_moe_w2_sparse_pairs(ctx, src0, src1, ids, dst)) {
+             return false;
+         }
+ 
++        // In-place repacked chunk-major W1 ([768, 4096, E]): must never fall through to raw block_mxfp4 mmvq/mmq.
++        if (nemochonk_w1_layout::is_w1_repacked(src0) &&
++                ggml_cuda_should_use_nemochonk_moe_grouped_mxfp4(src0, src1, ids, dst, cc)) {
++            ggml_cuda_nemochonk_moe_grouped_mxfp4(ctx, src0, src1, ids, dst);
++            return false;
++        }
++
+         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
+         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
+ 
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 54ea9559d..a92988509 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -3,6 +3,7 @@
+ #include "mmq-config.cuh"
+ #include "quantize.cuh"
+ #include "mmid.cuh"
++#include "nemochonk_dense_prefill_wmma.cuh"
+ 
+ #include <climits>
+ #include <cstdint>
+@@ -227,6 +228,12 @@ void ggml_cuda_mul_mat_q(
+     const int    cc    = ggml_cuda_info().devices[id].cc;
+     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+ 
++    // F16 Register-Weight Dense Prefill WMMA (Q8_0 & Q4_K, M >= 64 on gfx1151): skips quantize_mmq_q8_1!
++    if (nemochonk_dense_prefill::should_use_dense_prefill_wmma(src0, src1, ids, dst, fusion, cc)) {
++        nemochonk_dense_prefill::launch_dense_prefill_wmma(ctx, src0, src1, dst, fusion);
++        return;
++    }
++
+     const size_t ts_src0 = ggml_type_size(src0->type);
+     const size_t ts_src1 = ggml_type_size(src1->type);
+     const size_t ts_dst  = ggml_type_size(dst->type);
+diff --git a/ggml/src/ggml-cuda/nemochonk_dense_prefill_wmma.cuh b/ggml/src/ggml-cuda/nemochonk_dense_prefill_wmma.cuh
+new file mode 100644
+index 000000000..0b5cabbd4
+--- /dev/null
++++ b/ggml/src/ggml-cuda/nemochonk_dense_prefill_wmma.cuh
+@@ -0,0 +1,624 @@
++#pragma once
++
++#include "common-arch.cuh"
++#include "common-context.cuh"
++#include "common-launch.cuh"
++
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++// F16 Register-Weight Dense Prefill WMMA (Q8_0 and Q4_K) for M >= 64 on gfx1151 (RDNA 3.5, wave32).
++// Implements the half-wave v_permlanex16 Reg-W pattern (inspired by MIT nemochonk-gufo-extension):
++//   - Block: 8 wave32s (256 threads) -> 256 output rows (1 thread/row) x (16 * TMW) tokens (TMW=8: 128x256, TMW=4: 64x256).
++//   - Double-buffered K64 F16 LDS activation stage: reads FP32 src1 directly into LDS as _Float16,
++//     completely eliminating standalone quantize_mmq_q8_1 launches for M >= 64 dense matmuls!
++//   - Software-pipelined weight loads: next K64 block's weights load while current block's 16-32 WMMAs execute.
++//   - Half-wave v_permlanex16 trick: lanes 0..15 decode rows r..r+15, lanes 16..31 decode rows r+16..r+31;
++//     each decoded 16-element weight fragment feeds 2 * TMW WMMAs (own half + swapped half via permlanex16).
++//   - Optional fused clamped_relu2(limit * tanh(x / limit)) on src1 in activation stage for the 4 dense MLPs.
++// Escape hatch: GGML_DISABLE_DENSE_PREFILL_WMMA=1.
++
++namespace nemochonk_dense_prefill {
++
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++
++using v16h = _Float16 __attribute__((ext_vector_type(16)));
++using v8h  = _Float16 __attribute__((ext_vector_type(8)));
++using v8f  = float    __attribute__((ext_vector_type(8)));
++using v8u  = uint32_t __attribute__((ext_vector_type(8)));
++using u4v  = uint32_t __attribute__((ext_vector_type(4)));
++using v16h_a16 = _Float16 __attribute__((ext_vector_type(16), aligned(16)));
++
++static __device__ __forceinline__ uint32_t swap_halves_u32(uint32_t v) {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wuninitialized"
++    int old;
++    return static_cast<uint32_t>(__builtin_amdgcn_permlanex16(
++        old, static_cast<int>(v), 0x76543210, static_cast<int>(0xfedcba98u), false, false));
++#pragma clang diagnostic pop
++}
++
++static __device__ __forceinline__ v16h swap_halves_v16h(v16h v) {
++    v8u u = __builtin_bit_cast(v8u, v);
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        u[i] = swap_halves_u32(u[i]);
++    }
++    return __builtin_bit_cast(v16h, u);
++}
++
++// Convert 16 signed int8s (in uint4) to exact _Float16 using v_perm_b32:
++// 0x6400 | (q + 128) = 1024 + q + 128 -> subtract 1152.0h (exact for all int8).
++static __device__ __forceinline__ v16h q8_u4_to_v16h(uint4 q) {
++    const uint32_t w[4] = { q.x ^ 0x80808080u, q.y ^ 0x80808080u, q.z ^ 0x80808080u, q.w ^ 0x80808080u };
++    v8u r;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        r[2 * i + 0] = __builtin_amdgcn_perm(0x64646464u, w[i], 0x04010400u);
++        r[2 * i + 1] = __builtin_amdgcn_perm(0x64646464u, w[i], 0x04030402u);
++    }
++    return __builtin_bit_cast(v16h, r) - static_cast<_Float16>(1152.0f);
++}
++
++// Convert 16 unsigned 4-bit nibbles (either low or high nibbles of 16 bytes in uint4) to exact _Float16 [0..15]:
++// 0x6400 | n = 1024 + n -> subtract 1024.0h.
++static __device__ __forceinline__ v16h q4_u4_to_v16h(uint4 q, int shift) {
++    const uint32_t w[4] = {
++        (q.x >> shift) & 0x0F0F0F0Fu,
++        (q.y >> shift) & 0x0F0F0F0Fu,
++        (q.z >> shift) & 0x0F0F0F0Fu,
++        (q.w >> shift) & 0x0F0F0F0Fu,
++    };
++    v8u r;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        r[2 * i + 0] = __builtin_amdgcn_perm(0x64646464u, w[i], 0x04010400u);
++        r[2 * i + 1] = __builtin_amdgcn_perm(0x64646464u, w[i], 0x04030402u);
++    }
++    return __builtin_bit_cast(v16h, r) - static_cast<_Float16>(1024.0f);
++}
++
++static __device__ __forceinline__ uint4 load_unaligned_u4(const uint8_t * ptr) {
++    uint4 out;
++    memcpy(&out, ptr, sizeof(uint4));
++    return out;
++}
++
++static __device__ __forceinline__ float apply_act_f32(float x, float relu_clamp, float inv_relu_clamp) {
++    if (relu_clamp > 0.0f) {
++        float v = relu_clamp * tanhf(x * inv_relu_clamp);
++        return v > 0.0f ? v * v : 0.0f;
++    }
++    return x;
++}
++
++static __device__ __forceinline__ int2 panel_tile(int bid, int n_rows_m, int n_cols_n, int kBm, int kBn, int panel) {
++    const int n_tiles_m = (n_rows_m + kBm - 1) / kBm;
++    const int n_tiles_n = (n_cols_n + kBn - 1) / kBn;
++    const int p_blocks  = panel * n_tiles_n;
++    const int p_idx     = bid / p_blocks;
++    const int rem       = bid - p_idx * p_blocks;
++    const int tm0       = p_idx * panel;
++    const int pm        = min(panel, n_tiles_m - tm0);
++    const int tn        = rem / pm;
++    const int tm        = tm0 + (rem - tn * pm);
++    return make_int2(tm * kBm, tn * kBn);
++}
++
++#endif // gfx1151 / RDNA3_5 helpers
++
++// ============================================================================
++// Q8_0 F16 Register-Weight Dense Prefill WMMA Kernel (Software-Pipelined)
++// ============================================================================
++template <int TMW, int NW>
++__launch_bounds__(NW * 32, 2)
++static __global__ void dense_prefill_q8_0_wmma_kernel(
++        const block_q8_0 * __restrict__ weights,
++        const float      * __restrict__ src1,
++        float            * __restrict__ dst,
++        const int n_rows_m,
++        const int n_cols_n,
++        const int k_dim,
++        const int64_t w_stride_row,
++        const int64_t x_stride_row,
++        const int64_t y_stride_row,
++        const int panel,
++        const float relu_clamp,
++        const float inv_relu_clamp) {
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++    constexpr int kKc      = 64;
++    constexpr int kStride  = kKc + 8; // 72 halves (bank-conflict-free)
++    constexpr int kThreads = NW * 32;
++    constexpr int kBm      = 16 * TMW;
++    constexpr int kBn      = NW * 32;
++    constexpr int kPf      = (kBm * kKc) / 8 / kThreads; // 8 floats per thread per pass
++
++    __shared__ __attribute__((aligned(16))) _Float16 lds[2][kBm * kStride];
++
++    const int2 tile  = panel_tile(static_cast<int>(blockIdx.x), n_rows_m, n_cols_n, kBm, kBn, panel);
++    const int  t0    = tile.x;
++    const int  r0    = tile.y;
++    const int  count = min(kBm, n_rows_m - t0);
++    const int  tid   = threadIdx.x;
++    const int  lane  = tid & 31;
++    const int  ln    = lane & 15;
++    const int  hi    = lane >> 4;
++    const int  nc    = k_dim / kKc;
++
++    // 32-bit offsets relative to tile base src1 + t0 * x_stride_row (saves 4 VGPRs vs int64_t!)
++    const float * x_tile_base = src1 + static_cast<int64_t>(t0) * x_stride_row;
++    uint32_t x_off[kPf];
++    int      a_ofs[kPf];
++#pragma unroll
++    for (int p = 0; p < kPf; ++p) {
++        const int f  = tid + p * kThreads;
++        const int lr = f / (kKc / 8);
++        const int c8 = f % (kKc / 8);
++        x_off[p] = static_cast<uint32_t>(min(lr, count - 1) * x_stride_row + c8 * 8);
++        a_ofs[p] = lr * kStride + c8 * 8;
++    }
++
++    const int my_row = min(r0 + tid, n_cols_n - 1);
++    const block_q8_0 * w_row = weights + static_cast<int64_t>(my_row) * w_stride_row;
++
++    // Stage activations directly into u4v (16 bytes = 8 _Float16s -> HALF the VGPRs of float4[2]!)
++    u4v av_h[kPf];
++    auto load_a = [&](int c) {
++        const int cc = min(c, nc - 1);
++        const float * xb = x_tile_base + cc * kKc;
++#pragma unroll
++        for (int p = 0; p < kPf; ++p) {
++            const float4 f0 = *reinterpret_cast<const float4 *>(xb + x_off[p] + 0);
++            const float4 f1 = *reinterpret_cast<const float4 *>(xb + x_off[p] + 4);
++            v8h h;
++            h[0] = static_cast<_Float16>(apply_act_f32(f0.x, relu_clamp, inv_relu_clamp));
++            h[1] = static_cast<_Float16>(apply_act_f32(f0.y, relu_clamp, inv_relu_clamp));
++            h[2] = static_cast<_Float16>(apply_act_f32(f0.z, relu_clamp, inv_relu_clamp));
++            h[3] = static_cast<_Float16>(apply_act_f32(f0.w, relu_clamp, inv_relu_clamp));
++            h[4] = static_cast<_Float16>(apply_act_f32(f1.x, relu_clamp, inv_relu_clamp));
++            h[5] = static_cast<_Float16>(apply_act_f32(f1.y, relu_clamp, inv_relu_clamp));
++            h[6] = static_cast<_Float16>(apply_act_f32(f1.z, relu_clamp, inv_relu_clamp));
++            h[7] = static_cast<_Float16>(apply_act_f32(f1.w, relu_clamp, inv_relu_clamp));
++            av_h[p] = __builtin_bit_cast(u4v, h);
++        }
++    };
++    auto store_a = [&](int buf) {
++#pragma unroll
++        for (int p = 0; p < kPf; ++p) {
++            *reinterpret_cast<u4v *>(&lds[buf][a_ofs[p]]) = av_h[p];
++        }
++    };
++
++    v8f acc[TMW][2];
++#pragma unroll
++    for (int m = 0; m < TMW; ++m) {
++        acc[m][0] = v8f{ 0, 0, 0, 0, 0, 0, 0, 0 };
++        acc[m][1] = v8f{ 0, 0, 0, 0, 0, 0, 0, 0 };
++    }
++
++    auto process_blk = [&](int buf, int kk, uint4 q0, uint4 q1, _Float16 d) {
++        const v16h dv = { d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d };
++#pragma unroll
++        for (int k16 = 0; k16 < 2; ++k16) {
++            uint4 q = (k16 == 0) ? q0 : q1;
++            const int kofs = ln * kStride + kk + 16 * k16;
++#pragma unroll
++            for (int m = 0; m < TMW; ++m) {
++                asm volatile("" : "+v"(acc[m][0]), "+v"(acc[m][1]));
++            }
++            asm volatile("" : "+v"(q.x), "+v"(q.y), "+v"(q.z), "+v"(q.w));
++            v16h own   = q8_u4_to_v16h(q) * dv;
++            v16h other = swap_halves_v16h(own);
++#pragma unroll
++            for (int m = 0; m < TMW; ++m) {
++                const v16h a = *reinterpret_cast<const v16h_a16 *>(&lds[buf][m * 16 * kStride + kofs]);
++                acc[m][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, own,   acc[m][0]);
++                acc[m][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, other, acc[m][1]);
++            }
++        }
++    };
++
++    // Software-pipelined prologue: preload chunk 0 activations AND first two Q8_0 blocks!
++    uint4 w0_q0 = load_unaligned_u4(reinterpret_cast<const uint8_t *>(w_row[0].qs) + 0);
++    uint4 w0_q1 = load_unaligned_u4(reinterpret_cast<const uint8_t *>(w_row[0].qs) + 16);
++    _Float16 w0_d = static_cast<_Float16>(__half2float(w_row[0].d));
++
++    uint4 w1_q0 = load_unaligned_u4(reinterpret_cast<const uint8_t *>(w_row[1].qs) + 0);
++    uint4 w1_q1 = load_unaligned_u4(reinterpret_cast<const uint8_t *>(w_row[1].qs) + 16);
++    _Float16 w1_d = static_cast<_Float16>(__half2float(w_row[1].d));
++
++    load_a(0);
++    store_a(0);
++    __syncthreads();
++
++#pragma unroll 1
++    for (int c = 0; c < nc; ++c) {
++        const int cur = c & 1;
++        const int nxt = cur ^ 1;
++        const bool has_nxt = (c + 1 < nc);
++        if (has_nxt) {
++            load_a(c + 1);
++        }
++
++        // Compute block 0 while block 2 loads; compute block 1 while block 3 loads!
++        process_blk(cur, 0, w0_q0, w0_q1, w0_d);
++        if (has_nxt) {
++            const block_q8_0 & nb0 = w_row[2 * c + 2];
++            w0_q0 = load_unaligned_u4(reinterpret_cast<const uint8_t *>(nb0.qs) + 0);
++            w0_q1 = load_unaligned_u4(reinterpret_cast<const uint8_t *>(nb0.qs) + 16);
++            w0_d  = static_cast<_Float16>(__half2float(nb0.d));
++        }
++
++        process_blk(cur, 32, w1_q0, w1_q1, w1_d);
++        if (has_nxt) {
++            const block_q8_0 & nb1 = w_row[2 * c + 3];
++            w1_q0 = load_unaligned_u4(reinterpret_cast<const uint8_t *>(nb1.qs) + 0);
++            w1_q1 = load_unaligned_u4(reinterpret_cast<const uint8_t *>(nb1.qs) + 16);
++            w1_d  = static_cast<_Float16>(__half2float(nb1.d));
++            store_a(nxt);
++        }
++        __syncthreads();
++    }
++
++#pragma unroll
++    for (int j = 0; j < 2; ++j) {
++        const int col = r0 + (tid ^ (16 * j));
++        if (col >= n_cols_n) {
++            continue;
++        }
++#pragma unroll
++        for (int m = 0; m < TMW; ++m) {
++            asm volatile("" : "+v"(acc[m][j]));
++#pragma unroll
++            for (int e = 0; e < 8; ++e) {
++                const int row = 16 * m + 2 * e + hi;
++                if (row < count) {
++                    dst[static_cast<int64_t>(t0 + row) * y_stride_row + col] = acc[m][j][e];
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(weights, src1, dst, n_rows_m, n_cols_n, k_dim, w_stride_row, x_stride_row, y_stride_row,
++                     panel, relu_clamp, inv_relu_clamp);
++    NO_DEVICE_CODE;
++#endif
++}
++
++// ============================================================================
++// Q4_K F16 Register-Weight Dense Prefill WMMA Kernel (Software-Pipelined)
++// ============================================================================
++template <int TMW, int NW>
++__launch_bounds__(NW * 32, 2)
++static __global__ void dense_prefill_q4_K_wmma_kernel(
++        const block_q4_K * __restrict__ weights,
++        const float      * __restrict__ src1,
++        float            * __restrict__ dst,
++        const int n_rows_m,
++        const int n_cols_n,
++        const int k_dim,
++        const int64_t w_stride_row,
++        const int64_t x_stride_row,
++        const int64_t y_stride_row,
++        const int panel,
++        const float relu_clamp,
++        const float inv_relu_clamp) {
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++    constexpr int kKc      = 64;
++    constexpr int kStride  = kKc + 8; // 72 halves
++    constexpr int kThreads = NW * 32;
++    constexpr int kBm      = 16 * TMW;
++    constexpr int kBn      = NW * 32;
++    constexpr int kPf      = (kBm * kKc) / 8 / kThreads;
++
++    __shared__ __attribute__((aligned(16))) _Float16 lds[2][kBm * kStride];
++
++    const int2 tile  = panel_tile(static_cast<int>(blockIdx.x), n_rows_m, n_cols_n, kBm, kBn, panel);
++    const int  t0    = tile.x;
++    const int  r0    = tile.y;
++    const int  count = min(kBm, n_rows_m - t0);
++    const int  tid   = threadIdx.x;
++    const int  lane  = tid & 31;
++    const int  ln    = lane & 15;
++    const int  hi    = lane >> 4;
++    const int  nc    = k_dim / kKc;
++
++    const float * x_tile_base = src1 + static_cast<int64_t>(t0) * x_stride_row;
++    uint32_t x_off[kPf];
++    int      a_ofs[kPf];
++#pragma unroll
++    for (int p = 0; p < kPf; ++p) {
++        const int f  = tid + p * kThreads;
++        const int lr = f / (kKc / 8);
++        const int c8 = f % (kKc / 8);
++        x_off[p] = static_cast<uint32_t>(min(lr, count - 1) * x_stride_row + c8 * 8);
++        a_ofs[p] = lr * kStride + c8 * 8;
++    }
++
++    const int my_row = min(r0 + tid, n_cols_n - 1);
++    const block_q4_K * w_row = weights + static_cast<int64_t>(my_row) * w_stride_row;
++
++    u4v av_h[kPf];
++    auto load_a = [&](int c) {
++        const int cc = min(c, nc - 1);
++        const float * xb = x_tile_base + cc * kKc;
++#pragma unroll
++        for (int p = 0; p < kPf; ++p) {
++            const float4 f0 = *reinterpret_cast<const float4 *>(xb + x_off[p] + 0);
++            const float4 f1 = *reinterpret_cast<const float4 *>(xb + x_off[p] + 4);
++            v8h h;
++            h[0] = static_cast<_Float16>(apply_act_f32(f0.x, relu_clamp, inv_relu_clamp));
++            h[1] = static_cast<_Float16>(apply_act_f32(f0.y, relu_clamp, inv_relu_clamp));
++            h[2] = static_cast<_Float16>(apply_act_f32(f0.z, relu_clamp, inv_relu_clamp));
++            h[3] = static_cast<_Float16>(apply_act_f32(f0.w, relu_clamp, inv_relu_clamp));
++            h[4] = static_cast<_Float16>(apply_act_f32(f1.x, relu_clamp, inv_relu_clamp));
++            h[5] = static_cast<_Float16>(apply_act_f32(f1.y, relu_clamp, inv_relu_clamp));
++            h[6] = static_cast<_Float16>(apply_act_f32(f1.z, relu_clamp, inv_relu_clamp));
++            h[7] = static_cast<_Float16>(apply_act_f32(f1.w, relu_clamp, inv_relu_clamp));
++            av_h[p] = __builtin_bit_cast(u4v, h);
++        }
++    };
++    auto store_a = [&](int buf) {
++#pragma unroll
++        for (int p = 0; p < kPf; ++p) {
++            *reinterpret_cast<u4v *>(&lds[buf][a_ofs[p]]) = av_h[p];
++        }
++    };
++
++    v8f acc[TMW][2];
++#pragma unroll
++    for (int m = 0; m < TMW; ++m) {
++        acc[m][0] = v8f{ 0, 0, 0, 0, 0, 0, 0, 0 };
++        acc[m][1] = v8f{ 0, 0, 0, 0, 0, 0, 0, 0 };
++    }
++
++    auto process_sub32 = [&](int buf, int kk, uint4 q0, uint4 q1, int shift, _Float16 d_sc, _Float16 dmin_m) {
++        const v16h sv = { d_sc, d_sc, d_sc, d_sc, d_sc, d_sc, d_sc, d_sc,
++                          d_sc, d_sc, d_sc, d_sc, d_sc, d_sc, d_sc, d_sc };
++        const v16h mv = { dmin_m, dmin_m, dmin_m, dmin_m, dmin_m, dmin_m, dmin_m, dmin_m,
++                          dmin_m, dmin_m, dmin_m, dmin_m, dmin_m, dmin_m, dmin_m, dmin_m };
++#pragma unroll
++        for (int k16 = 0; k16 < 2; ++k16) {
++            uint4 q = (k16 == 0) ? q0 : q1;
++            const int kofs = ln * kStride + kk + 16 * k16;
++#pragma unroll
++            for (int m = 0; m < TMW; ++m) {
++                asm volatile("" : "+v"(acc[m][0]), "+v"(acc[m][1]));
++            }
++            asm volatile("" : "+v"(q.x), "+v"(q.y), "+v"(q.z), "+v"(q.w));
++            v16h own   = q4_u4_to_v16h(q, shift) * sv - mv;
++            v16h other = swap_halves_v16h(own);
++#pragma unroll
++            for (int m = 0; m < TMW; ++m) {
++                const v16h a = *reinterpret_cast<const v16h_a16 *>(&lds[buf][m * 16 * kStride + kofs]);
++                acc[m][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, own,   acc[m][0]);
++                acc[m][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, other, acc[m][1]);
++            }
++        }
++    };
++
++    // Software-pipelined prologue: preload chunk 0 activations AND super-block 0 header + pair 0 qs!
++    float d_sb = 0.0f, dmin_sb = 0.0f;
++    uint32_t sc_u[3] = { 0u, 0u, 0u };
++    {
++        const block_q4_K & b0 = w_row[0];
++        const float2 dm = __half22float2(b0.dm);
++        d_sb    = dm.x;
++        dmin_sb = dm.y;
++        const uint32_t * sp = reinterpret_cast<const uint32_t *>(b0.scales);
++        sc_u[0] = sp[0];
++        sc_u[1] = sp[1];
++        sc_u[2] = sp[2];
++    }
++    uint4 q0_cur = load_unaligned_u4(w_row[0].qs + 0);
++    uint4 q1_cur = load_unaligned_u4(w_row[0].qs + 16);
++
++    load_a(0);
++    store_a(0);
++    __syncthreads();
++
++#pragma unroll 1
++    for (int c = 0; c < nc; ++c) {
++        const int cur  = c & 1;
++        const int nxt  = cur ^ 1;
++        const int pair = c & 3;
++        const bool has_nxt = (c + 1 < nc);
++
++        if (has_nxt) {
++            load_a(c + 1);
++        }
++
++        // Unpack (sc0, m0) and (sc1, m1) for current pair
++        int sc0, m0, sc1, m1;
++        if (pair < 2) {
++            const int s_shift = pair * 16;
++            sc0 = static_cast<int>((sc_u[0] >> (s_shift + 0)) & 63u);
++            sc1 = static_cast<int>((sc_u[0] >> (s_shift + 8)) & 63u);
++            m0  = static_cast<int>((sc_u[1] >> (s_shift + 0)) & 63u);
++            m1  = static_cast<int>((sc_u[1] >> (s_shift + 8)) & 63u);
++        } else {
++            const int s_shift = (pair - 2) * 16;
++            sc0 = static_cast<int>(((sc_u[2] >> (s_shift + 0)) & 0xFu) | (((sc_u[0] >> (s_shift + 6)) & 3u) << 4));
++            sc1 = static_cast<int>(((sc_u[2] >> (s_shift + 8)) & 0xFu) | (((sc_u[0] >> (s_shift + 14)) & 3u) << 4));
++            m0  = static_cast<int>(((sc_u[2] >> (s_shift + 4)) & 0xFu) | (((sc_u[1] >> (s_shift + 6)) & 3u) << 4));
++            m1  = static_cast<int>(((sc_u[2] >> (s_shift + 12)) & 0xFu) | (((sc_u[1] >> (s_shift + 14)) & 3u) << 4));
++        }
++
++        // Low nibbles (first 32 K elements)
++        process_sub32(cur, 0, q0_cur, q1_cur, 0, static_cast<_Float16>(d_sb * sc0), static_cast<_Float16>(dmin_sb * m0));
++
++        // Issue next K64 pair's weight loads while high nibbles (second 32 K elements) compute!
++        uint4 q0_nxt = q0_cur, q1_nxt = q1_cur;
++        if (has_nxt) {
++            const int c_nxt    = c + 1;
++            const int sb_nxt   = c_nxt >> 2;
++            const int pair_nxt = c_nxt & 3;
++            const uint8_t * qp_nxt = w_row[sb_nxt].qs + pair_nxt * 32;
++            q0_nxt = load_unaligned_u4(qp_nxt + 0);
++            q1_nxt = load_unaligned_u4(qp_nxt + 16);
++        }
++
++        // High nibbles (second 32 K elements) — overlaps with q0_nxt / q1_nxt global loads!
++        process_sub32(cur, 32, q0_cur, q1_cur, 4, static_cast<_Float16>(d_sb * sc1), static_cast<_Float16>(dmin_sb * m1));
++
++        q0_cur = q0_nxt;
++        q1_cur = q1_nxt;
++        if (has_nxt) {
++            if (pair == 3) {
++                const block_q4_K & bn = w_row[(c + 1) >> 2];
++                const float2 dm = __half22float2(bn.dm);
++                d_sb    = dm.x;
++                dmin_sb = dm.y;
++                const uint32_t * sp = reinterpret_cast<const uint32_t *>(bn.scales);
++                sc_u[0] = sp[0];
++                sc_u[1] = sp[1];
++                sc_u[2] = sp[2];
++            }
++            store_a(nxt);
++        }
++        __syncthreads();
++    }
++
++#pragma unroll
++    for (int j = 0; j < 2; ++j) {
++        const int col = r0 + (tid ^ (16 * j));
++        if (col >= n_cols_n) {
++            continue;
++        }
++#pragma unroll
++        for (int m = 0; m < TMW; ++m) {
++            asm volatile("" : "+v"(acc[m][j]));
++#pragma unroll
++            for (int e = 0; e < 8; ++e) {
++                const int row = 16 * m + 2 * e + hi;
++                if (row < count) {
++                    dst[static_cast<int64_t>(t0 + row) * y_stride_row + col] = acc[m][j][e];
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(weights, src1, dst, n_rows_m, n_cols_n, k_dim, w_stride_row, x_stride_row, y_stride_row,
++                     panel, relu_clamp, inv_relu_clamp);
++    NO_DEVICE_CODE;
++#endif
++}
++
++static inline bool is_dense_prefill_wmma_disabled() {
++    static const bool disabled = []() {
++        const char * env = getenv("GGML_DISABLE_DENSE_PREFILL_WMMA");
++        return env != nullptr && atoi(env) != 0;
++    }();
++    return disabled;
++}
++
++static inline bool should_use_dense_prefill_wmma(
++        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst,
++        const ggml_cuda_mm_fusion_args_host * fusion, int cc) {
++#if !defined(GGML_USE_HIP)
++    GGML_UNUSED_VARS(src0, src1, ids, dst, fusion, cc);
++    return false;
++#else
++    if (is_dense_prefill_wmma_disabled() || !GGML_CUDA_CC_IS_RDNA3_5(cc)) {
++        return false;
++    }
++    if (ids != nullptr) {
++        return false;
++    }
++    if (fusion != nullptr && (fusion->gate != nullptr || fusion->x_scale != nullptr ||
++            fusion->gate_scale != nullptr || fusion->x_bias != nullptr || fusion->gate_bias != nullptr)) {
++        return false;
++    }
++    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
++            dst->ne[2] != 1 || dst->ne[3] != 1) {
++        return false;
++    }
++    // At M >= 3072 (-ub 4096), dense_prefill_q4_K_wmma beats mmq_q4k_wide by +5.9% (+104 tok/s);
++    // at M <= 2048 (-ub 2048), mmq_q4k_wide is +6.0% faster (+98 tok/s).
++    if (src1->ne[1] < 3072 || src0->ne[1] < 64) {
++        return false;
++    }
++    if (src0->type == GGML_TYPE_Q8_0) {
++        static const bool enable_q8_0 = []() {
++            const char * env = getenv("GGML_ENABLE_DENSE_PREFILL_Q8_0");
++            return env != nullptr && atoi(env) != 0;
++        }();
++        return enable_q8_0 && (src0->ne[0] % 64) == 0 && (src0->ne[0] >= 256);
++    }
++    if (src0->type == GGML_TYPE_Q4_K) {
++        return (src0->ne[0] % QK_K) == 0;
++    }
++    return false;
++#endif
++}
++
++static inline void launch_dense_prefill_wmma(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
++        const ggml_cuda_mm_fusion_args_host * fusion) {
++#if defined(GGML_USE_HIP)
++    const int n_rows_m = static_cast<int>(src1->ne[1]);
++    const int n_cols_n = static_cast<int>(src0->ne[1]);
++    const int k_dim    = static_cast<int>(src0->ne[0]);
++    const int64_t w_stride_row = src0->nb[1] / ggml_type_size(src0->type);
++    const int64_t x_stride_row = src1->nb[1] / sizeof(float);
++    const int64_t y_stride_row = dst->nb[1]  / sizeof(float);
++    const float relu_clamp     = (fusion && fusion->src1_relu_clamp_sqr > 0.0f) ? fusion->src1_relu_clamp_sqr : 0.0f;
++    const float inv_relu_clamp = (relu_clamp > 0.0f) ? (1.0f / relu_clamp) : 0.0f;
++
++    const bool use_tmw8 = (n_rows_m >= 256);
++    const int kBm = use_tmw8 ? 128 : 64;
++    const int kBn = 256;
++    const int n_tiles_m = (n_rows_m + kBm - 1) / kBm;
++    const int n_tiles_n = (n_cols_n + kBn - 1) / kBn;
++    const int panel = (static_cast<size_t>(n_rows_m) * k_dim * sizeof(float) <= (24ULL << 20))
++        ? n_tiles_m
++        : max(1, static_cast<int>((12ULL << 20) / (static_cast<size_t>(kBm) * k_dim * sizeof(float))));
++
++    const dim3 grid_dims(static_cast<unsigned int>(n_tiles_m * n_tiles_n), 1u, 1u);
++    const dim3 block_dims(256u, 1u, 1u);
++    const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, ctx.stream());
++
++    if (src0->type == GGML_TYPE_Q8_0) {
++        if (use_tmw8) {
++            ggml_cuda_kernel_launch(dense_prefill_q8_0_wmma_kernel<8, 8>, lp,
++                static_cast<const block_q8_0 *>(src0->data),
++                static_cast<const float *>(src1->data),
++                static_cast<float *>(dst->data),
++                n_rows_m, n_cols_n, k_dim, w_stride_row, x_stride_row, y_stride_row, panel,
++                relu_clamp, inv_relu_clamp);
++        } else {
++            ggml_cuda_kernel_launch(dense_prefill_q8_0_wmma_kernel<4, 8>, lp,
++                static_cast<const block_q8_0 *>(src0->data),
++                static_cast<const float *>(src1->data),
++                static_cast<float *>(dst->data),
++                n_rows_m, n_cols_n, k_dim, w_stride_row, x_stride_row, y_stride_row, panel,
++                relu_clamp, inv_relu_clamp);
++        }
++    } else {
++        if (use_tmw8) {
++            ggml_cuda_kernel_launch(dense_prefill_q4_K_wmma_kernel<8, 8>, lp,
++                static_cast<const block_q4_K *>(src0->data),
++                static_cast<const float *>(src1->data),
++                static_cast<float *>(dst->data),
++                n_rows_m, n_cols_n, k_dim, w_stride_row, x_stride_row, y_stride_row, panel,
++                relu_clamp, inv_relu_clamp);
++        } else {
++            ggml_cuda_kernel_launch(dense_prefill_q4_K_wmma_kernel<4, 8>, lp,
++                static_cast<const block_q4_K *>(src0->data),
++                static_cast<const float *>(src1->data),
++                static_cast<float *>(dst->data),
++                n_rows_m, n_cols_n, k_dim, w_stride_row, x_stride_row, y_stride_row, panel,
++                relu_clamp, inv_relu_clamp);
++        }
++    }
++#else
++    GGML_UNUSED_VARS(ctx, src0, src1, dst, fusion);
++#endif
++}
++
++} // namespace nemochonk_dense_prefill
+diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_moe.cu
+index 141bb1656..a1d5fb174 100644
+--- a/ggml/src/ggml-cuda/nemochonk_moe.cu
++++ b/ggml/src/ggml-cuda/nemochonk_moe.cu
+@@ -247,6 +247,7 @@ static __global__ void nemochonk_moe_up_act_q8_kernel(
+ // Coalesced W1 (MXFP4) x latent (Q8_1) + fused clamped_relu2 epilogue for M = 1 decode on RDNA 3.5.
+ // Uses vdr=2 (2 threads/block_mxfp4, 16 blocks/iter), gfx1151_load_once non-temporal weight loads,
+ // and writes FP32 h_act directly for ReLU^2-sparse W2 (eliminating clamped_relu2_f32 and quantize_q8_1!).
++template <bool W1Repacked = false>
+ __launch_bounds__(128, 4)
+ static __global__ void nemochonk_moe_w1_act_m1_kernel(
+         const block_mxfp4 * __restrict__ vx,
+@@ -278,24 +279,39 @@ static __global__ void nemochonk_moe_w1_act_m1_kernel(
+ 
+     const block_mxfp4 * __restrict__ x_row =
+         vx + static_cast<int64_t>(expert_id) * stride_exp_x + static_cast<int64_t>(row) * stride_row_x;
++    const uint8_t * __restrict__ w1_exp =
++        reinterpret_cast<const uint8_t *>(vx) + static_cast<int64_t>(expert_id) * nemochonk_w1_layout::W1_EXP_BYTES;
+ 
+     const int kbx0 = lane >> 1;      // 0..15
+     const int iqs  = (lane & 1) * 2; // 0 or 2
+ 
+     float sumf = 0.0f;
+     for (int ib = kbx0; ib < n_blocks; ib += 16) {
+-        const block_mxfp4 * bq4 = x_row + ib;
+-        const block_q8_1  * bq8 = vy + ib;
++        const block_q8_1 * bq8 = vy + ib;
+         const int * q8 = reinterpret_cast<const int *>(bq8->qs) + iqs;
+-        const int aux0 = gfx1151_get_int_b1_nt(bq4->qs, iqs + 0);
+-        const int aux1 = gfx1151_get_int_b1_nt(bq4->qs, iqs + 1);
++        int aux0, aux1;
++        uint8_t e_byte;
++        if constexpr (W1Repacked) {
++            const int c  = ib >> 2;
++            const int jb = ib & 3;
++            const int * qs = reinterpret_cast<const int *>(
++                w1_exp + ((static_cast<int64_t>(c) * nemochonk_w1_layout::W1_N + row) * 4 + jb) * 16);
++            aux0   = gfx1151_load_once(qs + iqs + 0);
++            aux1   = gfx1151_load_once(qs + iqs + 1);
++            e_byte = w1_exp[nemochonk_w1_layout::W1_QS_BYTES + (static_cast<int64_t>(c) * nemochonk_w1_layout::W1_N + row) * 4 + jb];
++        } else {
++            const block_mxfp4 * bq4 = x_row + ib;
++            aux0   = gfx1151_get_int_b1_nt(bq4->qs, iqs + 0);
++            aux1   = gfx1151_get_int_b1_nt(bq4->qs, iqs + 1);
++            e_byte = bq4->e;
++        }
+         const int2 v0 = get_int_from_table_16_mxfp4_rdna35(static_cast<uint32_t>(aux0));
+         const int2 v1 = get_int_from_table_16_mxfp4_rdna35(static_cast<uint32_t>(aux1));
+         int sumi = ggml_cuda_dp4a(v0.x, q8[0], 0);
+         sumi     = ggml_cuda_dp4a(v0.y, q8[4], sumi);
+         sumi     = ggml_cuda_dp4a(v1.x, q8[1], sumi);
+         sumi     = ggml_cuda_dp4a(v1.y, q8[5], sumi);
+-        const float d = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f * __low2float(bq8->ds);
++        const float d = ggml_cuda_e8m0_to_fp32(e_byte) * 0.5f * __low2float(bq8->ds);
+         sumf += d * static_cast<float>(sumi);
+     }
+     sumf = nemochonk_warp_reduce_sum_w32(sumf);
+@@ -313,7 +329,7 @@ static __global__ void nemochonk_moe_w1_act_m1_kernel(
+ // Uses coalesced vdr=2 (2 threads per block_mxfp4, 16 blocks per wave32 iteration) + v_perm_b32 LUT + sdot4.
+ // Loads & decodes each active expert's MXFP4 weights ONCE and reuses them across all 1..4 grouped tokens in the tile.
+ // When fuse_clamped_relu2 == true, applies sqr(relu(limit * tanh(x / limit))) in the epilogue.
+-template <bool fuse_clamped_relu2 = false>
++template <bool fuse_clamped_relu2 = false, bool W1Repacked = false>
+ __launch_bounds__(128, 4)
+ static __global__ void nemochonk_moe_grouped_mxfp4_q8_1_kernel(
+         const block_mxfp4               * __restrict__ vx,
+@@ -348,11 +364,30 @@ static __global__ void nemochonk_moe_grouped_mxfp4_q8_1_kernel(
+ 
+     const block_mxfp4 * __restrict__ x_row =
+         vx + static_cast<int64_t>(spec.expert) * stride_exp_x + static_cast<int64_t>(row) * stride_row_x;
++    const uint8_t * __restrict__ w1_exp =
++        reinterpret_cast<const uint8_t *>(vx) + static_cast<int64_t>(spec.expert) * nemochonk_w1_layout::W1_EXP_BYTES;
+ 
+     // Coalesced vdr=2, qi=4: 2 threads per block_mxfp4, 16 blocks per wave32 iteration.
+     const int kbx0 = lane >> 1;      // 0..15
+     const int iqs  = (lane & 1) * 2; // 0 or 2
+ 
++    auto load_w1_blk = [&](int ib, int & aux0, int & aux1, uint8_t & e_byte) {
++        if constexpr (W1Repacked) {
++            const int c  = ib >> 2;
++            const int jb = ib & 3;
++            const int * qs = reinterpret_cast<const int *>(
++                w1_exp + ((static_cast<int64_t>(c) * nemochonk_w1_layout::W1_N + row) * 4 + jb) * 16);
++            aux0   = gfx1151_load_once(qs + iqs + 0);
++            aux1   = gfx1151_load_once(qs + iqs + 1);
++            e_byte = w1_exp[nemochonk_w1_layout::W1_QS_BYTES + (static_cast<int64_t>(c) * nemochonk_w1_layout::W1_N + row) * 4 + jb];
++        } else {
++            const block_mxfp4 * bq4 = x_row + ib;
++            aux0   = gfx1151_get_int_b1_nt(bq4->qs, iqs + 0);
++            aux1   = gfx1151_get_int_b1_nt(bq4->qs, iqs + 1);
++            e_byte = bq4->e;
++        }
++    };
++
+     auto apply_act = [&](float v) -> float {
+         if constexpr (fuse_clamped_relu2) {
+             const float y = v > 0.0f ? (relu_clamp * tanhf(v * inv_relu_clamp)) : 0.0f;
+@@ -367,18 +402,18 @@ static __global__ void nemochonk_moe_grouped_mxfp4_q8_1_kernel(
+             vy + static_cast<int64_t>(ids_src1[spec.col_low]) * stride_row_y;
+         float sumf = 0.0f;
+         for (int ib = kbx0; ib < n_blocks; ib += 16) {
+-            const block_mxfp4 * bq4 = x_row + ib;
+-            const block_q8_1  * bq8 = y0 + ib;
++            const block_q8_1 * bq8 = y0 + ib;
+             const int * q8 = reinterpret_cast<const int *>(bq8->qs) + iqs;
+-            const int aux0 = gfx1151_get_int_b1_nt(bq4->qs, iqs + 0);
+-            const int aux1 = gfx1151_get_int_b1_nt(bq4->qs, iqs + 1);
++            int aux0, aux1;
++            uint8_t e_byte;
++            load_w1_blk(ib, aux0, aux1, e_byte);
+             const int2 v0 = get_int_from_table_16_mxfp4_rdna35(static_cast<uint32_t>(aux0));
+             const int2 v1 = get_int_from_table_16_mxfp4_rdna35(static_cast<uint32_t>(aux1));
+             int sumi = ggml_cuda_dp4a(v0.x, q8[0], 0);
+             sumi     = ggml_cuda_dp4a(v0.y, q8[4], sumi);
+             sumi     = ggml_cuda_dp4a(v1.x, q8[1], sumi);
+             sumi     = ggml_cuda_dp4a(v1.y, q8[5], sumi);
+-            const float d = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f * __low2float(bq8->ds);
++            const float d = ggml_cuda_e8m0_to_fp32(e_byte) * 0.5f * __low2float(bq8->ds);
+             sumf += d * static_cast<float>(sumi);
+         }
+         sumf = nemochonk_warp_reduce_sum_w32(sumf);
+@@ -401,12 +436,12 @@ static __global__ void nemochonk_moe_grouped_mxfp4_q8_1_kernel(
+ 
+     float sumf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+     for (int ib = kbx0; ib < n_blocks; ib += 16) {
+-        const block_mxfp4 * bq4 = x_row + ib;
+-        const int aux0 = gfx1151_get_int_b1_nt(bq4->qs, iqs + 0);
+-        const int aux1 = gfx1151_get_int_b1_nt(bq4->qs, iqs + 1);
++        int aux0, aux1;
++        uint8_t e_byte;
++        load_w1_blk(ib, aux0, aux1, e_byte);
+         const int2 v0 = get_int_from_table_16_mxfp4_rdna35(static_cast<uint32_t>(aux0));
+         const int2 v1 = get_int_from_table_16_mxfp4_rdna35(static_cast<uint32_t>(aux1));
+-        const float e_scale = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f;
++        const float e_scale = ggml_cuda_e8m0_to_fp32(e_byte) * 0.5f;
+ 
+ #pragma unroll
+         for (int c = 0; c < 4; ++c) {
+@@ -1088,6 +1123,7 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
+     // Kernel 2: ReLU^2-sparse pair-plane W2 skipping ~85-91% zero DRAM reads!
+     if (n_ff_inter == nemochonk_w2_layout::W2_K && n_out == nemochonk_w2_layout::W2_N &&
+             nemochonk_w2_layout::ensure_w2_repacked_inplace(ctx, down_exps)) {
++        const bool w1_repacked = nemochonk_w1_layout::is_w1_repacked(up_exps);
+         ggml_cuda_pool_alloc<float> h_act(ctx.pool(), static_cast<size_t>(n_tokens) * n_expert_used * n_ff_inter);
+         const float inv_relu_clamp = 1.0f / relu_clamp;
+ 
+@@ -1096,14 +1132,25 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
+                 const dim3 grid_w1(static_cast<unsigned int>((n_ff_inter + 3) / 4), static_cast<unsigned int>(n_expert_used), 1u);
+                 const dim3 block_w1(32u, 4u, 1u);
+                 const ggml_cuda_kernel_launch_params lp_w1(grid_w1, block_w1, 0, stream);
+-                ggml_cuda_kernel_launch(
+-                    nemochonk_moe_w1_act_m1_kernel, lp_w1,
+-                    static_cast<const block_mxfp4 *>(up_exps->data),
+-                    static_cast<const block_q8_1 *>(latent_q8_1_d),
+-                    static_cast<const int32_t *>(ids->data),
+-                    h_act.get(),
+-                    n_blocks_in, n_ff_inter, up_stride_row, up_stride_exp,
+-                    relu_clamp, inv_relu_clamp);
++                if (w1_repacked) {
++                    ggml_cuda_kernel_launch(
++                        nemochonk_moe_w1_act_m1_kernel<true>, lp_w1,
++                        static_cast<const block_mxfp4 *>(up_exps->data),
++                        static_cast<const block_q8_1 *>(latent_q8_1_d),
++                        static_cast<const int32_t *>(ids->data),
++                        h_act.get(),
++                        n_blocks_in, n_ff_inter, up_stride_row, up_stride_exp,
++                        relu_clamp, inv_relu_clamp);
++                } else {
++                    ggml_cuda_kernel_launch(
++                        nemochonk_moe_w1_act_m1_kernel<false>, lp_w1,
++                        static_cast<const block_mxfp4 *>(up_exps->data),
++                        static_cast<const block_q8_1 *>(latent_q8_1_d),
++                        static_cast<const int32_t *>(ids->data),
++                        h_act.get(),
++                        n_blocks_in, n_ff_inter, up_stride_row, up_stride_exp,
++                        relu_clamp, inv_relu_clamp);
++                }
+             }
+             {
+                 const dim3 grid_w2(nemochonk_w2_layout::W2_N / 128u, static_cast<unsigned int>(n_expert_used), 1u);
+@@ -1139,18 +1186,33 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
+             const dim3 grid_w1(static_cast<unsigned int>((n_ff_inter + 3) / 4), static_cast<unsigned int>(ntj), 1u);
+             const dim3 block_w1(32u, 4u, 1u);
+             const ggml_cuda_kernel_launch_params lp_w1(grid_w1, block_w1, 0, stream);
+-            ggml_cuda_kernel_launch(
+-                nemochonk_moe_grouped_mxfp4_q8_1_kernel<true>, lp_w1,
+-                static_cast<const block_mxfp4 *>(up_exps->data),
+-                static_cast<const block_q8_1 *>(latent_q8_1_d),
+-                ids_src1_w1.get(),
+-                ids_dst.get(),
+-                tile_spec.get(),
+-                h_act.get(),
+-                n_blocks_in, n_ff_inter, n_expert_used,
+-                up_stride_row, up_stride_exp, y_stride_tok,
+-                static_cast<int64_t>(n_ff_inter), static_cast<int64_t>(n_expert_used) * n_ff_inter,
+-                relu_clamp, inv_relu_clamp);
++            if (w1_repacked) {
++                ggml_cuda_kernel_launch(
++                    nemochonk_moe_grouped_mxfp4_q8_1_kernel<true, true>, lp_w1,
++                    static_cast<const block_mxfp4 *>(up_exps->data),
++                    static_cast<const block_q8_1 *>(latent_q8_1_d),
++                    ids_src1_w1.get(),
++                    ids_dst.get(),
++                    tile_spec.get(),
++                    h_act.get(),
++                    n_blocks_in, n_ff_inter, n_expert_used,
++                    up_stride_row, up_stride_exp, y_stride_tok,
++                    static_cast<int64_t>(n_ff_inter), static_cast<int64_t>(n_expert_used) * n_ff_inter,
++                    relu_clamp, inv_relu_clamp);
++            } else {
++                ggml_cuda_kernel_launch(
++                    nemochonk_moe_grouped_mxfp4_q8_1_kernel<true, false>, lp_w1,
++                    static_cast<const block_mxfp4 *>(up_exps->data),
++                    static_cast<const block_q8_1 *>(latent_q8_1_d),
++                    ids_src1_w1.get(),
++                    ids_dst.get(),
++                    tile_spec.get(),
++                    h_act.get(),
++                    n_blocks_in, n_ff_inter, n_expert_used,
++                    up_stride_row, up_stride_exp, y_stride_tok,
++                    static_cast<int64_t>(n_ff_inter), static_cast<int64_t>(n_expert_used) * n_ff_inter,
++                    relu_clamp, inv_relu_clamp);
++            }
+         }
+         {
+             // h_act is laid out as [n_ff_inter, n_expert_used, n_tokens], so ids_dst[col] == tok*n_expert_used + slot indexes h_act directly!
+@@ -1234,9 +1296,10 @@ bool ggml_cuda_should_use_nemochonk_moe_grouped_mxfp4(
+         return false;
+     }
+     // Target small-M_expert regime: M = 2..16 on MoE with >= 64 experts (MTP-2/3 verify & -np 4..16 AR).
+-    // At M >= 17, WMMA mul_mat_q<MXFP4> is faster for dense W1.
++    // When W1 is repacked in-place to 16B-aligned chunk-major, also handle M = 1 unfused safely.
+     const int64_t n_tokens = dst->ne[2];
+-    if (n_tokens < 2 || n_tokens > 16 || src0->ne[2] < 64) {
++    const int64_t min_tokens = nemochonk_w1_layout::is_w1_repacked(src0) ? 1 : 2;
++    if (n_tokens < min_tokens || n_tokens > 16 || src0->ne[2] < 64) {
+         return false;
+     }
+     if (src0->ne[0] % QK_MXFP4 != 0 || src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1) {
+@@ -1302,17 +1365,31 @@ void ggml_cuda_nemochonk_moe_grouped_mxfp4(
+     const dim3 grid_dims(static_cast<unsigned int>((nrows_x + 3) / 4), static_cast<unsigned int>(ntj), 1u);
+     const dim3 block_dims(32u, 4u, 1u);
+     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, stream);
+-    ggml_cuda_kernel_launch(
+-        nemochonk_moe_grouped_mxfp4_q8_1_kernel<false>, launch_params,
+-        static_cast<const block_mxfp4 *>(src0->data),
+-        src1_q8_1.get(),
+-        ids_src1.get(),
+-        ids_dst.get(),
+-        tile_spec.get(),
+-        static_cast<float *>(dst->data),
+-        n_blocks, nrows_x, static_cast<int>(n_expert_used),
+-        stride_row_x, stride_exp_x, stride_row_y, stride_slot_dst, stride_tok_dst,
+-        0.0f, 0.0f);
++    if (nemochonk_w1_layout::is_w1_repacked(src0)) {
++        ggml_cuda_kernel_launch(
++            nemochonk_moe_grouped_mxfp4_q8_1_kernel<false, true>, launch_params,
++            static_cast<const block_mxfp4 *>(src0->data),
++            src1_q8_1.get(),
++            ids_src1.get(),
++            ids_dst.get(),
++            tile_spec.get(),
++            static_cast<float *>(dst->data),
++            n_blocks, nrows_x, static_cast<int>(n_expert_used),
++            stride_row_x, stride_exp_x, stride_row_y, stride_slot_dst, stride_tok_dst,
++            0.0f, 0.0f);
++    } else {
++        ggml_cuda_kernel_launch(
++            nemochonk_moe_grouped_mxfp4_q8_1_kernel<false, false>, launch_params,
++            static_cast<const block_mxfp4 *>(src0->data),
++            src1_q8_1.get(),
++            ids_src1.get(),
++            ids_dst.get(),
++            tile_spec.get(),
++            static_cast<float *>(dst->data),
++            n_blocks, nrows_x, static_cast<int>(n_expert_used),
++            stride_row_x, stride_exp_x, stride_row_y, stride_slot_dst, stride_tok_dst,
++            0.0f, 0.0f);
++    }
+ }
+ 
+ bool ggml_cuda_should_use_nemochonk_moe_w2_sparse_pairs(
+diff --git a/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu b/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu
+index c47aa3c79..e0742b74b 100644
+--- a/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu
++++ b/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu
+@@ -1,4 +1,5 @@
+ #include "nemochonk_moe_prefill_wmma.cuh"
++#include "nemochonk_mxfp4_layout.cuh"
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "common-launch.cuh"
+@@ -13,21 +14,20 @@
+ namespace nemochonk_moe_prefill {
+ 
+ static constexpr int kWave       = 32;
+-static constexpr int kNW         = 8;          // 8 waves = 256 threads/WG -> BN = 256 output cols/unit
++static constexpr int kNW         = 8;          // 8 waves = 256 threads/WG -> BN = 256 output rows/unit
+ static constexpr int kThreads    = kNW * kWave;
+-static constexpr int kBN         = kThreads;   // 256 output columns per work unit
+-static constexpr int kKC         = 64;         // 2 MXFP4 blocks per K-stage
+-static constexpr int kLdsStride  = kKC + 8;    // 72 F16s/row (bank-conflict-free)
++static constexpr int kBN         = kThreads;   // 256 output rows per work unit
++static constexpr int kKC         = 128;        // 4 MXFP4 blocks per K-stage
++static constexpr int kCb         = kKC / 32;   // 4 blocks/chunk
++static constexpr int kLdsStride  = kKC + 8;    // 136 F16s/row (bank-conflict-free)
+ static constexpr int kMaxExperts = 1024;
+ static constexpr int kFoldBias   = 119;
+ static constexpr int kFoldMinE   = 105;
+ static constexpr int kFoldMaxE   = 131;
+-static constexpr float kFoldUnscale = 1.0f / 512.0f; // 2^(119 - 128)
+ 
+ using v16h     = _Float16 __attribute__((ext_vector_type(16)));
+ using v16h_a16 = _Float16 __attribute__((ext_vector_type(16), aligned(16)));
+ using v4h      = _Float16 __attribute__((ext_vector_type(4)));
+-using v2h      = _Float16 __attribute__((ext_vector_type(2)));
+ using v8f      = float    __attribute__((ext_vector_type(8)));
+ using v8u      = unsigned int __attribute__((ext_vector_type(8)));
+ 
+@@ -67,23 +67,70 @@ static __device__ __forceinline__ v16h swap_halves_v16h(v16h v) {
+     return __builtin_bit_cast(v16h, u);
+ }
+ 
+-static __device__ __forceinline__ v8f wmma_f16(v16h a, v16h b, v8f c) {
+-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
++template <int Mask>
++static __device__ __forceinline__ unsigned int xmask_u32(unsigned int v) {
++    constexpr uint64_t kLanes = [] {
++        uint64_t sel = 0;
++        for (int i = 0; i < 16; ++i) {
++            sel |= static_cast<uint64_t>(i ^ Mask) << (4 * i);
++        }
++        return sel;
++    }();
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wuninitialized"
++    int old;
++    return static_cast<unsigned int>(__builtin_amdgcn_permlane16(
++        old, static_cast<int>(v),
++        static_cast<int>(kLanes & 0xFFFFFFFFu),
++        static_cast<int>(kLanes >> 32), false, false));
++#pragma clang diagnostic pop
+ }
+ 
+-static __device__ __forceinline__ v8f wmma_f16_zero(v16h a, v16h b) {
+-    v8f d;
+-    asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, 0" : "=&v"(d) : "v"(a), "v"(b));
+-    return d;
++struct Transpose4Sel {
++    unsigned int send2, lo2, hi2, send1, lo1, hi1;
++};
++
++static __device__ __forceinline__ Transpose4Sel make_transpose4_sel(int lane) {
++    const bool h2 = (lane & 2) != 0;
++    const bool h1 = (lane & 1) != 0;
++    return Transpose4Sel{
++        h2 ? 0x05040100u : 0x07060302u,
++        h2 ? 0x07060100u : 0x01000504u,
++        h2 ? 0x07060302u : 0x03020504u,
++        h1 ? 0x06040200u : 0x07050301u,
++        h1 ? 0x07010500u : 0x01060004u,
++        h1 ? 0x07030502u : 0x03060204u
++    };
+ }
+ 
+-static __device__ __forceinline__ float e8m0_to_fp32_half(uint32_t e) {
+-    const uint32_t bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23);
+-    return __uint_as_float(bits);
++// 4x4 byte transpose across each 4-lane quad for W2 pair-plane coalesced loads (0 LDS!).
++static __device__ __forceinline__ uint4 transpose4_bytes(uint4 v, const Transpose4Sel & t) {
++    unsigned int d0 = v.x, d1 = v.y, d2 = v.z, d3 = v.w;
++    {
++        const unsigned int r0 = xmask_u32<2>(__builtin_amdgcn_perm(d1, d0, t.send2));
++        const unsigned int r1 = xmask_u32<2>(__builtin_amdgcn_perm(d3, d2, t.send2));
++        d0 = __builtin_amdgcn_perm(d0, r0, t.lo2);
++        d1 = __builtin_amdgcn_perm(d1, r0, t.hi2);
++        d2 = __builtin_amdgcn_perm(d2, r1, t.lo2);
++        d3 = __builtin_amdgcn_perm(d3, r1, t.hi2);
++    }
++    {
++        const unsigned int r0 = xmask_u32<1>(__builtin_amdgcn_perm(d1, d0, t.send1));
++        const unsigned int r1 = xmask_u32<1>(__builtin_amdgcn_perm(d3, d2, t.send1));
++        d0 = __builtin_amdgcn_perm(d0, r0, t.lo1);
++        d1 = __builtin_amdgcn_perm(d1, r0, t.hi1);
++        d2 = __builtin_amdgcn_perm(d2, r1, t.lo1);
++        d3 = __builtin_amdgcn_perm(d3, r1, t.hi1);
++    }
++    return make_uint4(d0, d1, d2, d3);
++}
++
++static __device__ __forceinline__ v8f wmma_f16(v16h a, v16h b, v8f c) {
++    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+ }
+ 
+-// 16 MXFP4 nibbles (low or high nibbles of 16 bytes) -> F16 values via 8-entry byte-table lookup.
+-// Zero always decodes to +0.0 (handles raw GGUF -0 nibble 0x8).
++// 16 MXFP4 nibbles -> F16 values via 8-entry byte-table lookup.
++template <bool RawZeros>
+ static __device__ __forceinline__ v16h fp4_lookup(uint4 q, int shift, uint2 t) {
+     const unsigned int w[4] = { q.x, q.y, q.z, q.w };
+     v8u r;
+@@ -91,7 +138,9 @@ static __device__ __forceinline__ v16h fp4_lookup(uint4 q, int shift, uint2 t) {
+     for (int i = 0; i < 4; ++i) {
+         const unsigned int mag = __builtin_amdgcn_perm(t.y, t.x, (w[i] >> shift) & 0x07070707u);
+         unsigned int sgn = (shift == 0) ? (w[i] << 4) : w[i];
+-        sgn &= mag + 0x7F7F7F7Fu;
++        if constexpr (RawZeros) {
++            sgn &= mag + 0x7F7F7F7Fu;
++        }
+         const unsigned int m = mag | (sgn & 0x80808080u);
+         r[2 * i + 0] = __builtin_amdgcn_perm(0u, m, 0x010C000Cu);
+         r[2 * i + 1] = __builtin_amdgcn_perm(0u, m, 0x030C020Cu);
+@@ -99,45 +148,60 @@ static __device__ __forceinline__ v16h fp4_lookup(uint4 q, int shift, uint2 t) {
+     return __builtin_bit_cast(v16h, r);
+ }
+ 
+-static __device__ __forceinline__ uint2 fold_tables(uint32_t e) {
+-    const int d = min(max(static_cast<int>(e) - kFoldBias, kFoldMinE - kFoldBias),
++static __device__ __forceinline__ int fold_row_bias(uint32_t e0, uint32_t e1) {
++    if (e0 == 0u && e1 == 0u) {
++        return kFoldBias;
++    }
++    if (e0 == 0u) {
++        e0 = e1;
++    } else if (e1 == 0u) {
++        e1 = e0;
++    }
++    const int b = static_cast<int>((e0 + e1) >> 1) + 1;
++    return min(max(b, 16), 240);
++}
++
++static __device__ __forceinline__ float fold_unscale(int fb) {
++    return __uint_as_float(static_cast<uint32_t>(fb - 1) << 23);
++}
++
++static __device__ __forceinline__ uint2 fold_tables_bias(uint32_t e, int fb) {
++    const int d = min(max(static_cast<int>(e) - fb, kFoldMinE - kFoldBias),
+                       kFoldMaxE - kFoldBias);
+     const unsigned int d4 = static_cast<unsigned int>(d * 4);
+     return make_uint2(0x42403C00u + d4 * 0x01010100u,
+                       0x4A484644u + d4 * 0x01010101u);
+ }
+ 
+-struct __attribute__((aligned(4))) u4_a4 {
+-    uint32_t x, y, z, w;
+-};
+-
+-static __device__ __forceinline__ void load_mxfp4_block(
+-        const uint8_t * __restrict__ bp,
+-        uint4 & q_out,
+-        uint32_t & e_out) {
+-    const uintptr_t addr = reinterpret_cast<uintptr_t>(bp);
+-    const uint32_t  mis  = static_cast<uint32_t>(addr & 3u);
+-    const uint32_t * p32 = reinterpret_cast<const uint32_t *>(addr & ~uintptr_t(3u));
+-    const u4_a4 w03 = *reinterpret_cast<const u4_a4 *>(p32);
+-    const uint32_t w4 = p32[4];
+-    e_out = (w03.x >> (mis * 8u)) & 0xffu;
+-    if (mis == 3u) {
+-        q_out = make_uint4(w03.y, w03.z, w03.w, w4);
+-    } else {
+-        const uint32_t sh = mis + 1u;
+-        q_out.x = __builtin_amdgcn_alignbyte(w03.y, w03.x, sh);
+-        q_out.y = __builtin_amdgcn_alignbyte(w03.z, w03.y, sh);
+-        q_out.z = __builtin_amdgcn_alignbyte(w03.w, w03.z, sh);
+-        q_out.w = __builtin_amdgcn_alignbyte(w4,    w03.w, sh);
++// Wave-uniform global base pointer in SGPRs + 32-bit VGPR offset (avoids 64-bit VALU address math).
++struct UniformBase {
++    using Global = const __attribute__((address_space(1))) uint8_t;
++    Global * p;
++
++    __device__ __forceinline__ explicit UniformBase(const void * ptr)
++        : p((Global *) ptr) {
++        uint2 v = __builtin_bit_cast(uint2, p);
++        v.x = __builtin_amdgcn_readfirstlane(v.x);
++        v.y = __builtin_amdgcn_readfirstlane(v.y);
++        p   = __builtin_bit_cast(Global *, v);
+     }
+-}
++    __device__ __forceinline__ UniformBase at(size_t bytes) const {
++        UniformBase b = *this;
++        b.p += bytes;
++        return b;
++    }
++    template <typename T>
++    __device__ __forceinline__ T load(unsigned int & offset) const {
++        asm("" : "+v"(offset));
++        return *(const __attribute__((address_space(1))) T *)(p + offset);
++    }
++};
+ #endif // defined(RDNA3_5)
+ 
+ // ============================================================================
+-// Route-grouping kernels (single pass shared across up_exps and down_exps)
++// Route-grouping kernels (single pass shared across W1 and W2)
+ // ============================================================================
+ 
+-// Pass 1: count active token-slots per expert.
+ __global__ void __launch_bounds__(256)
+ mxfp4_group_count_kernel(
+         const int32_t * __restrict__ ids,
+@@ -147,38 +211,40 @@ mxfp4_group_count_kernel(
+         const int32_t n_expert_used,
+         const int32_t n_tokens,
+         const int64_t ids_s1) {
+-    const int tid = (int) (blockIdx.x * blockDim.x + threadIdx.x);
++    const int tid   = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+     const int total = n_tokens * n_expert_used;
+-    for (int i = tid; i < n_experts; i += (int) (gridDim.x * blockDim.x)) {
++    for (int i = tid; i < n_experts; i += static_cast<int>(gridDim.x * blockDim.x)) {
+         cursor[i] = 0;
+     }
+-    for (int idx = tid; idx < total; idx += (int) (gridDim.x * blockDim.x)) {
++    for (int idx = tid; idx < total; idx += static_cast<int>(gridDim.x * blockDim.x)) {
+         const int tok  = idx / n_expert_used;
+         const int slot = idx - tok * n_expert_used;
+-        const int32_t e = ids[(int64_t) tok * ids_s1 + slot];
++        const int32_t e = ids[static_cast<int64_t>(tok) * ids_s1 + slot];
+         if (e >= 0 && e < n_experts) {
+             atomicAdd(&counts[e], 1);
+         }
+     }
+ }
+ 
+-// Pass 2 (1 WG of 256 threads): prefix sum counts -> offsets, build adaptive tile lists
+-// for 2 zero-spill classes: cls 0 -> TM=32 (NA=2), cls 1 -> TM=64 (NA=4).
+-// Empty experts (count == 0) are skipped completely.
++// 3 zero-spill double-buffered K128 tile classes:
++//   cls 0 -> TM=16 (NA=1,  8.7 KB LDS, 6 WG/WGP)
++//   cls 1 -> TM=32 (NA=2, 17.4 KB LDS, 3 WG/WGP)
++//   cls 2 -> TM=48 (NA=3, 26.1 KB LDS, 2 WG/WGP)
+ __global__ void __launch_bounds__(256)
+ mxfp4_group_scan_tiles_kernel(
+         const int32_t * __restrict__ counts,
+         int32_t       * __restrict__ offsets,
+         int4          * __restrict__ tiles_cls0,
+         int4          * __restrict__ tiles_cls1,
+-        int32_t       * __restrict__ n_tiles, // [2]
+-        int32_t       * __restrict__ claims,  // [4]: {claim, done} x 2 classes
++        int4          * __restrict__ tiles_cls2,
++        int32_t       * __restrict__ n_tiles, // [3]
++        int32_t       * __restrict__ claims,  // [6]
+         const int32_t n_experts) {
+     if (threadIdx.x != 0) {
+         return;
+     }
+     int32_t off = 0;
+-    int32_t nt0 = 0, nt1 = 0;
++    int32_t nt0 = 0, nt1 = 0, nt2 = 0;
+     for (int32_t e = 0; e < n_experts; ++e) {
+         const int32_t c = counts[e];
+         offsets[e] = off;
+@@ -186,13 +252,17 @@ mxfp4_group_scan_tiles_kernel(
+             int32_t rem = c;
+             int32_t cur = off;
+             while (rem > 0) {
+-                if (rem <= 32) {
++                if (rem <= 16) {
+                     tiles_cls0[nt0++] = make_int4(e, cur, rem, 0);
+                     cur += rem;
+                     rem = 0;
++                } else if (rem <= 32) {
++                    tiles_cls1[nt1++] = make_int4(e, cur, rem, 1);
++                    cur += rem;
++                    rem = 0;
+                 } else {
+-                    const int32_t take = min(rem, 64);
+-                    tiles_cls1[nt1++] = make_int4(e, cur, take, 1);
++                    const int32_t take = min(rem, 48);
++                    tiles_cls2[nt2++] = make_int4(e, cur, take, 2);
+                     cur += take;
+                     rem -= take;
+                 }
+@@ -202,13 +272,12 @@ mxfp4_group_scan_tiles_kernel(
+     }
+     n_tiles[0] = nt0;
+     n_tiles[1] = nt1;
+-    for (int i = 0; i < 4; ++i) {
++    n_tiles[2] = nt2;
++    for (int i = 0; i < 6; ++i) {
+         claims[i] = 0;
+     }
+ }
+ 
+-// Pass 3: scatter (tok * n_expert_used + slot) into bucket[offsets[e] + cursor[e]++].
+-// Also zeroes dst rows for skipped slots (e < 0) if dst_for_zero != nullptr.
+ __global__ void __launch_bounds__(256)
+ mxfp4_group_scatter_kernel(
+         const int32_t * __restrict__ ids,
+@@ -223,17 +292,17 @@ mxfp4_group_scatter_kernel(
+         const int32_t dst_N,
+         const int64_t dst_s1,
+         const int64_t dst_s2) {
+-    const int tid   = (int) (blockIdx.x * blockDim.x + threadIdx.x);
++    const int tid   = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+     const int total = n_tokens * n_expert_used;
+-    for (int idx = tid; idx < total; idx += (int) (gridDim.x * blockDim.x)) {
++    for (int idx = tid; idx < total; idx += static_cast<int>(gridDim.x * blockDim.x)) {
+         const int tok  = idx / n_expert_used;
+         const int slot = idx - tok * n_expert_used;
+-        const int32_t e = ids[(int64_t) tok * ids_s1 + slot];
++        const int32_t e = ids[static_cast<int64_t>(tok) * ids_s1 + slot];
+         if (e >= 0 && e < n_experts) {
+             const int32_t pos = offsets[e] + atomicAdd(&cursor[e], 1);
+             bucket[pos] = idx;
+         } else if (dst_for_zero != nullptr) {
+-            float * row = dst_for_zero + (int64_t) tok * dst_s2 + (int64_t) slot * dst_s1;
++            float * row = dst_for_zero + static_cast<int64_t>(tok) * dst_s2 + static_cast<int64_t>(slot) * dst_s1;
+             for (int col = 0; col < dst_N; ++col) {
+                 row[col] = 0.0f;
+             }
+@@ -242,7 +311,8 @@ mxfp4_group_scatter_kernel(
+ }
+ 
+ // ============================================================================
+-// F16 WMMA Grouped MXFP4 MoE Kernel (Reg-W, E8M0 fold, 0 spills on gfx1151)
++// 40-48 TFLOPS F16 WMMA Reg-W Kernel for Repacked W1 (16B-aligned chunk-major)
++// and Repacked W2 (pair-plane + Transpose4 + ReLU^2 tile zero-skip)
+ // ============================================================================
+ 
+ enum OutMode {
+@@ -250,9 +320,11 @@ enum OutMode {
+     OUT_BUCKET_F16_CLAMPED_RELU2 = 1,
+ };
+ 
+-template <int NA, typename InT, bool InBucketed, int OutModeVal>
++// Pair == false -> nemochonk_w1_layout (16B-aligned chunk-major: qs[c][r][4][16], ex[c][r][4])
++// Pair == true  -> nemochonk_w2_layout (pair-plane: qs[b][16][r], ex[c][r][4], Transpose4 in-register)
++template <int NA, bool Pair, typename InT, bool InBucketed, int OutModeVal>
+ __global__ void __launch_bounds__(kThreads)
+-mxfp4_wmma_moe_kernel(
++mxfp4_regw_moe_kernel(
+         const uint8_t  * __restrict__ w_base,
+         const InT      * __restrict__ x_base,
+         void           * __restrict__ y_base,
+@@ -264,29 +336,29 @@ mxfp4_wmma_moe_kernel(
+         const int32_t  K,
+         const int32_t  n_expert_used,
+         const int32_t  ne11,
+-        const uint64_t w_s1,   // bytes per weight row
+-        const uint64_t w_s2,   // bytes per expert
+-        const uint64_t x_s1,   // elements per slot (or N if InBucketed)
+-        const uint64_t x_s2,   // elements per token
+-        const uint64_t y_s1,   // elements per slot (or N if OUT_BUCKET_F16_CLAMPED_RELU2)
+-        const uint64_t y_s2,   // elements per token
++        const uint64_t x_s1,
++        const uint64_t x_s2,
++        const uint64_t y_s1,
++        const uint64_t y_s2,
+         const float    relu_clamp,
+         const float    inv_relu_clamp) {
+ #if defined(RDNA3_5)
+-    constexpr int kRows   = 16 * NA;
+-    constexpr int kStages = (NA <= 4) ? 2 : 1; // double-buffered for TM=32,64; single-buffered for TM=112 (16.1 KB LDS)
++    constexpr int kRows = 16 * NA; // 16, 32, or 48 tokens per tile
++    constexpr int kPf   = kRows / kNW; // rows per wave: 2, 4, or 6
++    static_assert(kRows % kNW == 0, "kRows must be multiple of kNW");
+ 
+-    __shared__ __align__(64) _Float16 lds_a[kStages][kRows * kLdsStride];
++    __shared__ __align__(64) _Float16 lds_a[2][kRows * kLdsStride];
+     __shared__ int32_t s_unit;
+     __shared__ int32_t s_bucket_rows[kRows];
+     __shared__ int32_t s_tok_rows[kRows];
++    __shared__ uint8_t s_wave_nz[2][kNW];
+ 
+     const int n_tiles = n_tiles_ptr[0];
+     if (n_tiles <= 0) {
+         return;
+     }
+ 
+-    const int n_parts = (N + kBN - 1) / kBN;
++    const int n_parts = N / kBN; // W1: 4096/256=16, W2: 768/256=3
+     const int n_units = n_tiles * n_parts;
+ 
+     const int tid  = threadIdx.x;       // 0..255
+@@ -294,7 +366,52 @@ mxfp4_wmma_moe_kernel(
+     const int wave = tid >> 5;          // 0..7
+     const int ln   = lane & 15;         // 0..15
+     const int hi   = lane >> 4;         // 0 or 1
+-    const int nc   = K / kKC;           // K / 64 stages
++    const int nc   = K / kKC;           // W1: 6, W2: 32
++    const Transpose4Sel tsel = make_transpose4_sel(lane);
++
++    // Precompute lane-constant byte offsets for coalesced global weight loads.
++    unsigned int q_off = Pair
++        ? static_cast<unsigned int>((lane & 3) * nemochonk_w2_layout::W2_N + wave * 32 + 4 * (lane >> 2))
++        : static_cast<unsigned int>(tid * 64);
++    unsigned int e_off = static_cast<unsigned int>(tid * 4);
++
++    auto load_q = [&](int expert, int row0, int c, int bb) -> uint4 {
++        if constexpr (Pair) {
++            using namespace nemochonk_w2_layout;
++            const int b = c * 4 + bb;
++            const size_t base_off = static_cast<size_t>(expert) * W2_EXP_BYTES
++                                  + static_cast<size_t>(b) * 16 * W2_N + row0;
++            const UniformBase ub(w_base + base_off);
++            unsigned int w[4];
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                w[i] = ub.at(static_cast<size_t>(4 * i) * W2_N).template load<unsigned int>(q_off);
++            }
++            return make_uint4(w[0], w[1], w[2], w[3]);
++        } else {
++            using namespace nemochonk_w1_layout;
++            const size_t base_off = static_cast<size_t>(expert) * W1_EXP_BYTES
++                                  + (static_cast<size_t>(c) * W1_N + row0) * 64 + bb * 16;
++            return UniformBase(w_base + base_off).template load<uint4>(q_off);
++        }
++    };
++
++    auto load_ex = [&](int expert, int row0, int c) -> uint32_t {
++        if constexpr (Pair) {
++            using namespace nemochonk_w2_layout;
++            const size_t base_off = static_cast<size_t>(expert) * W2_EXP_BYTES
++                                  + W2_QS_BYTES + (static_cast<size_t>(c) * W2_N + row0) * 4;
++            return UniformBase(w_base + base_off).template load<uint32_t>(e_off);
++        } else {
++            using namespace nemochonk_w1_layout;
++            const size_t base_off = static_cast<size_t>(expert) * W1_EXP_BYTES
++                                  + W1_QS_BYTES + (static_cast<size_t>(c) * W1_N + row0) * 4;
++            return UniformBase(w_base + base_off).template load<uint32_t>(e_off);
++        }
++    };
++
++    using Elem = std::conditional_t<InBucketed, v4h,
++                 std::conditional_t<std::is_same_v<InT, float>, float4, v4h>>;
+ 
+     while (true) {
+         if (tid == 0) {
+@@ -310,13 +427,11 @@ mxfp4_wmma_moe_kernel(
+         const int part  = u - t_idx * n_parts;
+         const int row0  = part * kBN;
+ 
+-        const int4 tile = tiles[t_idx];
+-        const int expert = tile.x;
+-        const int start  = tile.y;
+-        const int count  = tile.z;
++        const int4 tile  = tiles[t_idx];
++        const int expert = __builtin_amdgcn_readfirstlane(tile.x);
++        const int start  = __builtin_amdgcn_readfirstlane(tile.y);
++        const int count  = __builtin_amdgcn_readfirstlane(tile.z);
+ 
+-        // Preload bucket indices (and pre-divided token indices) once per tile into LDS —
+-        // eliminates integer division inside the K-loop.
+         if constexpr (!InBucketed || OutModeVal == OUT_SCATTER_F32) {
+             if (tid < kRows) {
+                 const int r = min(tid, count - 1);
+@@ -329,39 +444,91 @@ mxfp4_wmma_moe_kernel(
+             lds_barrier();
+         }
+ 
+-        const int w_row = min(row0 + tid, N - 1);
+-        const uint8_t * w_row_ptr = w_base + (uint64_t) expert * w_s2 + (uint64_t) w_row * w_s1;
++        // Precompute wave's activation row indices in registers (zero LDS reads during K-loop!).
++        int act_row[kPf];
++        int act_slot[kPf];
++#pragma unroll
++        for (int p = 0; p < kPf; ++p) {
++            const int r = min(wave + p * kNW, count - 1);
++            if constexpr (InBucketed) {
++                act_row[p]  = start + r;
++                act_slot[p] = 0;
++            } else {
++                const int tok = s_tok_rows[r];
++                act_row[p]  = tok;
++                act_slot[p] = (ne11 == 1) ? 0 : (s_bucket_rows[r] - tok * n_expert_used);
++            }
++        }
+ 
+-        // Helper to load 1 K-stage (64 elements) of activations into lds_a[buf].
+-        // 256 threads = 8 waves x 32 lanes; each lane loads 2 elements (kKC / 32 = 2) per row.
+-        auto stage_act = [&](int buf, int c) {
+-            const int k_off = c * kKC + lane * 2;
++        Elem av[kPf];
++        auto load_a = [&](int c) {
++            const int k_off = c * kKC + lane * 4;
+ #pragma unroll
+-            for (int r = wave; r < kRows; r += kNW) {
+-                const int rc = min(r, count - 1);
+-                v2h h2;
++            for (int p = 0; p < kPf; ++p) {
+                 if constexpr (InBucketed) {
+-                    const _Float16 * xp = reinterpret_cast<const _Float16 *>(x_base) + (uint64_t) (start + rc) * K + k_off;
+-                    h2 = *reinterpret_cast<const v2h *>(xp);
++                    const _Float16 * xp = reinterpret_cast<const _Float16 *>(x_base)
++                                        + static_cast<uint64_t>(act_row[p]) * K + k_off;
++                    av[p] = *reinterpret_cast<const v4h *>(xp);
+                 } else {
+-                    const int tok = s_tok_rows[rc];
+-                    const uint64_t slot_off = (ne11 == 1)
+-                        ? 0ull
+-                        : (uint64_t) (s_bucket_rows[rc] - tok * n_expert_used) * x_s1;
+-                    const InT * xp = x_base + (uint64_t) tok * x_s2 + slot_off + k_off;
++                    const InT * xp = x_base + static_cast<uint64_t>(act_row[p]) * x_s2
++                                   + static_cast<uint64_t>(act_slot[p]) * x_s1 + k_off;
+                     if constexpr (std::is_same_v<InT, float>) {
+-                        const float2 f2 = *reinterpret_cast<const float2 *>(xp);
+-                        h2[0] = static_cast<_Float16>(f2.x);
+-                        h2[1] = static_cast<_Float16>(f2.y);
++                        av[p] = *reinterpret_cast<const float4 *>(xp);
+                     } else {
+-                        h2[0] = static_cast<_Float16>(ggml_cuda_cast<float>(xp[0]));
+-                        h2[1] = static_cast<_Float16>(ggml_cuda_cast<float>(xp[1]));
++                        v4h h4;
++                        h4[0] = static_cast<_Float16>(ggml_cuda_cast<float>(xp[0]));
++                        h4[1] = static_cast<_Float16>(ggml_cuda_cast<float>(xp[1]));
++                        h4[2] = static_cast<_Float16>(ggml_cuda_cast<float>(xp[2]));
++                        h4[3] = static_cast<_Float16>(ggml_cuda_cast<float>(xp[3]));
++                        av[p] = h4;
+                     }
+                 }
+-                *reinterpret_cast<v2h *>(&lds_a[buf][r * kLdsStride + lane * 2]) = h2;
+             }
+         };
+ 
++        auto store_a = [&](int buf) {
++            uint32_t local_nz = 0u;
++#pragma unroll
++            for (int p = 0; p < kPf; ++p) {
++                v4h h4;
++                if constexpr (InBucketed) {
++                    h4 = av[p];
++                    const uint64_t bits = __builtin_bit_cast(uint64_t, h4) & 0x7fff7fff7fff7fffULL;
++                    local_nz |= (bits != 0ULL) ? 1u : 0u;
++                } else if constexpr (std::is_same_v<InT, float>) {
++                    h4[0] = static_cast<_Float16>(av[p].x);
++                    h4[1] = static_cast<_Float16>(av[p].y);
++                    h4[2] = static_cast<_Float16>(av[p].z);
++                    h4[3] = static_cast<_Float16>(av[p].w);
++                } else {
++                    h4 = av[p];
++                }
++                *reinterpret_cast<v4h *>(&lds_a[buf][(wave + p * kNW) * kLdsStride + lane * 4]) = h4;
++            }
++            if constexpr (InBucketed) {
++                const uint32_t m_w = __builtin_amdgcn_ballot_w32(local_nz != 0u);
++                if (lane == 0) {
++                    uint8_t bmask = 0u;
++                    if (m_w & 0x000000ffu) bmask |= 1u;
++                    if (m_w & 0x0000ff00u) bmask |= 2u;
++                    if (m_w & 0x00ff0000u) bmask |= 4u;
++                    if (m_w & 0xff000000u) bmask |= 8u;
++                    s_wave_nz[buf][wave] = bmask;
++                }
++            }
++        };
++
++        // Prefetch chunk 0 weights and activations.
++        uint4 sl_q[kCb];
++#pragma unroll
++        for (int bb = 0; bb < kCb; ++bb) {
++            sl_q[bb] = load_q(expert, row0, 0, bb);
++        }
++        uint32_t sl_e = load_ex(expert, row0, 0);
++        load_a(0);
++        store_a(0);
++        lds_barrier();
++
+         Acc acc[NA][2];
+ #pragma unroll
+         for (int m = 0; m < NA; ++m) {
+@@ -376,116 +543,109 @@ mxfp4_wmma_moe_kernel(
+             }
+         };
+ 
+-        auto do_block = [&](int buf, int bb, uint4 q, uint32_t e_byte) {
+-            const bool in_range = (e_byte >= (uint32_t) kFoldMinE) && (e_byte <= (uint32_t) kFoldMaxE);
+-            if (__builtin_amdgcn_ballot_w32(!in_range) == 0u) {
+-                const uint2 t = fold_tables(e_byte);
+-#pragma unroll
+-                for (int k16 = 0; k16 < 2; ++k16) {
+-                    int aofs = (ln * kLdsStride + bb * 32 + k16 * 16) * 2;
+-                    fence_acc();
+-                    asm volatile("" : "+v"(q.x), "+v"(q.y), "+v"(q.z), "+v"(q.w), "+v"(aofs));
+-                    Frag wfrag;
+-                    wfrag.v = fp4_lookup(q, 4 * k16, t);
++        // Per-row centered fold bias from chunk 0's first two nonzero exponents (exact for [fb-14, fb+12]).
++        const int fb = fold_row_bias(sl_e & 0xffu, (sl_e >> 8) & 0xffu);
++
++        auto block_fold = [&](int buf, int bb, uint4 q, uint32_t ex) {
++            const uint32_t e_byte = (ex >> (8 * bb)) & 0xffu;
++            const bool tiny = (static_cast<int>(e_byte) < fb + (kFoldMinE - kFoldBias));
++            if (tiny) {
++                q = make_uint4(0u, 0u, 0u, 0u);
++            }
++            const uint2 t = fold_tables_bias(tiny ? static_cast<uint32_t>(fb) : e_byte, fb);
+ #pragma unroll
+-                    for (int m = 0; m < NA; ++m) {
+-                        asm volatile("" : "+v"(aofs));
+-                        const Frag a = { *reinterpret_cast<const v16h_a16 *>(
+-                            reinterpret_cast<const char *>(&lds_a[buf][m * 16 * kLdsStride]) + aofs) };
+-                        acc[m][0].v = wmma_f16(a.v, wfrag.v, acc[m][0].v);
+-                    }
+-                    wfrag.v = swap_halves_v16h(wfrag.v);
+-                    fence_acc();
++            for (int k16 = 0; k16 < 2; ++k16) {
++                int aofs = (ln * kLdsStride + bb * 32 + k16 * 16) * 2;
++                fence_acc();
++                asm volatile("" : "+v"(q.x), "+v"(q.y), "+v"(q.z), "+v"(q.w), "+v"(aofs));
++                Frag own, other;
++                own.v   = fp4_lookup<Pair>(q, 4 * k16, t);
++                other.v = swap_halves_v16h(own.v);
+ #pragma unroll
+-                    for (int m = 0; m < NA; ++m) {
+-                        asm volatile("" : "+v"(aofs));
+-                        const Frag a = { *reinterpret_cast<const v16h_a16 *>(
+-                            reinterpret_cast<const char *>(&lds_a[buf][m * 16 * kLdsStride]) + aofs) };
+-                        acc[m][1].v = wmma_f16(a.v, wfrag.v, acc[m][1].v);
+-                    }
++                for (int m = 0; m < NA; ++m) {
++                    asm volatile("" : "+v"(aofs));
++                    const Frag a = { *reinterpret_cast<const v16h_a16 *>(
++                        reinterpret_cast<const char *>(&lds_a[buf][m * 16 * kLdsStride]) + aofs) };
++                    acc[m][0].v = wmma_f16(a.v, own.v, acc[m][0].v);
++                    acc[m][1].v = wmma_f16(a.v, other.v, acc[m][1].v);
+                 }
+-            } else {
+-                // Rare out-of-range E8M0 fallback: exact F32 per-block scale (pre-scaled by 1/kFoldUnscale = 512).
+-                const uint2 t_unit = make_uint2(0x42403C00u, 0x4A484644u);
+-                float sc = e8m0_to_fp32_half(e_byte) * 512.0f;
++            }
++        };
++
+ #pragma unroll 1
+-                for (int k16 = 0; k16 < 2; ++k16) {
+-                    int aofs = (ln * kLdsStride + bb * 32 + k16 * 16) * 2;
+-                    fence_acc();
+-                    Frag b;
+-                    b.v = fp4_lookup(q, 4 * k16, t_unit);
+-                    float sc_cur = sc;
+-#pragma unroll
+-                    for (int j = 0; j < 2; ++j) {
+-                        if (j == 1) {
+-                            b.v    = swap_halves_v16h(b.v);
+-                            sc_cur = swap_halves_f32(sc_cur);
+-                            fence_acc();
+-                        }
++        for (int c = 0; c < nc; ++c) {
++            const int buf = c & 1;
++            const bool has_next = (c + 1) < nc;
++            if (has_next) {
++                load_a(c + 1);
++            }
++            const uint32_t ex = sl_e;
++            if (has_next) {
++                sl_e = load_ex(expert, row0, c + 1);
++            }
++
++            uint32_t blk_nz_mask = 0xfu;
++            if constexpr (InBucketed) {
++                blk_nz_mask = 0u;
+ #pragma unroll
+-                        for (int m = 0; m < NA; ++m) {
+-                            asm volatile("" : "+v"(aofs));
+-                            const Frag a = { *reinterpret_cast<const v16h_a16 *>(
+-                                reinterpret_cast<const char *>(&lds_a[buf][m * 16 * kLdsStride]) + aofs) };
+-                            const v8f tv = wmma_f16_zero(a.v, b.v);
++                for (int w = 0; w < kNW; ++w) {
++                    blk_nz_mask |= static_cast<uint32_t>(s_wave_nz[buf][w]);
++                }
++            }
++
+ #pragma unroll
+-                            for (int e = 0; e < 8; ++e) {
+-                                acc[m][j].v[e] = fmaf(sc_cur, tv[e], acc[m][j].v[e]);
+-                            }
+-                        }
++            for (int bb = 0; bb < kCb; ++bb) {
++                const uint4 q = Pair ? transpose4_bytes(sl_q[bb], tsel) : sl_q[bb];
++                if (has_next) {
++                    sl_q[bb] = load_q(expert, row0, c + 1, bb);
++                }
++                if constexpr (InBucketed) {
++                    if ((blk_nz_mask & (1u << bb)) == 0u) {
++                        continue;
+                     }
+                 }
++                block_fold(buf, bb, q, ex);
+             }
+-        };
+ 
+-        // Software-pipelined K-loop: overlap weight block loads AND next-stage activation loads with WMMA compute.
+-        uint4 q_cur, q_nxt;
+-        uint32_t e_cur, e_nxt;
+-        stage_act(0, 0);
+-        load_mxfp4_block(w_row_ptr, q_cur, e_cur);
+-        lds_barrier();
+-#pragma unroll 1
+-        for (int c = 0; c < nc; ++c) {
+-            const int buf = c & 1;
+-            load_mxfp4_block(w_row_ptr + (size_t) (c * 2 + 1) * sizeof(block_mxfp4), q_nxt, e_nxt);
+-            do_block(buf, 0, q_cur, e_cur);
+-            if (c + 1 < nc) {
+-                load_mxfp4_block(w_row_ptr + (size_t) ((c + 1) * 2) * sizeof(block_mxfp4), q_cur, e_cur);
+-                stage_act(buf ^ 1, c + 1);
++            if (has_next) {
++                store_a(buf ^ 1);
+             }
+-            do_block(buf, 1, q_nxt, e_nxt);
+             lds_barrier();
+         }
+ 
+-        // Epilogue: apply single unscale (2^(119 - 128) = 1/512) and write output.
++        // Epilogue: apply per-row unscale 2^(fb - 128) ONCE and write output.
++        float unscale[2];
++        unscale[0] = fold_unscale(fb);
++        unscale[1] = swap_halves_f32(unscale[0]);
++
+ #pragma unroll
+         for (int j = 0; j < 2; ++j) {
+             const int col = row0 + wave * 32 + ((hi ^ j) * 16 + ln);
+-            if (col >= N) {
+-                continue;
+-            }
+ #pragma unroll
+             for (int m = 0; m < NA; ++m) {
++                if (m * 16 >= count) {
++                    break;
++                }
+ #pragma unroll
+                 for (int e = 0; e < 8; ++e) {
+                     const int tl = m * 16 + 2 * e + hi;
+                     if (tl >= count) {
+                         continue;
+                     }
+-                    const float val = acc[m][j].v[e] * kFoldUnscale;
++                    const float val = acc[m][j].v[e] * unscale[j];
+                     if constexpr (OutModeVal == OUT_BUCKET_F16_CLAMPED_RELU2) {
+                         float act = 0.0f;
+                         if (val > 0.0f) {
+                             const float y = (relu_clamp > 0.0f) ? (relu_clamp * tanhf(val * inv_relu_clamp)) : val;
+                             act = y * y;
+                         }
+-                        _Float16 * yp = reinterpret_cast<_Float16 *>(y_base) + (uint64_t) (start + tl) * y_s1 + col;
++                        _Float16 * yp = reinterpret_cast<_Float16 *>(y_base) + static_cast<uint64_t>(start + tl) * y_s1 + col;
+                         *yp = static_cast<_Float16>(act);
+                     } else {
+                         const int b_idx = s_bucket_rows[tl];
+                         const int tok   = b_idx / n_expert_used;
+                         const int slot  = b_idx - tok * n_expert_used;
+-                        float * yp = reinterpret_cast<float *>(y_base) + (uint64_t) tok * y_s2 + (uint64_t) slot * y_s1 + col;
++                        float * yp = reinterpret_cast<float *>(y_base) + static_cast<uint64_t>(tok) * y_s2 + static_cast<uint64_t>(slot) * y_s1 + col;
+                         *yp = val;
+                     }
+                 }
+@@ -494,40 +654,45 @@ mxfp4_wmma_moe_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(w_base, x_base, y_base, bucket, tiles, n_tiles_ptr, claim_ptr,
+-                     N, K, n_expert_used, ne11, w_s1, w_s2, x_s1, x_s2, y_s1, y_s2,
++                     N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2,
+                      relu_clamp, inv_relu_clamp);
+     NO_DEVICE_CODE;
+ #endif
+ }
+ 
+-template <typename InT, bool InBucketed, int OutModeVal>
+-static void launch_mxfp4_wmma_classes(
++template <bool Pair, typename InT, bool InBucketed, int OutModeVal>
++static void launch_mxfp4_regw_classes(
+         const uint8_t * w_base,
+         const InT     * x_base,
+         void          * y_base,
+         const int32_t * bucket,
+         const int4    * tiles_cls0,
+         const int4    * tiles_cls1,
++        const int4    * tiles_cls2,
+         const int32_t * n_tiles,
+         int32_t       * claims,
+         int32_t N, int32_t K, int32_t n_expert_used, int32_t ne11,
+-        uint64_t w_s1, uint64_t w_s2,
+         uint64_t x_s1, uint64_t x_s2,
+         uint64_t y_s1, uint64_t y_s2,
+         float relu_clamp, float inv_relu_clamp,
+         cudaStream_t stream) {
+-    // 120 persistent WGs saturates 20 WGPs x 3 WGs/WGP x 2 waves with minimal launch overhead.
+-    const dim3 grid(120u, 1u, 1u);
+-    const dim3 block((unsigned int) kThreads, 1u, 1u);
++    // 80 persistent WGs saturates 20 WGPs x 4 WGs/WGP (for TM=16/32) and 20 x 2 (for TM=48).
++    const dim3 grid(80u, 1u, 1u);
++    const dim3 block(static_cast<unsigned int>(kThreads), 1u, 1u);
+ 
+-    mxfp4_wmma_moe_kernel<2, InT, InBucketed, OutModeVal><<<grid, block, 0, stream>>>(
++    mxfp4_regw_moe_kernel<1, Pair, InT, InBucketed, OutModeVal><<<grid, block, 0, stream>>>(
+         w_base, x_base, y_base, bucket, tiles_cls0, n_tiles + 0, claims + 0,
+-        N, K, n_expert_used, ne11, w_s1, w_s2, x_s1, x_s2, y_s1, y_s2, relu_clamp, inv_relu_clamp);
++        N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, relu_clamp, inv_relu_clamp);
+     CUDA_CHECK(cudaGetLastError());
+ 
+-    mxfp4_wmma_moe_kernel<4, InT, InBucketed, OutModeVal><<<grid, block, 0, stream>>>(
++    mxfp4_regw_moe_kernel<2, Pair, InT, InBucketed, OutModeVal><<<grid, block, 0, stream>>>(
+         w_base, x_base, y_base, bucket, tiles_cls1, n_tiles + 1, claims + 2,
+-        N, K, n_expert_used, ne11, w_s1, w_s2, x_s1, x_s2, y_s1, y_s2, relu_clamp, inv_relu_clamp);
++        N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, relu_clamp, inv_relu_clamp);
++    CUDA_CHECK(cudaGetLastError());
++
++    mxfp4_regw_moe_kernel<3, Pair, InT, InBucketed, OutModeVal><<<grid, block, 0, stream>>>(
++        w_base, x_base, y_base, bucket, tiles_cls2, n_tiles + 2, claims + 4,
++        N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, relu_clamp, inv_relu_clamp);
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+@@ -540,20 +705,21 @@ struct RouteScratch {
+     int32_t * bucket;
+     int4    * tiles_cls0;
+     int4    * tiles_cls1;
++    int4    * tiles_cls2;
+ };
+ 
+ static size_t compute_route_scratch_bytes(int32_t n_experts, int32_t total_pairs, int32_t & max_tiles_out) {
+-    // Upper bound on tiles per class: at most n_experts + total_pairs / 32 + 16.
+-    max_tiles_out = n_experts + (total_pairs / 32) + 16;
++    max_tiles_out = n_experts + (total_pairs / 16) + 16;
+     auto align64 = [](size_t v) { return (v + 63u) & ~size_t(63u); };
+     size_t bytes = 0;
+-    bytes += align64((size_t) n_experts * sizeof(int32_t));   // counts
+-    bytes += align64((size_t) n_experts * sizeof(int32_t));   // cursor
+-    bytes += align64((size_t) n_experts * sizeof(int32_t));   // offsets
+-    bytes += align64(16 * sizeof(int32_t));                   // n_tiles + claims
+-    bytes += align64((size_t) total_pairs * sizeof(int32_t)); // bucket
+-    bytes += align64((size_t) max_tiles_out * sizeof(int4));  // tiles_cls0
+-    bytes += align64((size_t) max_tiles_out * sizeof(int4));  // tiles_cls1
++    bytes += align64(static_cast<size_t>(n_experts) * sizeof(int32_t));   // counts
++    bytes += align64(static_cast<size_t>(n_experts) * sizeof(int32_t));   // cursor
++    bytes += align64(static_cast<size_t>(n_experts) * sizeof(int32_t));   // offsets
++    bytes += align64(16 * sizeof(int32_t));                               // n_tiles + claims
++    bytes += align64(static_cast<size_t>(total_pairs) * sizeof(int32_t)); // bucket
++    bytes += align64(static_cast<size_t>(max_tiles_out) * sizeof(int4));  // tiles_cls0
++    bytes += align64(static_cast<size_t>(max_tiles_out) * sizeof(int4));  // tiles_cls1
++    bytes += align64(static_cast<size_t>(max_tiles_out) * sizeof(int4));  // tiles_cls2
+     return bytes;
+ }
+ 
+@@ -561,14 +727,15 @@ static RouteScratch bind_route_scratch(char * base, int32_t n_experts, int32_t t
+     auto align64 = [](size_t v) { return (v + 63u) & ~size_t(63u); };
+     size_t off = 0;
+     RouteScratch rs;
+-    rs.counts     = reinterpret_cast<int32_t *>(base + off); off += align64((size_t) n_experts * sizeof(int32_t));
+-    rs.cursor     = reinterpret_cast<int32_t *>(base + off); off += align64((size_t) n_experts * sizeof(int32_t));
+-    rs.offsets    = reinterpret_cast<int32_t *>(base + off); off += align64((size_t) n_experts * sizeof(int32_t));
++    rs.counts     = reinterpret_cast<int32_t *>(base + off); off += align64(static_cast<size_t>(n_experts) * sizeof(int32_t));
++    rs.cursor     = reinterpret_cast<int32_t *>(base + off); off += align64(static_cast<size_t>(n_experts) * sizeof(int32_t));
++    rs.offsets    = reinterpret_cast<int32_t *>(base + off); off += align64(static_cast<size_t>(n_experts) * sizeof(int32_t));
+     rs.n_tiles    = reinterpret_cast<int32_t *>(base + off);
+     rs.claims     = rs.n_tiles + 4;                          off += align64(16 * sizeof(int32_t));
+-    rs.bucket     = reinterpret_cast<int32_t *>(base + off); off += align64((size_t) total_pairs * sizeof(int32_t));
+-    rs.tiles_cls0 = reinterpret_cast<int4    *>(base + off); off += align64((size_t) max_tiles * sizeof(int4));
+-    rs.tiles_cls1 = reinterpret_cast<int4    *>(base + off);
++    rs.bucket     = reinterpret_cast<int32_t *>(base + off); off += align64(static_cast<size_t>(total_pairs) * sizeof(int32_t));
++    rs.tiles_cls0 = reinterpret_cast<int4    *>(base + off); off += align64(static_cast<size_t>(max_tiles) * sizeof(int4));
++    rs.tiles_cls1 = reinterpret_cast<int4    *>(base + off); off += align64(static_cast<size_t>(max_tiles) * sizeof(int4));
++    rs.tiles_cls2 = reinterpret_cast<int4    *>(base + off);
+     return rs;
+ }
+ 
+@@ -581,30 +748,38 @@ static void launch_route_grouping(
+         int64_t dst_s1,
+         int64_t dst_s2,
+         cudaStream_t stream) {
+-    const int32_t n_expert_used = (int32_t) ids->ne[0];
+-    const int32_t n_tokens      = (int32_t) ids->ne[1];
+-    const int64_t ids_s1        = (int64_t) (ids->nb[1] / sizeof(int32_t));
++    const int32_t n_expert_used = static_cast<int32_t>(ids->ne[0]);
++    const int32_t n_tokens      = static_cast<int32_t>(ids->ne[1]);
++    const int64_t ids_s1        = static_cast<int64_t>(ids->nb[1] / sizeof(int32_t));
+     const int32_t total_pairs   = n_tokens * n_expert_used;
+-    const unsigned int n_blks   = (unsigned int) std::min(256, std::max(1, (total_pairs + 255) / 256));
++    const unsigned int n_blks   = static_cast<unsigned int>(std::min(256, std::max(1, (total_pairs + 255) / 256)));
+ 
+-    CUDA_CHECK(cudaMemsetAsync(rs.counts, 0, (size_t) n_experts * sizeof(int32_t), stream));
++    CUDA_CHECK(cudaMemsetAsync(rs.counts, 0, static_cast<size_t>(n_experts) * sizeof(int32_t), stream));
+     mxfp4_group_count_kernel<<<n_blks, 256u, 0, stream>>>(
+-        (const int32_t *) ids->data, rs.counts, rs.cursor,
++        reinterpret_cast<const int32_t *>(ids->data), rs.counts, rs.cursor,
+         n_experts, n_expert_used, n_tokens, ids_s1);
+     CUDA_CHECK(cudaGetLastError());
+ 
+     mxfp4_group_scan_tiles_kernel<<<1u, 256u, 0, stream>>>(
+-        rs.counts, rs.offsets, rs.tiles_cls0, rs.tiles_cls1,
++        rs.counts, rs.offsets, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2,
+         rs.n_tiles, rs.claims, n_experts);
+     CUDA_CHECK(cudaGetLastError());
+ 
+     mxfp4_group_scatter_kernel<<<n_blks, 256u, 0, stream>>>(
+-        (const int32_t *) ids->data, rs.offsets, rs.cursor, rs.bucket,
++        reinterpret_cast<const int32_t *>(ids->data), rs.offsets, rs.cursor, rs.bucket,
+         dst_for_zero, n_experts, n_expert_used, n_tokens, ids_s1,
+         dst_N, dst_s1, dst_s2);
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++static inline bool is_prefill_moe_disabled() {
++    static const bool disabled = []() {
++        const char * env = getenv("GGML_DISABLE_PREFILL_MOE");
++        return env != nullptr && atoi(env) != 0;
++    }();
++    return disabled;
++}
++
+ } // namespace nemochonk_moe_prefill
+ 
+ #endif // defined(GGML_USE_HIP)
+@@ -616,25 +791,14 @@ bool ggml_cuda_should_use_nemochonk_moe_prefill_wmma(
+         const ggml_tensor * dst,
+         int cc) {
+ #if defined(GGML_USE_HIP)
+-    // Raw-GGUF 17-byte block_mxfp4 requires uncoalesced 408B/2176B strides per lane; default OFF until
+-    // paired with repacked 16B-aligned MXFP4 layout (opt-in via GGML_ENABLE_PREFILL_MOE_WMMA=1).
+-    static const bool enable_prefill_moe = getenv("GGML_ENABLE_PREFILL_MOE_WMMA") != nullptr;
+-    if (!enable_prefill_moe || !GGML_CUDA_CC_IS_RDNA3_5(cc)) {
++    if (nemochonk_moe_prefill::is_prefill_moe_disabled() || !GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+         return false;
+     }
+     if (!src0 || !src1 || !ids || !dst) {
+         return false;
+     }
+-    if (src0->type != GGML_TYPE_MXFP4) {
+-        return false;
+-    }
+-    if (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) {
+-        return false;
+-    }
+-    if (dst->type != GGML_TYPE_F32) {
+-        return false;
+-    }
+-    if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t)) {
++    if (src0->type != GGML_TYPE_MXFP4 || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
++        dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t)) {
+         return false;
+     }
+     if (ggml_get_src_scale(dst, 0) != nullptr) {
+@@ -643,27 +807,25 @@ bool ggml_cuda_should_use_nemochonk_moe_prefill_wmma(
+     if (src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1) {
+         return false;
+     }
+-    const int64_t K             = src0->ne[0];
+-    const int64_t N             = src0->ne[1];
+-    const int64_t n_experts     = src0->ne[2];
+-    const int64_t n_tokens      = dst->ne[2];
+-    const int64_t n_expert_used = ids->ne[0];
+-    if (n_tokens < 64) {
+-        return false; // Cleanly disjoint from M <= 32 decode/verify path
+-    }
+-    if (K < 64 || (K % 64) != 0 || N < 1) {
+-        return false;
+-    }
+-    if (n_experts < 1 || n_experts > nemochonk_moe_prefill::kMaxExperts) {
++    const int64_t n_tokens = dst->ne[2];
++    const bool is_w1 = nemochonk_w1_layout::is_w1_repack_eligible(src0);
++    const bool is_w2 = nemochonk_w2_layout::is_w2_repack_eligible(src0);
++    if (!is_w1 && !is_w2) {
+         return false;
+     }
+-    if (n_expert_used < 1 || ids->ne[1] != n_tokens) {
++    // Always handle M >= 17 if already repacked (prevents any stock kernel reading repacked layout),
++    // and trigger for M >= 64 (prefill) on eligible W1/W2 tensors.
++    const bool already_repacked = (is_w1 && nemochonk_w1_layout::is_w1_repacked(src0)) ||
++                                  (is_w2 && nemochonk_w2_layout::is_w2_repacked(src0));
++    if (n_tokens < (already_repacked ? 17 : 64)) {
+         return false;
+     }
+-    if (src1->ne[0] != K || src1->ne[2] != n_tokens || (src1->ne[1] != 1 && src1->ne[1] != n_expert_used)) {
++    if (src0->ne[2] > nemochonk_moe_prefill::kMaxExperts || ids->ne[1] != n_tokens || ids->ne[0] < 1) {
+         return false;
+     }
+-    if (dst->ne[0] != N || dst->ne[1] != n_expert_used) {
++    if (src1->ne[0] != src0->ne[0] || src1->ne[2] != n_tokens ||
++        (src1->ne[1] != 1 && src1->ne[1] != ids->ne[0]) ||
++        dst->ne[0] != src0->ne[1] || dst->ne[1] != ids->ne[0]) {
+         return false;
+     }
+     if (!ggml_is_contiguous_rows(src0) || !ggml_is_contiguous_rows(src1) || !ggml_is_contiguous_rows(dst)) {
+@@ -686,12 +848,20 @@ void ggml_cuda_nemochonk_moe_prefill_wmma(
+     using namespace nemochonk_moe_prefill;
+     cudaStream_t stream = ctx.stream();
+ 
+-    const int32_t K             = (int32_t) src0->ne[0];
+-    const int32_t N             = (int32_t) src0->ne[1];
+-    const int32_t n_experts     = (int32_t) src0->ne[2];
+-    const int32_t n_expert_used = (int32_t) ids->ne[0];
+-    const int32_t n_tokens      = (int32_t) dst->ne[2];
+-    const int32_t ne11          = (int32_t) src1->ne[1];
++    const bool is_w1 = nemochonk_w1_layout::is_w1_repack_eligible(src0);
++    const bool is_w2 = !is_w1 && nemochonk_w2_layout::is_w2_repack_eligible(src0);
++    if (is_w1) {
++        GGML_ASSERT(nemochonk_w1_layout::ensure_w1_repacked_inplace(ctx, src0));
++    } else {
++        GGML_ASSERT(is_w2 && nemochonk_w2_layout::ensure_w2_repacked_inplace(ctx, src0));
++    }
++
++    const int32_t K             = static_cast<int32_t>(src0->ne[0]);
++    const int32_t N             = static_cast<int32_t>(src0->ne[1]);
++    const int32_t n_experts     = static_cast<int32_t>(src0->ne[2]);
++    const int32_t n_expert_used = static_cast<int32_t>(ids->ne[0]);
++    const int32_t n_tokens      = static_cast<int32_t>(dst->ne[2]);
++    const int32_t ne11          = static_cast<int32_t>(src1->ne[1]);
+     const int32_t total_pairs   = n_tokens * n_expert_used;
+ 
+     int32_t max_tiles = 0;
+@@ -702,25 +872,36 @@ void ggml_cuda_nemochonk_moe_prefill_wmma(
+     const uint64_t y_s1 = dst->nb[1] / sizeof(float);
+     const uint64_t y_s2 = dst->nb[2] / sizeof(float);
+ 
+-    launch_route_grouping(ids, n_experts, rs, (float *) dst->data, N, (int64_t) y_s1, (int64_t) y_s2, stream);
+-
+-    const uint64_t w_s1 = src0->nb[1];
+-    const uint64_t w_s2 = src0->nb[2];
++    launch_route_grouping(ids, n_experts, rs, static_cast<float *>(dst->data), N, static_cast<int64_t>(y_s1), static_cast<int64_t>(y_s2), stream);
+ 
+     if (src1->type == GGML_TYPE_F32) {
+         const uint64_t x_s1 = src1->nb[1] / sizeof(float);
+         const uint64_t x_s2 = src1->nb[2] / sizeof(float);
+-        launch_mxfp4_wmma_classes<float, false, OUT_SCATTER_F32>(
+-            (const uint8_t *) src0->data, (const float *) src1->data, dst->data,
+-            rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.n_tiles, rs.claims,
+-            N, K, n_expert_used, ne11, w_s1, w_s2, x_s1, x_s2, y_s1, y_s2, 0.0f, 0.0f, stream);
++        if (is_w1) {
++            launch_mxfp4_regw_classes<false, float, false, OUT_SCATTER_F32>(
++                static_cast<const uint8_t *>(src0->data), static_cast<const float *>(src1->data), dst->data,
++                rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2, rs.n_tiles, rs.claims,
++                N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, 0.0f, 0.0f, stream);
++        } else {
++            launch_mxfp4_regw_classes<true, float, false, OUT_SCATTER_F32>(
++                static_cast<const uint8_t *>(src0->data), static_cast<const float *>(src1->data), dst->data,
++                rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2, rs.n_tiles, rs.claims,
++                N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, 0.0f, 0.0f, stream);
++        }
+     } else {
+         const uint64_t x_s1 = src1->nb[1] / sizeof(nv_bfloat16);
+         const uint64_t x_s2 = src1->nb[2] / sizeof(nv_bfloat16);
+-        launch_mxfp4_wmma_classes<nv_bfloat16, false, OUT_SCATTER_F32>(
+-            (const uint8_t *) src0->data, (const nv_bfloat16 *) src1->data, dst->data,
+-            rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.n_tiles, rs.claims,
+-            N, K, n_expert_used, ne11, w_s1, w_s2, x_s1, x_s2, y_s1, y_s2, 0.0f, 0.0f, stream);
++        if (is_w1) {
++            launch_mxfp4_regw_classes<false, nv_bfloat16, false, OUT_SCATTER_F32>(
++                static_cast<const uint8_t *>(src0->data), static_cast<const nv_bfloat16 *>(src1->data), dst->data,
++                rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2, rs.n_tiles, rs.claims,
++                N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, 0.0f, 0.0f, stream);
++        } else {
++            launch_mxfp4_regw_classes<true, nv_bfloat16, false, OUT_SCATTER_F32>(
++                static_cast<const uint8_t *>(src0->data), static_cast<const nv_bfloat16 *>(src1->data), dst->data,
++                rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2, rs.n_tiles, rs.claims,
++                N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, 0.0f, 0.0f, stream);
++        }
+     }
+ #else
+     GGML_UNUSED_VARS(ctx, src0, src1, ids, dst);
+@@ -735,6 +916,9 @@ int ggml_cuda_try_fuse_nemochonk_moe_prefill_wmma(
+ #if defined(GGML_USE_HIP)
+     using namespace nemochonk_moe_prefill;
+ 
++    if (is_prefill_moe_disabled()) {
++        return 0;
++    }
+     const int cc = ggml_cuda_info().devices[ctx->device].cc;
+     if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+         return 0;
+@@ -787,27 +971,26 @@ int ggml_cuda_try_fuse_nemochonk_moe_prefill_wmma(
+     if (ids == nullptr || down->src[2] != ids) {
+         return 0;
+     }
+-    if (!ggml_cuda_should_use_nemochonk_moe_prefill_wmma(up_exps, latent, ids, up, cc)) {
++    if (!nemochonk_w1_layout::is_w1_repack_eligible(up_exps) ||
++        !nemochonk_w2_layout::is_w2_repack_eligible(down_exps)) {
+         return 0;
+     }
+-    if (down_exps->type != GGML_TYPE_MXFP4 || down->type != GGML_TYPE_F32 ||
+-        ggml_get_src_scale(down, 0) != nullptr) {
++    if (latent->type != GGML_TYPE_F32 && latent->type != GGML_TYPE_BF16) {
+         return 0;
+     }
+-
+-    const int32_t d_in          = (int32_t) up_exps->ne[0];
+-    const int32_t d_ff          = (int32_t) up_exps->ne[1];
+-    const int32_t n_experts     = (int32_t) up_exps->ne[2];
+-    const int32_t d_out         = (int32_t) down_exps->ne[1];
+-    const int32_t n_expert_used = (int32_t) ids->ne[0];
+-    const int32_t n_tokens      = (int32_t) down->ne[2];
+-
+-    if (down_exps->ne[0] != d_ff || down_exps->ne[2] != n_experts || down_exps->ne[3] != 1 ||
+-        (d_ff % 64) != 0 || !ggml_is_contiguous_rows(down_exps) || !ggml_is_contiguous_rows(down)) {
++    if (down->type != GGML_TYPE_F32 || ggml_get_src_scale(up, 0) != nullptr || ggml_get_src_scale(down, 0) != nullptr) {
++        return 0;
++    }
++    const int64_t n_tokens = down->ne[2];
++    // Handle M >= 17 (cleanly disjoint from M <= 16 decode/verify path in nemochonk_moe.cu!).
++    if (n_tokens < 17) {
++        return 0;
++    }
++    if (!ggml_is_contiguous_rows(latent) || !ggml_is_contiguous_rows(down) ||
++        ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->ne[1] != n_tokens) {
+         return 0;
+     }
+ 
+-    // Check no aliasing between inputs and final output.
+     const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+         const uintptr_t a0 = reinterpret_cast<uintptr_t>(a->data);
+         const uintptr_t b0 = reinterpret_cast<uintptr_t>(b->data);
+@@ -819,14 +1002,25 @@ int ggml_cuda_try_fuse_nemochonk_moe_prefill_wmma(
+         return 0;
+     }
+ 
++    // Lazily repack W1 (chunk-major 16B-aligned) and W2 (pair-plane) in-place (0 B extra RAM).
++    if (!nemochonk_w1_layout::ensure_w1_repacked_inplace(*ctx, up_exps) ||
++        !nemochonk_w2_layout::ensure_w2_repacked_inplace(*ctx, down_exps)) {
++        return 0;
++    }
++
+     cudaStream_t stream = ctx->stream();
+-    const int32_t total_pairs = n_tokens * n_expert_used;
+-    const float relu_clamp     = s2;
+-    const float inv_relu_clamp = s1;
++    const int32_t d_in          = static_cast<int32_t>(up_exps->ne[0]);   // 768
++    const int32_t d_ff          = static_cast<int32_t>(up_exps->ne[1]);   // 4096
++    const int32_t n_experts     = static_cast<int32_t>(up_exps->ne[2]);   // 512
++    const int32_t d_out         = static_cast<int32_t>(down_exps->ne[1]); // 768
++    const int32_t n_expert_used = static_cast<int32_t>(ids->ne[0]);       // 10
++    const int32_t total_pairs   = static_cast<int32_t>(n_tokens) * n_expert_used;
++    const float relu_clamp      = s2;
++    const float inv_relu_clamp  = s1;
+ 
+     int32_t max_tiles = 0;
+     const size_t route_bytes = compute_route_scratch_bytes(n_experts, total_pairs, max_tiles);
+-    const size_t h_bytes     = (size_t) total_pairs * (size_t) d_ff * sizeof(_Float16);
++    const size_t h_bytes     = static_cast<size_t>(total_pairs) * static_cast<size_t>(d_ff) * sizeof(_Float16);
+     const size_t h_off       = (route_bytes + 255u) & ~size_t(255u);
+     ggml_cuda_pool_alloc<char> pool_buf(ctx->pool(), h_off + h_bytes);
+ 
+@@ -836,40 +1030,37 @@ int ggml_cuda_try_fuse_nemochonk_moe_prefill_wmma(
+     const uint64_t down_y_s1 = down->nb[1] / sizeof(float);
+     const uint64_t down_y_s2 = down->nb[2] / sizeof(float);
+ 
+-    // 1. Single route-grouping pass shared across both up_exps and down_exps.
+-    launch_route_grouping(ids, n_experts, rs, (float *) down->data, d_out, (int64_t) down_y_s1, (int64_t) down_y_s2, stream);
++    // 1. Single route-grouping pass shared across W1 and W2.
++    launch_route_grouping(ids, n_experts, rs, static_cast<float *>(down->data), d_out, static_cast<int64_t>(down_y_s1), static_cast<int64_t>(down_y_s2), stream);
+ 
+-    // 2. up_exps F16 WMMA + fused clamped_relu2 -> bucket-sorted F16 h_bucket.
+-    const int32_t ne11 = (int32_t) latent->ne[1];
++    // 2. W1 (16B-aligned chunk-major) F16 WMMA + fused clamped_relu2 -> bucket-sorted F16 h_bucket.
++    const int32_t ne11 = static_cast<int32_t>(latent->ne[1]);
+     if (latent->type == GGML_TYPE_F32) {
+         const uint64_t x_s1 = latent->nb[1] / sizeof(float);
+         const uint64_t x_s2 = latent->nb[2] / sizeof(float);
+-        launch_mxfp4_wmma_classes<float, false, OUT_BUCKET_F16_CLAMPED_RELU2>(
+-            (const uint8_t *) up_exps->data, (const float *) latent->data, h_bucket,
+-            rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.n_tiles, rs.claims,
+-            d_ff, d_in, n_expert_used, ne11,
+-            up_exps->nb[1], up_exps->nb[2], x_s1, x_s2, (uint64_t) d_ff, 0ull,
++        launch_mxfp4_regw_classes<false, float, false, OUT_BUCKET_F16_CLAMPED_RELU2>(
++            static_cast<const uint8_t *>(up_exps->data), static_cast<const float *>(latent->data), h_bucket,
++            rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2, rs.n_tiles, rs.claims,
++            d_ff, d_in, n_expert_used, ne11, x_s1, x_s2, static_cast<uint64_t>(d_ff), 0ull,
+             relu_clamp, inv_relu_clamp, stream);
+     } else {
+         const uint64_t x_s1 = latent->nb[1] / sizeof(nv_bfloat16);
+         const uint64_t x_s2 = latent->nb[2] / sizeof(nv_bfloat16);
+-        launch_mxfp4_wmma_classes<nv_bfloat16, false, OUT_BUCKET_F16_CLAMPED_RELU2>(
+-            (const uint8_t *) up_exps->data, (const nv_bfloat16 *) latent->data, h_bucket,
+-            rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.n_tiles, rs.claims,
+-            d_ff, d_in, n_expert_used, ne11,
+-            up_exps->nb[1], up_exps->nb[2], x_s1, x_s2, (uint64_t) d_ff, 0ull,
++        launch_mxfp4_regw_classes<false, nv_bfloat16, false, OUT_BUCKET_F16_CLAMPED_RELU2>(
++            static_cast<const uint8_t *>(up_exps->data), static_cast<const nv_bfloat16 *>(latent->data), h_bucket,
++            rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2, rs.n_tiles, rs.claims,
++            d_ff, d_in, n_expert_used, ne11, x_s1, x_s2, static_cast<uint64_t>(d_ff), 0ull,
+             relu_clamp, inv_relu_clamp, stream);
+     }
+ 
+-    // Reset claims for down_exps (reuse identical tiles & bucket!).
+-    CUDA_CHECK(cudaMemsetAsync(rs.claims, 0, 4 * sizeof(int32_t), stream));
++    // Reset claims for W2 (reuse identical tiles & bucket!).
++    CUDA_CHECK(cudaMemsetAsync(rs.claims, 0, 6 * sizeof(int32_t), stream));
+ 
+-    // 3. down_exps F16 WMMA reading contiguous bucket-sorted F16 h_bucket -> scatter F32 down->data.
+-    launch_mxfp4_wmma_classes<_Float16, true, OUT_SCATTER_F32>(
+-        (const uint8_t *) down_exps->data, h_bucket, down->data,
+-        rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.n_tiles, rs.claims,
+-        d_out, d_ff, n_expert_used, 1,
+-        down_exps->nb[1], down_exps->nb[2], (uint64_t) d_ff, 0ull, down_y_s1, down_y_s2,
++    // 3. W2 (pair-plane + Transpose4 + ReLU^2 zero-block skip) reading contiguous bucket-sorted F16 h_bucket -> scatter F32 down->data.
++    launch_mxfp4_regw_classes<true, _Float16, true, OUT_SCATTER_F32>(
++        static_cast<const uint8_t *>(down_exps->data), h_bucket, down->data,
++        rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2, rs.n_tiles, rs.claims,
++        d_out, d_ff, n_expert_used, 1, static_cast<uint64_t>(d_ff), 0ull, down_y_s1, down_y_s2,
+         0.0f, 0.0f, stream);
+ 
+     return 6;
+diff --git a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh b/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh
+index fe94d9237..55c10ea39 100644
+--- a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh
++++ b/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh
+@@ -53,17 +53,17 @@ static __global__ void w2_repack_to_pair_planes_kernel(
+     }
+ }
+ 
+-static inline std::mutex & repacked_w2_mutex() {
++inline std::mutex & repacked_w2_mutex() {
+     static std::mutex m;
+     return m;
+ }
+ 
+-static inline std::unordered_set<const void *> & repacked_w2_set() {
++inline std::unordered_set<const void *> & repacked_w2_set() {
+     static std::unordered_set<const void *> s;
+     return s;
+ }
+ 
+-static inline bool is_w2_repack_disabled() {
++inline bool is_w2_repack_disabled() {
+     static const bool disabled = []() {
+         const char * env = getenv("GGML_CUDA_DISABLE_W2_SPARSE_REPACK");
+         return env != nullptr && atoi(env) != 0;
+@@ -71,7 +71,7 @@ static inline bool is_w2_repack_disabled() {
+     return disabled;
+ }
+ 
+-static inline bool is_w2_repack_eligible(const ggml_tensor * w2) {
++inline bool is_w2_repack_eligible(const ggml_tensor * w2) {
+     if (is_w2_repack_disabled()) {
+         return false;
+     }
+@@ -85,13 +85,17 @@ static inline bool is_w2_repack_eligible(const ggml_tensor * w2) {
+         return false;
+     }
+     const ggml_tensor * root = w2->view_src ? w2->view_src : w2;
+-    if (!root->buffer || ggml_backend_buffer_get_usage(root->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++    static const bool allow_any = []() {
++        const char * env = getenv("GGML_CUDA_TEST_REPACK_ANY");
++        return env != nullptr && atoi(env) != 0;
++    }();
++    if (!root->buffer || (!allow_any && ggml_backend_buffer_get_usage(root->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
+         return false;
+     }
+     return true;
+ }
+ 
+-static inline bool is_w2_repacked(const ggml_tensor * w2) {
++inline bool is_w2_repacked(const ggml_tensor * w2) {
+     if (!w2 || !w2->data) {
+         return false;
+     }
+@@ -101,7 +105,7 @@ static inline bool is_w2_repacked(const ggml_tensor * w2) {
+ 
+ // Lazily repack a WEIGHTS-buffer W2 tensor in-place on GPU (0 B persistent extra RAM).
+ // Safe to call during graph execution (only runs once per weight tensor; skipped during HIP graph capture).
+-static inline bool ensure_w2_repacked_inplace(ggml_backend_cuda_context & ctx, const ggml_tensor * w2) {
++inline bool ensure_w2_repacked_inplace(ggml_backend_cuda_context & ctx, const ggml_tensor * w2) {
+     if (!is_w2_repack_eligible(w2)) {
+         return false;
+     }
+@@ -146,3 +150,147 @@ static inline bool ensure_w2_repacked_inplace(ggml_backend_cuda_context & ctx, c
+ }
+ 
+ } // namespace nemochonk_w2_layout
++
++// In-place MXFP4 W1 (ffn_up_exps: [K=768, N=4096, E=512]) 16B-aligned chunk-major layout.
++// Exact same byte footprint as standard row-major block_mxfp4 (4096 * 24 * 17 = 1,671,168 bytes / expert -> 0 B extra RAM):
++//   - Offset 0 .. 1,572,864: qs[6 chunks][4096 rows][4 blocks][16 bytes] (16B-aligned uint4 loads per block!)
++//   - Offset 1,572,864 .. 1,671,168: ex[6 chunks][4096 rows][4 bytes] (1 coalesced uint32_t per row per chunk!)
++namespace nemochonk_w1_layout {
++
++constexpr int W1_K         = 768;
++constexpr int W1_N         = 4096;
++constexpr int W1_BLOCKS    = W1_K / QK_MXFP4; // 24
++constexpr int W1_CHUNKS    = W1_BLOCKS / 4;   // 6
++constexpr int W1_QS_BYTES  = W1_CHUNKS * W1_N * 4 * 16; // 1,572,864
++constexpr int W1_EX_BYTES  = W1_CHUNKS * W1_N * 4;      //    98,304
++constexpr int W1_EXP_BYTES = W1_QS_BYTES + W1_EX_BYTES; // 1,671,168 == 4096 * 24 * 17
++
++static_assert(W1_EXP_BYTES == W1_N * W1_BLOCKS * (int) sizeof(block_mxfp4), "W1 chunk-major layout must match block_mxfp4 byte size");
++
++// Copy 1 expert from standard row-major block_mxfp4 into scratch in 16B-aligned chunk-major layout.
++// Also canonicalizes -0 nibbles (0x8) to +0 (0x0).
++// Grid: (W1_CHUNKS, 1, 1), Block: (256, 1, 1).
++__launch_bounds__(256, 2)
++static __global__ void w1_repack_to_chunk_major_kernel(
++        const block_mxfp4 * __restrict__ src_exp,
++        uint8_t           * __restrict__ dst_exp) {
++    const int c   = static_cast<int>(blockIdx.x); // 0..5
++    const int tid = static_cast<int>(threadIdx.x);
++
++    uint8_t * dst_qs = dst_exp + static_cast<int64_t>(c) * W1_N * 64;
++    uint8_t * dst_ex = dst_exp + W1_QS_BYTES + static_cast<int64_t>(c) * W1_N * 4;
++
++    for (int r = tid; r < W1_N; r += 256) {
++        const block_mxfp4 * src_row = src_exp + static_cast<int64_t>(r) * W1_BLOCKS + c * 4;
++        uint8_t * row_qs = dst_qs + static_cast<int64_t>(r) * 64;
++        uint8_t * row_ex = dst_ex + static_cast<int64_t>(r) * 4;
++#pragma unroll
++        for (int bb = 0; bb < 4; ++bb) {
++            const block_mxfp4 blk = src_row[bb];
++            row_ex[bb] = blk.e;
++#pragma unroll
++            for (int j = 0; j < 16; ++j) {
++                uint8_t b = blk.qs[j];
++                if ((b & 0x0Fu) == 0x08u) { b &= 0xF0u; }
++                if ((b & 0xF0u) == 0x80u) { b &= 0x0Fu; }
++                row_qs[bb * 16 + j] = b;
++            }
++        }
++    }
++}
++
++inline std::mutex & repacked_w1_mutex() {
++    static std::mutex m;
++    return m;
++}
++
++inline std::unordered_set<const void *> & repacked_w1_set() {
++    static std::unordered_set<const void *> s;
++    return s;
++}
++
++inline bool is_w1_repack_disabled() {
++    static const bool disabled = []() {
++        const char * env = getenv("GGML_CUDA_DISABLE_W1_REPACK");
++        return env != nullptr && atoi(env) != 0;
++    }();
++    return disabled;
++}
++
++inline bool is_w1_repack_eligible(const ggml_tensor * w1) {
++    if (is_w1_repack_disabled()) {
++        return false;
++    }
++    if (!w1 || w1->type != GGML_TYPE_MXFP4) {
++        return false;
++    }
++    if (w1->ne[0] != W1_K || w1->ne[1] != W1_N || w1->ne[2] < 64 || w1->ne[3] != 1) {
++        return false;
++    }
++    if (!ggml_is_contiguous(w1)) {
++        return false;
++    }
++    const ggml_tensor * root = w1->view_src ? w1->view_src : w1;
++    static const bool allow_any = []() {
++        const char * env = getenv("GGML_CUDA_TEST_REPACK_ANY");
++        return env != nullptr && atoi(env) != 0;
++    }();
++    if (!root->buffer || (!allow_any && ggml_backend_buffer_get_usage(root->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
++        return false;
++    }
++    return true;
++}
++
++inline bool is_w1_repacked(const ggml_tensor * w1) {
++    if (!w1 || !w1->data) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(repacked_w1_mutex());
++    return repacked_w1_set().count(w1->data) > 0;
++}
++
++// Lazily repack a WEIGHTS-buffer W1 tensor in-place on GPU (0 B persistent extra RAM).
++inline bool ensure_w1_repacked_inplace(ggml_backend_cuda_context & ctx, const ggml_tensor * w1) {
++    if (!is_w1_repack_eligible(w1)) {
++        return false;
++    }
++    {
++        std::lock_guard<std::mutex> lock(repacked_w1_mutex());
++        if (repacked_w1_set().count(w1->data) > 0) {
++            return true;
++        }
++    }
++#if defined(GGML_USE_HIP)
++    hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
++    if (hipStreamIsCapturing(ctx.stream(), &cap_status) == hipSuccess && cap_status != hipStreamCaptureStatusNone) {
++        return false;
++    }
++#endif
++
++    const int n_experts = static_cast<int>(w1->ne[2]);
++    cudaStream_t stream = ctx.stream();
++    ggml_cuda_pool_alloc<uint8_t> tmp(ctx.pool(), static_cast<size_t>(W1_EXP_BYTES));
++    uint8_t * base = reinterpret_cast<uint8_t *>(w1->data);
++
++    const dim3 grid_dims(W1_CHUNKS, 1u, 1u);
++    const dim3 block_dims(256u, 1u, 1u);
++    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, stream);
++
++    for (int e = 0; e < n_experts; ++e) {
++        uint8_t * exp_ptr = base + static_cast<int64_t>(e) * W1_EXP_BYTES;
++        ggml_cuda_kernel_launch(
++            w1_repack_to_chunk_major_kernel, launch_params,
++            reinterpret_cast<const block_mxfp4 *>(exp_ptr),
++            tmp.get());
++        CUDA_CHECK(cudaMemcpyAsync(exp_ptr, tmp.get(), W1_EXP_BYTES, cudaMemcpyDeviceToDevice, stream));
++    }
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++
++    {
++        std::lock_guard<std::mutex> lock(repacked_w1_mutex());
++        repacked_w1_set().insert(w1->data);
++    }
++    return true;
++}
++
++} // namespace nemochonk_w1_layout
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cu b/ggml/src/ggml-cuda/ssm-conv.cu
+index e51f0f8f5..f6094d5fa 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cu
++++ b/ggml/src/ggml-cuda/ssm-conv.cu
+@@ -208,6 +208,95 @@ static __global__ void ssm_conv_state(const ggml_cuda_ssm_conv_state<T> args, co
+     }
+ }
+ 
++// Vectorized float4 ssm_conv_state: 4 channels/thread (512 channels/WG), 0 spills, 0 LDS.
++template <size_t threads, size_t d_conv>
++static __global__ void __launch_bounds__(threads) ssm_conv_state_f4(
++        const ggml_cuda_ssm_conv_state<float> args, const float * __restrict__ w_ptr, const int src1_nb1,
++        float * __restrict__ dst, const int dst_nb1, const int dst_nb2, const int64_t n_t) {
++    ggml_cuda_pdl_lc();
++    const int tid  = threadIdx.x;
++    const int bidx = blockIdx.x;
++    const int bidy = blockIdx.y;
++
++    const int64_t t_begin = (int64_t) blockIdx.z * conv_state_seg;
++    const int64_t t_end   = min(n_t, t_begin + conv_state_seg);
++    if (t_begin >= n_t) {
++        return;
++    }
++
++    const int64_t c4 = ((int64_t) bidy * threads + tid) * 4;
++
++    const int stride_w  = src1_nb1 / (int) sizeof(float);
++    const int stride_y4 = (dst_nb1 / (int) sizeof(float)) >> 2;
++    const int x_st4     = (int) (args.x_st >> 2);
++    const int s_sj4     = (int) (args.state_sj >> 2);
++    const int st_sj4    = (int) (args.store_sj >> 2);
++
++    const float *  w_base  = w_ptr + c4 * stride_w;
++    float4 *       y_base4 = reinterpret_cast<float4 *>((char *) dst + bidx * dst_nb2) + (c4 >> 2);
++    const float4 * s_seq4  = reinterpret_cast<const float4 *>(args.state + bidx * args.state_ss + c4);
++    const float4 * x_seq4  = reinterpret_cast<const float4 *>(args.x + bidx * args.x_ss + c4);
++
++    float4 w[d_conv];
++    ggml_cuda_pdl_sync();
++#pragma unroll
++    for (size_t j = 0; j < d_conv; j++) {
++        w[j] = make_float4(
++            w_base[0 * stride_w + j],
++            w_base[1 * stride_w + j],
++            w_base[2 * stride_w + j],
++            w_base[3 * stride_w + j]);
++    }
++
++    float4 win0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    float4 win1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    float4 win2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    if (t_begin == 0) {
++        const int64_t jc0 = args.cols ? args.cols[bidx * args.cols_ss + 0] : 0;
++        const int64_t jc1 = args.cols ? args.cols[bidx * args.cols_ss + 1] : 1;
++        const int64_t jc2 = args.cols ? args.cols[bidx * args.cols_ss + 2] : 2;
++        win0 = s_seq4[jc0 * s_sj4];
++        win1 = s_seq4[jc1 * s_sj4];
++        win2 = s_seq4[jc2 * s_sj4];
++    }
++
++    const auto col4 = [&](const int64_t k) -> float4 {
++        if (k < 3) {
++            return k == 0 ? win0 : (k == 1 ? win1 : win2);
++        }
++        return x_seq4[(k - 3) * x_st4];
++    };
++
++    float4 x0 = col4(t_begin + 0);
++    float4 x1 = col4(t_begin + 1);
++    float4 x2 = col4(t_begin + 2);
++    for (int64_t i = t_begin; i < t_end; i++) {
++        const float4 x3 = col4(i + 3);
++
++        const float sx = fmaf(x3.x, w[3].x, fmaf(x2.x, w[2].x, fmaf(x1.x, w[1].x, x0.x * w[0].x)));
++        const float sy = fmaf(x3.y, w[3].y, fmaf(x2.y, w[2].y, fmaf(x1.y, w[1].y, x0.y * w[0].y)));
++        const float sz = fmaf(x3.z, w[3].z, fmaf(x2.z, w[2].z, fmaf(x1.z, w[1].z, x0.z * w[0].z)));
++        const float sw = fmaf(x3.w, w[3].w, fmaf(x2.w, w[2].w, fmaf(x1.w, w[1].w, x0.w * w[0].w)));
++        y_base4[i * stride_y4] = make_float4(
++            ggml_cuda_op_silu_single(sx),
++            ggml_cuda_op_silu_single(sy),
++            ggml_cuda_op_silu_single(sz),
++            ggml_cuda_op_silu_single(sw));
++        x0 = x1;
++        x1 = x2;
++        x2 = x3;
++    }
++
++    if (t_begin > 0) {
++        return;
++    }
++    float4 * store4 = reinterpret_cast<float4 *>(args.store + bidx * args.store_ss + c4);
++    const int64_t first = (int64_t) d_conv - 1 + n_t - args.n_dst;
++    for (int64_t k = 0; k < args.n_dst; k++) {
++        store4[k * st_sj4] = col4(first + k);
++    }
++}
++
+ template <typename T>
+ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state<T> & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst) {
+     const int64_t nc  = conv_w->ne[0];
+@@ -223,6 +312,27 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
+     GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && conv_w->nb[0] == sizeof(float));
+     GGML_ASSERT(silu_dst->nb[0] == sizeof(T));
+ 
++    if constexpr (std::is_same_v<T, float>) {
++        const bool aligned_f4 =
++            (nr % (threads * 4) == 0) &&
++            (args.state_sc == 1) && (args.store_sc == 1) &&
++            ((args.x_st & 3) == 0) && ((args.x_ss & 3) == 0) &&
++            ((args.state_sj & 3) == 0) && ((args.state_ss & 3) == 0) &&
++            ((args.store_sj & 3) == 0) && ((args.store_ss & 3) == 0) &&
++            ((silu_dst->nb[1] & 15) == 0) && ((silu_dst->nb[2] & 15) == 0) &&
++            (((uintptr_t) args.x & 15u) == 0u) &&
++            (((uintptr_t) args.state & 15u) == 0u) &&
++            (((uintptr_t) args.store & 15u) == 0u) &&
++            (((uintptr_t) silu_dst->data & 15u) == 0u);
++        if (aligned_f4) {
++            const dim3 blocks(n_s, nr / (threads * 4), (n_t + conv_state_seg - 1) / conv_state_seg);
++            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
++            ggml_cuda_kernel_launch(ssm_conv_state_f4<threads, 4>, launch_params, args, (const float *) conv_w->data, (int) conv_w->nb[1],
++                                    (float *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
++            return;
++        }
++    }
++
+     const dim3 blocks(n_s, nr / threads, (n_t + conv_state_seg - 1) / conv_state_seg);
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
+     ggml_cuda_kernel_launch(ssm_conv_state<T, threads, 4>, launch_params, args, (const float *) conv_w->data, (int) conv_w->nb[1],
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 222cc02b3..cad619336 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -445,8 +445,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+         return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
+                 width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
+     };
+-    auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
+-    auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
++    // Single-pass ggml_l2_norm replaces rms_norm + scale (halves L2-norm DRAM traffic and kernel launches).
++    auto * q     = ggml_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
++    auto * k     = ggml_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
+     auto * value = part(h*d*(1 + r), v, r);
+     ggml_tensor * beta_raw  = nullptr;
+     ggml_tensor * alpha_raw = nullptr;
+-- 
+2.98.0
+

@@ -26,10 +26,15 @@ Measured on idle Gorgon Halo (AMD Ryzen AI Max+ PRO 495 / Radeon 8065S `gfx1151`
 3. **Prefill-Boost v1/v2 (`d5e7015d6` -> `8fc4b357c`)**:
    - Inline `v_perm_b32` MXFP4 LUT inside `mmq-load-tiles.cuh` (accelerating #1 prefill kernel `mul_mat_q<MXFP4>`), ported Glimmer 1.5 wide `BM=128xBN=64xBK=64` Q4_K WMMA prefill (`mmq-q4k-rdna3-5.cu`, 0 spills), `[blk_min, blk_max)` KV bounds & `R <= 4096` in `fattn-gqa16-d256`, 100% `HC_WRITE` fusion (`nemochonk.cpp` op ordering), fused prefill `clamped_relu2 + quantize_mmq_q8_1` (`softcap=0, relu_sqr=0`), coalesced `v_perm_b32` MMVQ routing for `f=4096` decode MoE (`+7.7 tok/s` vs strided custom kernel), and opt-in `LLAMA_IU4_PREFILL=1` (`Q8_0`/`Q4_K` FWHT-256 IU4 GEMM).
    - Lifted `pp4096` to **1,301.3 tok/s** (`+53.2%` lossless) / **1,358.5 tok/s** (`+59.9%` IU4) and `tg256` AR to **47.72 tok/s** (`+50.3%`).
-4. **High-Concurrency & `v3-final`**:
+4. **High-Concurrency & `v3-final` (PR #1, `bdede3001`)**:
    - Streaming sub-block `mul_mat_q_few_hip_multi<Q4_K, 2/3>` (`M=17..48`, 0 spills) bypassing the 2.19x stock `mul_mat_q<Q4_K>` cliff; coalesced `float4` `mul_mat_f32_narrow_rdna35_kernel<16/32>` (`F32 M=9..64`, 0 spills) bypassing the 3.6–4.6x `rocBLAS` SGEMM cliff on `ffn_gate_inp [3072, 512]`.
    - Parallel per-slot AR sampling & speculative verification across up to 16 CPU threads (reclaiming ~11 ms/round of GPU-idle stall), pruned post-verify MTP `process_verified()`, and `1024`-token NemoChonk KV pad buckets (4x fewer HIP graph invalidations).
    - Fused `hc_read_rms_norm_f32_kernel<true, true>` `Q8_1` scratch output + `--requant-head-q6k` -> **`pp4096` 1,317.6 / 1,378.4 tok/s**, **`tg256` AR 49.82 tok/s**, **`-np 16` AR 200.31 agg wall / 217.4 agg decode tok/s**.
+5. **Wave 2 + Wave 2D + Wave 2E Integrated (PR #2, `nemochonk-w2e-integrated` @ `d8f7472e6`)**:
+   - **Wave 2 (`8e30e271c`)**: ReLU2-sparse pair-plane W2 MoE + `M=1..16` grouped MoE + `Q4_K M=2..4` MMVQ fix + LoadOnce NT loads + exact Cauchy-Schwarz `Q4_G64` head screen (`M<=4`) + BF16 routers + load-time GDP QKV+BA concat + Coupled Philox4x32 Gumbel-Max sampling.
+   - **Wave 2D (`ce1a7e8c0`)**: In-place W1 repack + 40+ TFLOPS F16 WMMA Reg-W MXFP4 MoE prefill (slashing MXFP4 MoE from `>1,100 ms` to **`387.2 ms/pass`**) + vectorized `ssm_conv_state_f4` / `gdp3_prefill_hip_kernel` / single-pass `ggml_l2_norm`.
+   - **Wave 2E (`d8f7472e6`)**: Coalesced LDS-transpose `pack_x_f32_to_f16_panel_kernel` (`23 VGPRs, 0 spills`) + dequant-once-to-F16 (`Q4_K` & `Q8_0`, 0 persistent extra RAM) + bank-aware local-`panel_sync()` `f16_tile_product_256x128_kernel` (`232 VGPRs, 0 spills`, slashing dense prefill **2.19x** from `1,347.1 -> 616.4 ms/pass`, eliminating `quantize_mmq_q8_1` to `0 ms`), plus fused `HC_WRITE + 1x/2x HC_READ_RMS_NORM` (`226.1 -> 137.3 ms/pass`, `-39%`) and `-b 4096 -ub 4096` `fattn-gqa16-d256` fix.
+   - **All-time Gorgon Halo records (`d8f7472e6`)**: **`pp4096` 2,071.40 tok/s** (**2.44x** Phase 0; **2,057.24** on full `Q8_0` trunk!), **`pp16384` 2,038.10** (**2.53x**), **`pp32768` 1,977.78** (**2.66x**), **`-np 1` `agentic_multiturn` 71.50 eval** (**2.25x** Phase 0, lossless `Q8_0` head), **`-np 8` AR 196.24 decode**, **`-np 16` AR 272.80 decode / 247.36 wall** (`diff = 0.0000` `HLB=0/1` PPL `5.0989`, `0` GDP splits).
 
 ---
 
