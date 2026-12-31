@@ -61,10 +61,11 @@ Config: `d2t-48k-corpus-n2`, `--requant-trunk-q4k --kv-unified --cache-prefill-p
 
 > **Concurrency Crossover Guidance**: Use **`d2t-48k-corpus-n2` (`--spec-draft-sampling probabilistic --spec-draft-n-max 2`) for `-np 1..4`** (`61.7–73.9 eval` at `-np 1`, `141.0–146.2 agg decode / 129.9–131.0 agg wall` at `-np 4`), and **pure `AR` for `-np >= 8`** (`194.8` at `-np 8`, `238.8` at `-np 12`, `271.1 agg decode / 247.1 agg wall` at `-np 16`).
 
-### 5. Strix Halo Snapshot & XDNA 2 NPU Co-Prefill A/B
+### 5. Strix Halo Snapshot, XDNA 2 NPU A/B, & Controlled Negative Results
 
 - **Strix Halo (`gfx1151`, shared/noisy)**: `56ee60c5f` verified **771/771** `MUL_MAT` ops PASS, `5.1111` PPL (`HLB=0 vs 1` `diff = 0.0`), `-np 12 AR` **178.24 agg wall / 192.8 agg decode tok/s** and `full262k-n2` **158.82 agg wall / 172.7 agg decode tok/s** (`0` GDP splits).
-- **XDNA 2 NPU Co-Prefill (Gorgon Halo, `/dev/accel/accel0`, XRT 2.25.0)**: **0 faults, 0 crashes** across all 9 runs; restricting offload to the 28 Shortcut-MoE `ffn_down_shexp` layers hides 100% of `121.2 ms/ubatch` NPU latency (`+0.30%..+0.52%` at `pp16384` even with a `10.6×` zero-padded xclbin). See [`docs/research/findings-and-roofline.md`](docs/research/findings-and-roofline.md) for the native `peano` xclbin roadmap and controlled Wave 4 negative results.
+- **XDNA 2 NPU Co-Prefill (Gorgon Halo, `/dev/accel/accel0`, XRT 2.25.0)**: **0 faults, 0 crashes** across all 9 runs; restricting offload to the 28 Shortcut-MoE `ffn_down_shexp` layers hides 100% of `121.2 ms/ubatch` NPU latency (`+0.30%..+0.52%` at `pp16384` even with a `10.6×` zero-padded xclbin).
+- **Controlled Negative Results & Ruled-Out Approaches (15 documented experiments)**: All 7 Wave 4 MoE prefill negative experiments (direct fused `W1->LDS->W2` `827–1,116 ms`, sparse `ReLU²` `W2` `v_dot2_f32_f16` `1.46×–1.87×` slower even on real `wiki.test.raw`, `OUT_WEIGHTED_ATOMIC_F32` `+28 ms/pass`, single-class `TM=80` `679 ms`, `W1` LDS `PairTable` LUT `200.9 vs 195.5 ms`, `W1 NA=7`/`BN=512`/`NA=4 SingleBuf` `304–351 ms`, and default `E4M4` on `W2 NA=7` `-32.9 t/s`) plus 8 Wave 1–3 ruled-out/gated approaches (`LLAMA_IU4_PREFILL=1`, `hipBLAS` dense prefill, `nemochonk_head_screen` at `M>=5`, grouped MXFP4 at `M>=17`, `LLAMA_SPEC_CONF_EXIT`, naive ID-order `d2t-32k`, `greedy` MTP drafting, and zero-padded NPU xclbins) are tabulated with exact measurements and root causes in [`docs/research/findings-and-roofline.md#6-controlled-negative-results--ruled-out-approaches-gfx1151`](docs/research/findings-and-roofline.md#6-controlled-negative-results--ruled-out-approaches-gfx1151).
 
 ---
 
