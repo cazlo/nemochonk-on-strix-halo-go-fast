@@ -39,6 +39,19 @@ Measured on idle Gorgon Halo (AMD Ryzen AI Max+ PRO 495 / Radeon 8065S `gfx1151`
    - **Persistent F16 `w_panel` Cache + Sibling `x_panel` Dedup (`--cache-prefill-panels`)**: Eliminates steady-state `dequant_q4_K` / `dequant_q8_0` (`0.0 ms/pass`) and wires `101/101` `hc_write_read_rms_norm` / `hc_read_rms_norm` calls to emit fused F16 `x_panel` directly (`pack_x` slashed **-68.4%** from `104.55 -> 32.99 ms/pass`).
    - **32/32 `SSM_CONV_QKV_L2NORM` Fusion + Dual-Issue RDNA 3.5 `gdp3_prefill_v2`**: Unified matcher hits all 32/32 layers (`63 VGPRs, 0 spills`, `89.83 ms/pass`, `l2_norm=0 ms`, `cpy_scalar=0 ms`, down from `179.6 ms/pass`), and half-head/WG `kStage=8` odd-distance VGPR-paired dual-issue `v_dual_fmac_f32` `gdp3_prefill_v2` (`196 VGPRs, 0 spills`) slashes GDP prefill **2.22x** (`130.0 -> 58.59 ms/pass`).
    - **New All-Time Gorgon Halo Records (`4bbc6a2cf`)**: **`pp4096` 2,343.44 tok/s** (**2.76x** Phase 0; **2,342.88** on full `Q8_0` trunk!), **`pp16384` 2,309.64** (**2.86x**), **`pp32768` 2,233.45** (**3.00x Phase 0!**), **`tg256` 49.96** (`+57.3%`), **`-np 1` `agentic_multiturn` 75.30 eval** (**2.37x** Phase 0!), **`-np 4` `code` 141.48 agg decode / 130.93 agg wall**, **`-np 16` AR 271.44 agg decode / 246.80 agg wall** (`diff = 0.0000` `HLB=0/1` PPL `5.1042`, `0` GDP splits).
+7. **Wave 4 Integrated (PR #4, `nemochonk-w4-integrated` @ `576ca14da`)**:
+   - **Winners (0 VGPR/SGPR spills, 0 ScratchSize)**:
+     * **`W2 NA=7 KC=64 DoubleBuf`** (`213 VGPRs, 7 w/SIMD, 32.7 KB LDS`, 2 launches full/part, dead `s_wave_nz` removed) + 3-class `W1` SGPR `UniformBase` `load_a` + 3-inst hw `tanh` + parallel 256-thread longest-expert-first grouping (`1.61 ms/pass`) -> slashes `W2` by **`-19.5 ms/pass`** (`250.6 -> 231.08 ms/pass`), total MoE GEMM `488.75 ms/pass`.
+     * **Vectorized `float4` `moe_weighted_reduction`** (`17.16 ms/pass`) + opt-in unsigned `E4M4` 1-byte `h_bucket` (`GGML_ENABLE_MOE_E4M4=1`, `-168 MB` scratch VRAM, `5.1035` PPL `diff=0.0`; default stays 100% lossless F16 `h_bucket` because `32-bit` `global_load_b32` at `NA=7, kEl=2` is both faster and lossless!).
+     * **New All-Time Lossless Gorgon Halo Records (`576ca14da`)**: **`pp4096` 2,375.74 tok/s** (**2.80x** Phase 0; **2,373.11** on full `Q8_0` trunk), **`pp16384` 2,339.61** (**2.90x**), **`pp32768` 2,258.61** (**3.04x Phase 0!**), **`-np 1` `agentic_multiturn` 63.22 agg wall** (new all-time agg wall record), **`-np 4` `agentic_multiturn` 146.16 agg decode**, **`5.0999` PPL** (`HLB=0/1 diff = 0.0000`, `-0.0043` better than Wave 3).
+   - **Controlled Negative Results (all 0-spill verified on `gfx1151`, cleanly discarded)**:
+     1. *Direct fused `W1 -> LDS -> W2`* (`TM=32` reg-acc `827.7 ms`; `1-WG-per-expert` `wg_y` `1,116.3 ms`): `acc_w2` register pressure or `16×` `wg_y` RMW exceeds 1× `h_bucket` W+R.
+     2. *Single-class `W1 NA=5 / TM=80 / KC=64`* (`679.0 ms`): `~45%` padding waste vs `~8%` for 3-class `TM=16/32/48`.
+     3. *`W1` 1 KB LDS `PairTable` LUT* (`200.9` vs `195.5 ms`): random-index LDS bank conflicts lose to register `v_perm_b32` `fp4_lookup`.
+     4. *`W1 BN=512 KC=64` (`350.9 ms`) & SingleBuf `NA=4 KC=128` (`313.3 ms`)*: `DoubleBuf KC=128` (`6` barriers, `8 w/SIMD`) beats both.
+     5. *Sparse `ReLU²` `W2` (`v_dot2_f32_f16`, `140 VGPRs, 10 w/SIMD`)*: `332.1 ms/pass` on `pp4096` (`1.46×` slower) and `137.4` vs `73.5 ms` on real `wiki.test.raw -c 2048` (`1.87×` slower) — `v_wmma_f32_16x16x16_f16` (`256` FLOPs/clk/SIMD) beats `v_dot2_f32_f16` (`64` FLOPs/clk/SIMD) even on real text.
+     6. *Fused `OUT_WEIGHTED_ATOMIC_F32` in `W2` epilogue*: `+28 ms/pass` slower than `OUT_SCATTER_F32` + `moe_weighted_reduction` due to uncoalesced global FP32 atomics.
+     7. *`W1` at `NA=7` (`KC=64` `304 ms` / `KC=128 SingleBuf` `317 ms`)*: `NA=7` `h_bucket` write footprint (`36 MB > 32 MB` MALL) + `5.3×` more unit boundaries loses to 3-class `NA=1/2/3 KC=128 DoubleBuf`.
 
 ---
 
