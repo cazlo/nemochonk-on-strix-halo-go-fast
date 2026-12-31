@@ -43,14 +43,17 @@ Config: `d2t-48k-corpus-n2`, `--requant-trunk-q4k --kv-unified --spec-draft-samp
 | **`prose_thinking`** | **61.14** | **58.53** | 323.6 | 338 ms | 40.9% / 1.81 |
 | **`agentic_multiturn`** | **71.50** (**2.25×** Phase 0) | **59.71** | 479.5 | 555 ms | 51.3% / 2.15 |
 
-### 4. `-np 4, 8, 12, 16` Continuous-Queue AR Code Scaling (Gorgon Halo, Wave 2E `d8f7472e6`, `35s`, `0` GDP Splits)
+### 4. `-np 4, 8, 12, 16` Multi-Slot Continuous-Queue Scaling: AR vs MTP-2 (Gorgon Halo, Wave 2E `d8f7472e6`, `35s`, `0` GDP Splits)
 
-| `-np` | Per-Slot Eval tok/s | Agg Decode tok/s | Agg Wall tok/s | Gain vs PR #1 `v3-final` |
-|---:|---:|---:|---:|---:|
-| **4** | **32.98** | **131.91** | **121.82** | **+17.2% wall / +18.8% decode** |
-| **8** | **24.53** | **196.24** | **179.75** | **+27.8% wall / +29.8% decode** |
-| **12** | **20.05** | **240.57** | **218.78** | **+22.7% wall / +24.4% decode** |
-| **16** | **17.05** | **272.80** | **247.36** | **+23.5% wall / +25.5% decode** |
+| `-np` | Workload | `AR` (Eval / Agg Decode / Agg Wall) | `d2t-48k-corpus-n2` (`probabilistic`, Eval / Agg Decode / Agg Wall, Acc / Len) | `full262k-n2` (`probabilistic`, Eval / Agg Decode / Agg Wall) | Winner |
+|---:|---|---:|---:|---:|---|
+| **4** | `code` | 32.98 / 131.91 / 121.82 | **34.65 / 138.61 / 127.84** (52.0% / 2.04) | 33.69 / 134.77 / 124.81 | **`d2t-48k-corpus-n2`** (+5.1% dec / +4.9% wall) |
+| **4** | `agentic_multiturn` | — | **36.48 / 145.92 / 131.15** (60.4% / 2.21) | 35.04 / 140.16 / 126.96 | **`d2t-48k-corpus-n2`** (+10.6% dec vs AR) |
+| **8** | `code` | **24.53 / 196.24 / 179.75** | 21.05 / 168.42 / 155.93 (51.5% / 2.02) | 20.79 / 166.32 / 153.25 | **`AR`** (+16.5% dec / +15.3% wall) |
+| **12** | `code` | **20.05 / 240.57 / 218.78** | 17.19 / 206.22 / 177.68 (52.3% / 2.03) | — | **`AR`** (+16.7% dec / +23.1% wall) |
+| **16** | `code` | **17.05 / 272.80 / 247.36** | — | — | **`AR`** (+23.5% wall vs PR #1) |
+
+> **Concurrency Crossover Guidance**: Use **`d2t-48k-corpus-n2` (`--spec-draft-sampling probabilistic --spec-draft-n-max 2`) for `-np 1..4`** (`M_verify <= 12` stays in the `W1`-repacked grouped MoE path: `61.1–71.5 eval` at `-np 1`, `138.6–145.9 agg decode / 127.8–131.2 agg wall` at `-np 4`), and **pure `AR` for `-np >= 8`** (`196.2` at `-np 8`, `240.6` at `-np 12`, `272.8 agg decode / 247.4 agg wall` at `-np 16`).
 
 ### 5. Strix Halo Snapshot & XDNA 2 NPU Co-Prefill A/B
 
