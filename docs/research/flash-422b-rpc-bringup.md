@@ -249,8 +249,40 @@ Clean `llama-bench` sweeps (no `rocprofv3` tracing overhead, `LLAMA_CACHE_PREFIL
 ### Key Architectural Findings
 1. **Compute-normalized prefill roofline**: Flash-422B (`24.1B` active params) requires **`3.44×` more FLOPs/token** than Nano-95B (`7B` active params), placing Nano-95B's `2,376 t/s` efficiency at a `~690–750 t/s` single-GPU-equivalent ceiling on Flash-422B. `504.9 t/s` over 2.5GbE SSH already reaches **~70–73%** of that ceiling.
 2. **Micro-batch pipeline parallelism (`cparams.pipeline_parallel`) is already active over `ggml-rpc`**: `ggml-rpc` in `b13844` advertises `.async = true` and `.events = true`, and `rocprofv3` inter-chunk timestamps confirm Strix Halo's chunk `k+1` compute overlaps behind Gorgon Halo's `~705 ms` chunk `k`. The remaining **`~161 ms` inter-chunk gap** (`149.5–175.8 ms` in trace) is the synchronous `34.6 MB` FP32 3-stream activation transfer (`3 × 5,632 × 512 × 4 B`) over 2.5GbE SSH (`~215 MB/s`) because `ggml_backend_rpc_interface.cpy_tensor_async` is `NULL`.
-3. **Recommended production serving flags (2.5GbE LAN)**:
+3. **Recommended production serving flags**:
    - `-dev RPC0,ROCm0 -devd ROCm0 -ts 36,64 -sm layer -ngl 999 -ngld 99 -fit off -lm none`
    - `-fa on -ctk f16 -ctv f16 -c 32768 -b 2048 -ub 512 -np 1 -ctxcp 4 --kv-unified --requant-trunk-q4k`
    - `-md mtp-422b-d2t-48k.gguf --spec-type draft-mtp --spec-draft-sampling probabilistic --spec-draft-n-max 2 --spec-draft-p-min 0.0`
    - Environment (both nodes): `LLAMA_CACHE_PREFILL_PANELS=1 LLAMA_CACHE_PREFILL_PANELS_RESERVE_GB=2 GGML_CUDA_DISABLE_HEAD_SCREEN=1` + `power_dpm_force_performance_level=high`.
+
+---
+
+## 9. Direct 40 Gbps Thunderbolt 4 / USB4 Interconnect Results
+
+Replacing the 2.5GbE SSH tunnel (`~215 MB/s`, `~161 ms` synchronous inter-chunk transfer) with a direct point-to-point 40 Gbps USB4 / Thunderbolt 4 cable (`thunderbolt-net`, `20.0 Gb/s × 2 lanes` PHY, `mtu 65520`, direct TCP over `<tb4-rpc-ip>:50053` with zero LAN exposure and zero SSH encryption overhead):
+- **Measured raw TCP throughput (`thunderbolt-net`)**: **`19.55–19.66 Gbps` (`~2,445–2,457 MB/s`)** unidirectional (`~0.50 ms` RTT) — **11.4× faster** than 2.5GbE SSH, cutting the `34.6 MB` inter-chunk activation copy from `~161 ms` down to **`~14 ms`**.
+
+### 9.1 `llama-bench` Apples-to-Apples (2.5GbE SSH vs. Direct Thunderbolt 4)
+
+Identical flags on both runs: `LLAMA_CACHE_PREFILL_PANELS=1 LLAMA_CACHE_PREFILL_PANELS_RESERVE_GB=2 GGML_CUDA_DISABLE_HEAD_SCREEN=1`, `--requant-trunk-q4k 1`, `-dev RPC0/ROCm0 -ts 36/64 -sm layer -lm none -fa 1 -ctk f16 -ctv f16 -b 2048 -ub 512 -r 2`, both APUs at `power_dpm_force_performance_level=high`:
+
+| Test | 2.5GbE SSH Tunnel | **Direct Thunderbolt 4 (`mtu 65520`)** | Delta |
+|---|---:|---:|---:|
+| **`pp2048`** | `504.88 ± 1.40 t/s` | **`576.98 ± 0.40 t/s`** | **+72.10 t/s (+14.3%)** |
+| **`pp4096`** | `390.47 ± 1.13 t/s` | **`431.20 ± 0.22 t/s`** | **+40.73 t/s (+10.4%)** |
+| **`tg64`** (pure AR) | `14.87 ± 0.01 t/s` | **`14.96 ± 0.00 t/s`** | **+0.09 t/s (+0.6%)** |
+
+The `pp2048` jump (`504.9 -> 577.0 t/s`, saving `~507 ms` across the 4 × 512-token chunks) matches the Section 8 roofline prediction (`~161 ms -> ~14 ms` per inter-chunk copy) within `< 0.1 t/s`, reaching **~80–83% of the single-GPU compute-normalized ceiling (`690–750 t/s`)** across two APUs.
+
+### 9.2 Live `llama-server` (`C2_mtp2_d2t48k_q4k`, `head_screen` OFF, Panel Cache ON)
+
+- **Warmup & short-prompt prefill** (`w46-tb4-hs-off` vs. `w46-final-hs-off` over 2.5GbE SSH):
+  - Warmup wall: `7,382 ms` → **`1,272 ms`** (**5.8× faster**)
+  - `P2` prefill (`85` tok): `30.03 t/s` → **`85.68 t/s`** (**2.85× faster**)
+  - `P3` prefill (`102` tok): `27.58 t/s` → **`92.64 t/s`** (**3.36× faster**)
+- **Steady-state long prefill & agentic replay** (`-ctk f16 -ctv f16`, `mtu 65520`, both APUs DPM `high`, warm load `178s`):
+  - **`4,037`-token steady-state prefill**: **`413.73 t/s`** (`9.76s` total)
+  - **`code_0`** (`81` prompt / `384` gen): **`80.82 t/s`** prefill, **`20.50 t/s`** MTP-2 decode (`48.78 ms/tok`)
+  - **`agent_0` turn 1** (`213` prompt / `62` gen): **`150.54 t/s`** prefill, **`23.35 t/s`** MTP-2 decode (`42.83 ms/tok`)
+  - **`agent_0` turn 2** (`245` prompt / `320` gen): **`132.37 t/s`** prefill, **`19.32 t/s`** MTP-2 decode (`51.76 ms/tok`)
+- **Decode takeaway**: Under pipeline parallelism (`-sm layer`), decode only transfers `~67 KB/step` across the single pipeline boundary, so decode remains memory-bandwidth-bound (`14.96 t/s` AR, `19.3–23.4 t/s` MTP-2). Unlocking higher decode throughput across two asymmetric APUs requires exploring asymmetric TP/EP (tensor/expert parallelism) rather than faster PP links.
