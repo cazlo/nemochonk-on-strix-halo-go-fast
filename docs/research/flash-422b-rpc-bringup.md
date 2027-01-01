@@ -189,5 +189,45 @@ Measured via `llama-bench -p 512,2048 -n 64 -r 1 -dev RPC0/ROCm0 -ts 36/64 -sm l
 ### 6.2 Three Root-Cause Discoveries Targeted for Wave 4.6
 
 1. **`mxfp4_regw_moe_kernel` had `0` calls (46.6% of prefill)**: `nemochonk_mxfp4_layout.cuh` hardcodes `w2->ne[0] != W2_K || w2->ne[1] != W2_N` (Nano-95B's `768/512/4096`), rejecting Flash-422B's `K=1536, d_ff=7168`. This blocked both Wave 4 `mxfp4_regw_moe_kernel` prefill and `nemochonk_moe_w2_sparse_pairs` decode.
-2. **`nemochonk_head_screen<5632>` regressed decode (`9.90 ms/tok` vs `~5.75 ms/tok` raw `Q8_0`)**: `rescore_kernel` alone took `6.66 ms/tok`, indicating nearly the full `262,144` vocab survived coarse screening.
-3. **`hc_write_read_rms_norm` had `0` calls** while `hc_read_rms_norm` fired `6,075` times (`397.2 ms` total) — needs diagnosis of why `fusion.cu` failed to match the 422B HC write+read graph pattern.
+2. **`nemochonk_head_screen<5632>` regressed `llama-bench` `tg64` (`9.90 ms/tok` vs `~5.75 ms/tok` raw `Q8_0`)**: Root-cause audit confirmed `nemochonk_head_screen<5632>` is mathematically bug-free (`coarse` hits `242 GB/s`), but `llama-bench` feeds random token IDs (flat logits), and Flash-422B's `output.weight` has 30% smaller logit std (`1.27` vs `1.82` on Nano-95B) at the same `CS_bound` (`~9.9`), making `CS_bound / logit_std` 38% looser (`7.80×` vs `5.66×`).
+3. **`hc_write_read_rms_norm` and `hc_write_f32` had `0` calls**: Two compounding causes discovered — (a) `fusion.cu` required `convert_scratch == nullptr` even for `ne[1] > MMVQ_MAX_BATCH_SIZE`, and (b) one `HC_WRITE` weight tensor on Flash-422B is **`BF16`**, which `ggml_cuda_match_hc_write` rejected, dropping all 57 sites into `mul_mat_small_k<bf16>` + `k_bin_bcast` (`~213 ms` excl in `pp2048`).
+
+---
+
+## 7. Wave 4.6 Fixes, Stale HIP-Graph RCA, & Final Results
+
+### 7.1 Wave 4.6 Changes (Included in `patches/0030-*`, 13 Files Under `ggml/src/ggml-cuda/`)
+1. **Runtime `(K, N)` MXFP4 W1/W2 In-Place Repack (`nemochonk_mxfp4_layout.cuh`, `nemochonk_moe_prefill_wmma.cu`, `nemochonk_moe.cu`)**: Generalized W1 (`K < N`, `1536×7168`) and W2 (`K > N`, `7168×1536`) layouts, raised `NEMOCHONK_MOE_MAX_F_INTER` to `8192`, unlocking both Wave 4 `mxfp4_regw_moe_kernel` prefill and ReLU²-sparse pair-plane W2 decode.
+2. **BF16 `HC_WRITE` + `HC_WRITE_READ` Fusion (`fusion.cu`, `hc_residual.cu`)**: Added `BF16` weight support to `hc_write` / `hc_write_read_rms_norm` / `hc_read_rms_norm` and allowed non-null `convert_scratch` when `ne[1] > MMVQ_MAX_BATCH_SIZE`.
+3. **Un-shadowed `nemochonk_moe_grouped_mxfp4` (`mm.cu`)**: Routed `M=2..16` MXFP4 `MUL_MAT_ID` (MTP-2/3 verify) to `grouped_mxfp4` before `mmvq`.
+4. **Persistent-RPC & HIP-Graph Safety (`nemochonk_mxfp4_layout.cuh`, `ggml-cuda.cu`)**:
+   - Added `forget_w1_range()` / `forget_w2_range()` in `ggml_backend_cuda_buffer_free_buffer` and `buffer_clear` so persistent `ggml-rpc-server` processes never retain stale pointer entries across client reconnects.
+   - **Stale HIP-graph RCA**: When a `< 64`-token warmup captured a raw-`W1` `mmvq` HIP graph in `ctx_dft`'s `gf_res_prev[1]` and a subsequent `>= 64`-token prompt repacked `W1` in-place via `gf_res_prev[0]`, `ctx_dft` replayed the stale `mmvq` graph over chunk-major repacked `W1`, collapsing draft acceptance to `0.0%`. Fixed with a global atomic `nemochonk_mxfp4_layout::layout_epoch()` synced at the top of `ggml_backend_cuda_graph_compute()` to cleanly invalidate captured HIP graphs on any layout transition.
+
+Op-level gate (`test-backend-ops -b ROCm0 -o MUL_MAT_ID,HC_READ_RMS_NORM,HC_WRITE,NEMOCHONK_MOE_FUSED`): **1,830 / 1,830 PASS**, **0 VGPR spills** (`0 B` scratch across every kernel).
+
+### 7.2 `rocprofv3` Before vs After (`llama-bench`, `--requant-trunk-q4k 1`, `-b 2048 -ub 512`, 2.5GbE SSH)
+
+| Metric / Kernel | Wave 4.5 (`v1`) | **Wave 4.6 (`v2`)** | Delta |
+|---|---:|---:|---|
+| **`pp512`** | 283.32 t/s | **324.32 t/s** | **+14.5%** |
+| **`pp2048`** | 450.86 t/s | **488.03 t/s** | **+8.2%** (Gorgon Halo GPU time/512-tok chunk: `1,326 -> 704 ms`) |
+| **`tg64`** (under tracing) | 13.31 t/s | **14.03 t/s** | **+5.4%** |
+| `void mul_mat_q<` (generic MoE prefill) | `2,470.6 ms` (46.6%) | **`0 calls (0.00 ms)`** | **100% eliminated** |
+| `mxfp4_regw_moe_kernel` (`W1` + `W2`) | `0 calls` | **`920 calls`** | **Firing 100%** (~2.3× faster MoE prefill) |
+| `mul_mat_small_k` (`BF16`/`F32` HC write) | `182.8 ms` | **`0 calls (0.00 ms)`** | **100% eliminated** |
+| `hc_write_read_rms_norm` / `hc_write_f32` | `0 / 0 calls` | **`570 / 3,705 calls`** | **Firing 100%** |
+| `w2_sparse_pairs` (ReLU²-sparse W2 decode) | `0 calls` (`376.8 ms` dense) | **`1,495 calls` (`200.0 ms`)** | **1.88× faster W2 decode** |
+| `grouped_mxfp4` | `0 calls` | **`1,495 calls`** | **Firing 100%** |
+
+### 7.3 Final Real-Scenario A/B Results (`LLAMA_CACHE_PREFILL_PANELS=1 RESERVE_GB=2`, 2.5GbE SSH)
+
+| Config | `P1` Decode (`16` tok) | `P2` Reasoning (`512` tok) | `P3` Rust Code (`256` tok) | Draft Accept (`P1`/`P2`/`P3`) | Gain vs Initial `10.04` AR |
+|---|---:|---:|---:|---|---|
+| Initial `w4-integrated` AR (`Q8_0` trunk) | — | 10.01–10.04 | — | — | baseline (`1.00×`) |
+| Wave 4.5 `C2_mtp2_d2t48k_q4k` | 18.04 | 16.83 | 15.39 | 81.8% / 50.0% / 41.1% | +67.6% (`P2`), +53.3% (`P3`) |
+| **Wave 4.6 `B_ar_q4k`** (AR + `q4k`) | 14.58 | **14.77** | **14.87** | — | **+48.1%** pure AR |
+| **Wave 4.6 `C2_mtp2_d2t48k_q4k` (`head_screen` ON)** | **23.42** | **19.20** | **18.51** | 81.8% / 46.1% / 43.4% | **+91.2%** (`P2`), **+84.4%** (`P3`) |
+| **Wave 4.6 `C2_mtp2_d2t48k_q4k` (`head_screen` OFF)** ⭐ | 23.03 | **19.99** | **18.22** | 81.8% / 52.3% / 43.8% | **+99.1%** (`P2`), **+81.5%** (`P3`), **`-749 MiB` GTT** |
+
+*(Note: `P1` prefill wall time in fresh-server runs includes the one-time lazy in-place W1 repack on chunk 1; steady-state `pp2048` runs at **488.0 tok/s** even under `rocprofv3` tracing. Disabling `head_screen` via `GGML_CUDA_DISABLE_HEAD_SCREEN=1` is recommended on Flash-422B: it saves `749 MiB` of proxy GTT and trims total `P2+P3` wall time from `49.5s -> 46.5s`.)*
