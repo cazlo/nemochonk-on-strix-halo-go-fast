@@ -285,4 +285,47 @@ The `pp2048` jump (`504.9 -> 577.0 t/s`, saving `~507 ms` across the 4 × 512-to
   - **`code_0`** (`81` prompt / `384` gen): **`80.82 t/s`** prefill, **`20.50 t/s`** MTP-2 decode (`48.78 ms/tok`)
   - **`agent_0` turn 1** (`213` prompt / `62` gen): **`150.54 t/s`** prefill, **`23.35 t/s`** MTP-2 decode (`42.83 ms/tok`)
   - **`agent_0` turn 2** (`245` prompt / `320` gen): **`132.37 t/s`** prefill, **`19.32 t/s`** MTP-2 decode (`51.76 ms/tok`)
-- **Decode takeaway**: Under pipeline parallelism (`-sm layer`), decode only transfers `~67 KB/step` across the single pipeline boundary, so decode remains memory-bandwidth-bound (`14.96 t/s` AR, `19.3–23.4 t/s` MTP-2). Unlocking higher decode throughput across two asymmetric APUs requires exploring asymmetric TP/EP (tensor/expert parallelism) rather than faster PP links.
+- **Decode takeaway**: Under pipeline parallelism (`-sm layer`), decode only transfers `~67 KB/step` across the single pipeline boundary, so decode remains memory-bandwidth-bound (`14.96 t/s` AR, `19.3–23.4 t/s` MTP-2). Unlocking higher decode throughput across two asymmetric APUs requires asymmetric TP/EP (Section 10).
+
+---
+
+## 10. Shortcut-Overlapped Asymmetric MoE-TP=2 + Split LM Head & Pipelined Async RPC (`patches/0031-*`)
+
+Naive full-model TP=2 (`-sm tensor`) over `0.50 ms` Thunderbolt 4 TCP loses to PP=2 because `88–124` synchronous `GDP-3`/`DSA`/`shared_expert` AllReduces burn `29–53 ms/tok`. Instead, NemoChonk's **Shortcut-MoE** architecture computes `shortcut = hc_moe_read(streams)` *before* `GDP-3`/`DSA`, and the entire routed MoE depends only on `shortcut`:
+
+- **Asymmetric Placement** (`LLAMA_MOE_RPC_SPLIT=0.55`, `LLAMA_HEAD_RPC_SPLIT=0.48`, 256-aligned `d_ff` so both slices stay 100% eligible for Wave 4.6 W1/W2 repacking):
+  - **Strix Halo (`RPC0`)**: `55%` of routed MoE (`d_ff = 3840` of `7168`) + `48%` of `output.weight` (`~114 GiB` / `124.5 GiB`, zero KV/GDP/MTP).
+  - **Gorgon Halo (`ROCm0`)**: `45%` of routed MoE (`d_ff = 3328`) + `100%` of trunk/GDP/DSA/shared + `52%` of `output.weight` + `100%` MTP-48k + KV (`~110 GiB` / `163.8 GiB`, `~53 GiB` headroom).
+- **Graph Ordering & Pipelined Async RPC** (`patches/0031-rpc-nemochonk-Shortcut-Overlapped-Asymmetric-MoE-TP2.patch`):
+  - Hoists `moe_remote` on `RPC0` before `build_gdp`/`build_mqa` so `RPC0` + full TB4 RTT execute **concurrently** with `ROCm0`'s `GDP-3`/`DSA` + `shared_expert` + local `45%` MoE.
+  - Adds event-gated `ggml_backend_rpc_cpy_tensor_async` (`ROCm0 -> RPC0`), pipelined `ggml_backend_sched_prefetch_rpc_outputs` (`RPC0 -> ROCm0` `GET_TENSOR` issued *during* `ROCm0` Split C into pinned `ROCm_Host` staging buffers), single-packet TCP burst coalescing (all 5 RPC commands/layer in one packet inside `mtu 65520`), busy-spin `rpc_dispatcher`, `SO_BUSY_POLL`, and server-side `backends_dirty` sync skipping.
+  - Guards `gqa16_d256` sparse-gather to `n_q_groups == 1` so `GQA=32` Flash-422B runs cleanly past `L > 4096` with `-ctk f16 -ctv f16`.
+
+### 10.1 Flash-422B `llama-bench` Progression (`-ctk f16 -ctv f16 -ub 512`, DPM `high`)
+
+| Test | 2.5GbE SSH (PP=2) | TB4 `mtu 65520` (PP=2) | TB4 MoE-TP=2 (pre-async) | **TB4 MoE-TP=2 Async (`patch 0031`)** ⭐ | Gain vs PP=2 TB4 | Gain vs 2.5GbE |
+|---|---:|---:|---:|---:|---:|---:|
+| **`pp2048`** | `504.88 ± 1.40` | `576.98 ± 0.40` | `501.01 ± 34.44` | **`616.68 ± 29.87 t/s`** *(warm `~647`)* | **+6.9% (+12.1% warm)** | **+22.1%** |
+| **`pp4096`** | `390.47 ± 1.13` | `431.20 ± 0.22` | `520.46 ± 0.87` | **`581.32 ± 34.85 t/s`** *(warm `~616`)* | **+34.8% (+42.9% warm)** | **+48.9%** |
+| **`tg64` (AR)** | `14.87 ± 0.01` | `14.96 ± 0.00` | `13.74 ± 0.04` | **`16.72 ± 0.01 t/s`** (`59.8 ms/tok`) | **+11.8% (`-7.0 ms/tok`)** | **+12.4%** |
+
+### 10.2 Flash-422B Live `llama-server` (`C2_mtp2_d2t48k_q4k`, `-c 49152`) & OpenCode `17.5k → 38.4k` Replay
+
+- **Rust SPSC code sanity (`256` tok)**: **`28.01 t/s`** (`35.70 ms/tok`), **`64.7%`** MTP-2 draft acceptance (`mean len 2.29`), 100% coherent output.
+- **Full 5-turn OpenCode long-context replay** (`bench/replay/sessions_opencode.json`, `opencode_kernel_rpc_audit`, `98.9–99.4%` KV prefix cache reuse):
+
+| Turn | Total Context | Fresh Prefill (`tok`) | KV Prefix Kept | PP=2 TB4 Prefill | **MoE-TP=2 Async Prefill** | PP=2 TB4 MTP-2 Decode | **MoE-TP=2 Async MTP-2 Decode** | Draft Accept / Len |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **T0** (cold + repack) | `17,763` | `17,561` | — | `336.4 t/s` | **367.5 t/s** | `20.22 t/s` | **26.42 t/s (+30.7%)** | `66.1%` / `2.32` |
+| **T1** | `28,658` | `10,839` | `98.9%` | `318.0 t/s` | **410.0 t/s (+28.9%)** | `20.10 t/s` | **25.32 t/s (+26.0%)** | `62.9%` / `2.26` |
+| **T2** | `30,651` | `2,090` | `99.1%` | `280.2 t/s` | **383.6 t/s (+36.9%)** | `19.56 t/s` | **23.02 t/s (+17.7%)** | `53.0%` / `2.06` |
+| **T3** | `33,980` | `3,274` | `99.4%` | *(>32K)* | **368.9 t/s** | *(>32K)* | **23.57 t/s** | `54.6%` / `2.09` |
+| **T4** (`1,321` gen) | **`38,429`** | `3,361` | `99.3%` | *(>32K)* | **381.4 t/s** | *(>32K)* | **24.41 t/s** | `59.1%` / `2.18` |
+
+### 10.3 2-Node Sharded Nano-95B (`UD-Q4_K_XL`, `LLAMA_MOE_RPC_SPLIT=0.50`, `LLAMA_HEAD_RPC_SPLIT=0.48`)
+
+| Test (`-b 4096 -ub 4096`) | Single-Box Gorgon Halo (`w4-integrated`) | 2-Node MoE-TP=2 (pre-async) | **2-Node MoE-TP=2 Async (`patch 0031`)** | Delta vs Single-Box |
+|---|---:|---:|---:|---:|
+| **`pp4096`** | `2,375.74 ± 3.18 t/s` | `1,868.14 ± 4.32 t/s` | **`2,545.87 ± 2.50 t/s`** | **+7.2% (+170 t/s!)** |
+| **`pp16384`** | `2,339.61 ± 1.34 t/s` | `1,822.30 ± 24.87 t/s` | **`2,359.17 ± 51.05 t/s`** *(warm `~2,410`)* | **+0.8% (+3.0% warm)** |
+| **`tg256` (AR)** | **`49.87 ± 0.06 t/s`** | `33.02 ± 0.04 t/s` | `48.40 ± 0.04 t/s` | `-2.9%` *(+46.6% vs pre-async)* |

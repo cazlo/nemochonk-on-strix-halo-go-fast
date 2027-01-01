@@ -1,0 +1,1506 @@
+From: NemoChonk Contributors <noreply@users.noreply.github.com>
+Date: Thu, 1 Jan 2027 23:00:00 +0000
+Subject: [PATCH 31/31] rpc/nemochonk: Shortcut-Overlapped Asymmetric MoE-TP=2 + Split LM Head, pipelined async RPC, and GQA-32 L>4096 guard
+
+Adds opt-in LLAMA_MOE_RPC_SPLIT and LLAMA_HEAD_RPC_SPLIT for Shortcut-Overlapped
+asymmetric MoE tensor parallelism and split LM head across 2-node RPC + ROCm:
+- 256-aligned d_ff slicing of ffn_up_exps/ffn_down_exps (preserving Wave 4.6
+  W1/W2 in-place repacking and MXFP4 kernels on both nodes) + optional vocab
+  slicing of output.weight.
+- Hoists remote MoE branch before build_gdp/build_mqa in nemochonk.cpp so
+  RPC0 MoE overlaps with ROCm0 GDP/DSA + shared_expert + local MoE.
+- True async ROCm0->RPC0 cpy_tensor_async, pipelined RPC0->ROCm0 output
+  prefetch into pinned staging buffers, single-packet TCP burst coalescing,
+  busy-spin dispatcher, SO_BUSY_POLL, and server-side backends_dirty tracking.
+- Guards gqa16_d256 sparse-gather path to n_q_groups == 1 so GQA-32 (Flash-422B)
+  uses the dense kv_bounds path cleanly at L > 4096.
+---
+
+diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-gqa16-d256.cu
+--- a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu
++++ b/ggml/src/ggml-cuda/fattn-gqa16-d256.cu
+@@ -1121,7 +1121,7 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
+     // Sparse-gather path for long context (L > 4096, L <= 65536, no external kv_rows):
+     // compacts visible key indices per query row so top-2048 sparse masks skip 4-8x dense masked KV tiles.
+     // At L <= 4096, the 8-row/WG dense kernel is faster and needs no vis_idx scratch.
+-    const bool use_sparse_gather = (kv_rows == nullptr) && (cfg.L > 4096u) && (cfg.L <= 65536u);
++    const bool use_sparse_gather = (kv_rows == nullptr) && (n_q_groups == 1u) && (cfg.L > 4096u) && (cfg.L <= 65536u);
+     if (use_sparse_gather) {
+         const size_t align256 = 256;
+         auto align_up_256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1283,6 +1283,29 @@
+     int n_prefetched;
+     int prefetch_split;     // the split that reads the prefetched inputs
+     int prefetch_backend_id; // the backend that copies them
++
++    // pipelined async RPC->GPU output prefetch slots (overlaps RPC_CMD_GET_TENSOR with local GPU splits)
++    struct rpc_prefetch_slot {
++        struct ggml_tensor  * tensor            = NULL;
++        int                   target_split      = -1;
++        int                   target_input      = -1;
++        int                   rpc_backend_id    = -1;
++        int                   dst_backend_id    = -1;
++        size_t                size              = 0;
++        ggml_backend_buffer_t host_buf          = NULL;
++        void                * host_ptr          = NULL;
++        size_t                host_cap          = 0;
++        bool                  host_is_malloc    = false;
++        ggml_backend_event_t  rpc_event         = NULL;
++        ggml_backend_event_t  dst_event         = NULL;
++        bool                  dst_event_pending = false;
++        bool                  active            = false;
++        uint64_t              use_seq           = 0;
++    };
++    struct rpc_prefetch_slot * rpc_prefetches;
++    int                        n_rpc_prefetches;
++    int                        rpc_prefetches_cap;
++    uint64_t                   rpc_prefetch_seq;
+ };
+ 
+ #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
+@@ -1821,6 +1844,19 @@
+                             break;
+                         }
+                     }
++                    // If the current split has no cross-backend inputs yet, defer any cross-backend
++                    // activation dependency (e.g. an async RPC0 result) to a new split so the
++                    // preceding independent work on this backend can run concurrently with RPC0.
++                    if (split->n_inputs == 0) {
++                        size_t src_id = hash_id(src);
++                        int src_backend_id = sched->hv_tensor_backend_ids[src_id];
++                        if (src_backend_id != -1 && src_backend_id != cur_backend_id &&
++                                !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id) &&
++                                tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
++                            need_new_split = true;
++                            break;
++                        }
++                    }
+                 }
+             }
+ 
+@@ -2266,6 +2302,28 @@
+         }
+     }
+ 
++    // pipelined RPC->GPU output prefetch: RPC_CMD_GET_TENSOR was already issued right after the
++    // RPC split's GRAPH_COMPUTE, overlapping with intermediate local GPU splits. Wait ONLY for
++    // the RPC transfer (never syncing split_backend!) and enqueue async H2D on split_backend's stream.
++    {
++        const int cur_split_id = (int) (split - sched->splits);
++        for (int i = 0; i < sched->n_rpc_prefetches; i++) {
++            auto & slot = sched->rpc_prefetches[i];
++            if (slot.active && slot.target_split == cur_split_id && slot.target_input == input_id && slot.tensor == input) {
++                ggml_backend_event_synchronize(slot.rpc_event);
++                ggml_backend_tensor_set_async(split_backend, input_cpy, slot.host_ptr, 0, slot.size);
++                if (slot.dst_event != NULL) {
++                    ggml_backend_event_record(slot.dst_event, split_backend);
++                    slot.dst_event_pending = true;
++                } else {
++                    ggml_backend_synchronize(split_backend);
++                }
++                slot.active = false;
++                return false;
++            }
++        }
++    }
++
+     // without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
+     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
+     if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+@@ -2290,7 +2348,13 @@
+     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+     } else {
+-        ggml_backend_synchronize(split_backend);
++        // RPC has a single in-order FIFO stream, so cpy_tensor_async is already ordered after prior RPC work;
++        // if cpy_tensor_async is unavailable or returns false, the fallback below still syncs split_backend.
++        const char * split_name = ggml_backend_name(split_backend);
++        const bool split_is_rpc = split_name != NULL && strncmp(split_name, "RPC", 3) == 0;
++        if (!split_is_rpc || split_backend->iface.cpy_tensor_async == NULL) {
++            ggml_backend_synchronize(split_backend);
++        }
+     }
+ 
+     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
+@@ -2373,10 +2437,156 @@
+     }
+ }
+ 
++static void ggml_backend_sched_prefetch_rpc_outputs(ggml_backend_sched_t sched, int split_id) {
++    struct ggml_backend_sched_split * split = &sched->splits[split_id];
++    const int rpc_backend_id = split->backend_id;
++    ggml_backend_t rpc_backend = sched->backends[rpc_backend_id];
++    if (rpc_backend->iface.get_tensor_async == NULL || rpc_backend->device == NULL) {
++        return;
++    }
++    const char * rpc_name = ggml_backend_name(rpc_backend);
++    if (rpc_name == NULL || strncmp(rpc_name, "RPC", 3) != 0) {
++        return;
++    }
++
++    // Scan upcoming splits up to the next split on this RPC backend and immediately queue
++    // RPC_CMD_GET_TENSOR for any compute-buffer outputs needed by local GPU splits.
++    for (int k = split_id + 1; k < sched->n_splits; k++) {
++        struct ggml_backend_sched_split * next = &sched->splits[k];
++        if (next->backend_id == rpc_backend_id) {
++            break;
++        }
++        const int dst_backend_id = next->backend_id;
++        ggml_backend_t dst_backend = sched->backends[dst_backend_id];
++        if (dst_backend->iface.set_tensor_async == NULL || dst_backend->device == NULL) {
++            continue;
++        }
++
++        for (int input_id = 0; input_id < next->n_inputs; input_id++) {
++            struct ggml_tensor * input = next->inputs[input_id].tensor;
++            if ((input->flags & GGML_TENSOR_FLAG_INPUT) ||
++                ggml_backend_sched_is_host_weight(input) ||
++                !ggml_backend_sched_split_input_requires_copy(sched, &next->inputs[input_id]) ||
++                tensor_backend_id(input) != rpc_backend_id) {
++                continue;
++            }
++            const struct ggml_tensor * base = input->view_src ? input->view_src : input;
++            if (base->buffer == NULL || ggml_backend_buffer_get_usage(base->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
++                continue;
++            }
++            struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, next, input_id);
++            if (input_cpy == NULL || input_cpy->buffer == NULL || ggml_backend_buffer_is_host(input_cpy->buffer)) {
++                continue;
++            }
++            const size_t nbytes = ggml_nbytes(input);
++            if (nbytes == 0 || nbytes > 16 * 1024 * 1024) {
++                continue;
++            }
++
++            // Pick LRU inactive slot for (rpc_backend_id, dst_backend_id), keeping at least 4 slots in ring
++            // so previous layers' async H2D copies have already completed before slot reuse.
++            constexpr int MIN_RING_SLOTS = 4;
++            int chosen = -1;
++            int matching_slots = 0;
++            uint64_t best_seq = UINT64_MAX;
++            for (int s = 0; s < sched->n_rpc_prefetches; s++) {
++                const auto & slot = sched->rpc_prefetches[s];
++                if (slot.rpc_backend_id == rpc_backend_id && slot.dst_backend_id == dst_backend_id) {
++                    matching_slots++;
++                    if (!slot.active && slot.use_seq < best_seq) {
++                        best_seq = slot.use_seq;
++                        chosen = s;
++                    }
++                }
++            }
++            if (chosen < 0 || matching_slots < MIN_RING_SLOTS) {
++                if (sched->n_rpc_prefetches >= sched->rpc_prefetches_cap) {
++                    int new_cap = sched->rpc_prefetches_cap ? sched->rpc_prefetches_cap * 2 : 8;
++                    auto * new_arr = (struct ggml_backend_sched::rpc_prefetch_slot *) realloc(
++                        sched->rpc_prefetches, (size_t) new_cap * sizeof(sched->rpc_prefetches[0]));
++                    GGML_ASSERT(new_arr != NULL);
++                    for (int s = sched->rpc_prefetches_cap; s < new_cap; s++) {
++                        new_arr[s] = {};
++                    }
++                    sched->rpc_prefetches     = new_arr;
++                    sched->rpc_prefetches_cap = new_cap;
++                }
++                chosen = sched->n_rpc_prefetches++;
++                sched->rpc_prefetches[chosen].rpc_backend_id = rpc_backend_id;
++                sched->rpc_prefetches[chosen].dst_backend_id = dst_backend_id;
++                sched->rpc_prefetches[chosen].rpc_event      = ggml_backend_event_new(rpc_backend->device);
++                sched->rpc_prefetches[chosen].dst_event      = ggml_backend_event_new(dst_backend->device);
++            }
++
++            auto & slot = sched->rpc_prefetches[chosen];
++            if (slot.rpc_event == NULL) {
++                continue;
++            }
++            if (slot.dst_event_pending && slot.dst_event != NULL) {
++                ggml_backend_event_synchronize(slot.dst_event);
++                slot.dst_event_pending = false;
++            }
++
++            if (slot.host_cap < nbytes) {
++                if (slot.host_buf != NULL) {
++                    ggml_backend_buffer_free(slot.host_buf);
++                    slot.host_buf = NULL;
++                } else if (slot.host_is_malloc && slot.host_ptr != NULL) {
++                    free(slot.host_ptr);
++                }
++                slot.host_ptr = NULL;
++                slot.host_cap = 0;
++                slot.host_is_malloc = false;
++
++                size_t alloc_size = 65536;
++                while (alloc_size < nbytes) {
++                    alloc_size <<= 1;
++                }
++                ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dst_backend->device);
++                if (host_buft != NULL) {
++                    slot.host_buf = ggml_backend_buft_alloc_buffer(host_buft, alloc_size);
++                    if (slot.host_buf != NULL) {
++                        slot.host_ptr = ggml_backend_buffer_get_base(slot.host_buf);
++                        slot.host_cap = alloc_size;
++                    }
++                }
++                if (slot.host_ptr == NULL) {
++                    slot.host_ptr = malloc(alloc_size);
++                    if (slot.host_ptr == NULL) {
++                        continue;
++                    }
++                    slot.host_cap       = alloc_size;
++                    slot.host_is_malloc = true;
++                }
++            }
++
++            ggml_backend_tensor_get_async(rpc_backend, input, slot.host_ptr, 0, nbytes);
++            ggml_backend_event_record(slot.rpc_event, rpc_backend);
++
++            slot.tensor       = input;
++            slot.target_split = k;
++            slot.target_input = input_id;
++            slot.size         = nbytes;
++            slot.active       = true;
++            slot.use_seq      = ++sched->rpc_prefetch_seq;
++        }
++    }
++}
++
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
++    // Drain any stale active RPC prefetches (e.g. if a previous compute aborted early)
++    for (int i = 0; i < sched->n_rpc_prefetches; i++) {
++        if (sched->rpc_prefetches[i].active) {
++            if (sched->rpc_prefetches[i].rpc_event != NULL) {
++                ggml_backend_event_synchronize(sched->rpc_prefetches[i].rpc_event);
++            }
++            sched->rpc_prefetches[i].active = false;
++        }
++    }
++
+     int prev_backend_id = -1;
+ 
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+@@ -2385,12 +2595,19 @@
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
+ 
+         // ensure the previous split's async work has completed before we start
+-        // this split, the allocator may have reused buffer regions across splits
++        // this split, the allocator may have reused buffer regions across splits.
++        // Skip synchronizing an RPC backend: its memory is on a remote host and its inputs
++        // were already copied before its async compute was dispatched, so local GPU work
++        // with n_inputs == 0 can overlap with in-flight RPC compute.
+         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+-            if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
+-                ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
+-            } else {
+-                ggml_backend_synchronize(sched->backends[prev_backend_id]);
++            const char * prev_name = ggml_backend_name(sched->backends[prev_backend_id]);
++            const bool prev_is_rpc = prev_name != NULL && strncmp(prev_name, "RPC", 3) == 0;
++            if (!prev_is_rpc) {
++                if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
++                    ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
++                } else {
++                    ggml_backend_synchronize(sched->backends[prev_backend_id]);
++                }
+             }
+         }
+ 
+@@ -2422,6 +2639,7 @@
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+             }
++            ggml_backend_sched_prefetch_rpc_outputs(sched, split_id);
+         } else {
+             // similar to ggml_backend_compare_graph_backend
+             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
+@@ -2598,6 +2816,23 @@
+     if (sched == NULL) {
+         return;
+     }
++    for (int i = 0; i < sched->n_rpc_prefetches; i++) {
++        auto & slot = sched->rpc_prefetches[i];
++        if (slot.active && slot.rpc_event != NULL) {
++            ggml_backend_event_synchronize(slot.rpc_event);
++        }
++        if (slot.dst_event_pending && slot.dst_event != NULL) {
++            ggml_backend_event_synchronize(slot.dst_event);
++        }
++        ggml_backend_event_free(slot.rpc_event);
++        ggml_backend_event_free(slot.dst_event);
++        if (slot.host_buf != NULL) {
++            ggml_backend_buffer_free(slot.host_buf);
++        } else if (slot.host_is_malloc && slot.host_ptr != NULL) {
++            free(slot.host_ptr);
++        }
++    }
++    free(sched->rpc_prefetches);
+     for (int b = 0; b < sched->n_backends; b++) {
+         for (int c = 0; c < sched->n_copies; c++) {
+             ggml_backend_event_free(sched->events[b][c]);
+
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -15,6 +15,7 @@
+ #include <queue>
+ #include <type_traits>
+ #include <condition_variable>
++#include <functional>
+ #include <future>
+ #include <memory>
+ #include <mutex>
+@@ -474,7 +475,17 @@
+ };
+ 
+ static bool send_msg(socket_ptr sock, const void * msg, size_t msg_size) {
+-    if (!sock->send_data(&msg_size, sizeof(msg_size))) {
++    const uint64_t sz = msg_size;
++    if (sizeof(sz) + msg_size <= 65536) {
++        thread_local std::vector<uint8_t> buf;
++        buf.resize(sizeof(sz) + msg_size);
++        memcpy(buf.data(), &sz, sizeof(sz));
++        if (msg_size > 0) {
++            memcpy(buf.data() + sizeof(sz), msg, msg_size);
++        }
++        return sock->send_data(buf.data(), buf.size()) && sock->flush();
++    }
++    if (!sock->send_data(&sz, sizeof(sz))) {
+         return false;
+     }
+     if (!sock->send_data(msg, msg_size)) {
+@@ -529,15 +540,30 @@
+ // request_data is input followed by an optional payload, so large data does not need to be copied into input
+ // No response
+ static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, const void * payload, size_t payload_size) {
+-    uint8_t cmd_byte = cmd;
++    const uint8_t cmd_byte = cmd;
++    const uint64_t request_size = input_size + payload_size;
++    const size_t total = sizeof(cmd_byte) + sizeof(request_size) + request_size;
++    if (total <= 65536) {
++        thread_local std::vector<uint8_t> buf;
++        buf.resize(total);
++        uint8_t * p = buf.data();
++        memcpy(p, &cmd_byte, sizeof(cmd_byte));         p += sizeof(cmd_byte);
++        memcpy(p, &request_size, sizeof(request_size)); p += sizeof(request_size);
++        if (input_size > 0) {
++            memcpy(p, input, input_size);               p += input_size;
++        }
++        if (payload_size > 0) {
++            memcpy(p, payload, payload_size);
++        }
++        return sock->send_data(buf.data(), total) && sock->flush();
++    }
+     if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
+         return false;
+     }
+-    const size_t request_size = input_size + payload_size;
+     if (!sock->send_data(&request_size, sizeof(request_size))) {
+         return false;
+     }
+-    if (!sock->send_data(input, input_size)) {
++    if (input_size > 0 && !sock->send_data(input, input_size)) {
+         return false;
+     }
+     if (payload_size > 0 && !sock->send_data(payload, payload_size)) {
+@@ -665,8 +691,23 @@
+     rpc_dispatcher() {
+     }
+ 
++    struct staging_slot {
++        ggml_backend_buffer_t buf  = nullptr;
++        void                * ptr  = nullptr;
++        size_t                cap  = 0;
++        bool                  heap = false;
++    };
++
+     void send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size, void * output, size_t output_size);
+     void send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output = nullptr, size_t output_size = 0);
++    void send_async_gated(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size,
++                          const void * payload, size_t payload_size,
++                          ggml_backend_event_t wait_event, std::function<void()> on_done);
++
++    ggml_backend_event_t acquire_src_event(ggml_backend_dev_t dev);
++    void                 release_src_event(ggml_backend_dev_t dev, ggml_backend_event_t ev);
++    staging_slot         acquire_staging(ggml_backend_dev_t dev, size_t size);
++    void                 release_staging(ggml_backend_dev_t dev, const staging_slot & slot);
+ 
+     // sends the request of `cmd` and waits for the response, if the command has one
+     template <rpc_cmd cmd>
+@@ -724,6 +765,8 @@
+         size_t                        output_size;
+         const void                  * payload      = nullptr;
+         size_t                        payload_size = 0;
++        ggml_backend_event_t          wait_event   = nullptr;
++        std::function<void()>         on_done;
+         std::promise<void>            completion;
+     };
+     using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
+@@ -742,6 +785,15 @@
+ 
+     rpc_dispatcher_flags flags = {};
+ 
++    struct dev_async_pool {
++        std::vector<ggml_backend_event_t> free_events;
++        std::vector<ggml_backend_event_t> all_events;
++        std::vector<staging_slot>         free_bufs;
++        std::vector<staging_slot>         all_bufs;
++    };
++    std::mutex pool_mutex;
++    std::unordered_map<ggml_backend_dev_t, dev_async_pool> dev_pools;
++
+     std::atomic_uint busy_spin_users = 0;
+     std::atomic_bool running;
+     std::thread      thread;
+@@ -776,6 +828,100 @@
+     GGML_ASSERT(queue.push(msg));
+ }
+ 
++void rpc_dispatcher::send_async_gated(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size,
++                                      const void * payload, size_t payload_size,
++                                      ggml_backend_event_t wait_event, std::function<void()> on_done) {
++    auto msg = std::make_shared<rpc_msg>();
++    msg->cmd          = cmd;
++    msg->input        = std::move(input);
++    msg->input_size   = input_size;
++    msg->output       = nullptr;
++    msg->output_size  = 0;
++    msg->payload      = payload;
++    msg->payload_size = payload_size;
++    msg->wait_event   = wait_event;
++    msg->on_done      = std::move(on_done);
++    GGML_ASSERT(queue.push(msg));
++}
++
++ggml_backend_event_t rpc_dispatcher::acquire_src_event(ggml_backend_dev_t dev) {
++    {
++        std::lock_guard<std::mutex> lock(pool_mutex);
++        auto & pool = dev_pools[dev];
++        if (!pool.free_events.empty()) {
++            ggml_backend_event_t ev = pool.free_events.back();
++            pool.free_events.pop_back();
++            return ev;
++        }
++    }
++    ggml_backend_event_t ev = ggml_backend_event_new(dev);
++    if (ev != nullptr) {
++        std::lock_guard<std::mutex> lock(pool_mutex);
++        dev_pools[dev].all_events.push_back(ev);
++    }
++    return ev;
++}
++
++void rpc_dispatcher::release_src_event(ggml_backend_dev_t dev, ggml_backend_event_t ev) {
++    if (ev == nullptr) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(pool_mutex);
++    dev_pools[dev].free_events.push_back(ev);
++}
++
++rpc_dispatcher::staging_slot rpc_dispatcher::acquire_staging(ggml_backend_dev_t dev, size_t size) {
++    {
++        std::lock_guard<std::mutex> lock(pool_mutex);
++        auto & pool = dev_pools[dev];
++        size_t best_idx = SIZE_MAX;
++        size_t best_cap = SIZE_MAX;
++        for (size_t i = 0; i < pool.free_bufs.size(); i++) {
++            if (pool.free_bufs[i].cap >= size && pool.free_bufs[i].cap < best_cap) {
++                best_idx = i;
++                best_cap = pool.free_bufs[i].cap;
++            }
++        }
++        if (best_idx != SIZE_MAX) {
++            staging_slot slot = pool.free_bufs[best_idx];
++            pool.free_bufs.erase(pool.free_bufs.begin() + best_idx);
++            return slot;
++        }
++    }
++    size_t alloc_size = 65536;
++    while (alloc_size < size) {
++        alloc_size <<= 1;
++    }
++    staging_slot slot;
++    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
++    if (host_buft != nullptr) {
++        slot.buf = ggml_backend_buft_alloc_buffer(host_buft, alloc_size);
++        if (slot.buf != nullptr) {
++            slot.ptr  = ggml_backend_buffer_get_base(slot.buf);
++            slot.cap  = alloc_size;
++            slot.heap = false;
++        }
++    }
++    if (slot.ptr == nullptr) {
++        slot.ptr  = malloc(alloc_size);
++        slot.cap  = slot.ptr ? alloc_size : 0;
++        slot.heap = true;
++    }
++    if (slot.ptr != nullptr) {
++        std::lock_guard<std::mutex> lock(pool_mutex);
++        dev_pools[dev].all_bufs.push_back(slot);
++    }
++    return slot;
++}
++
++void rpc_dispatcher::release_staging(ggml_backend_dev_t dev, const staging_slot & slot) {
++    if (slot.ptr == nullptr) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(pool_mutex);
++    dev_pools[dev].free_bufs.push_back(slot);
++}
++
+ ggml_backend_event_t rpc_dispatcher::event_new(ggml_backend_dev_t dev) {
+     rpc_event * ev = new rpc_event;
+     ev->msg = std::make_shared<rpc_msg>();
+@@ -845,6 +991,10 @@
+         return false;
+     }
+     LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());
++    const char * spin_env = std::getenv("GGML_RPC_BUSY_SPIN");
++    if (spin_env == nullptr || std::atoi(spin_env) != 0) {
++        busy_spin_acquire();
++    }
+     running = true;
+     thread = std::thread(rpc_dispatcher_trampoline, this);
+     return true;
+@@ -852,6 +1002,42 @@
+ 
+ void rpc_dispatcher::work() {
+     auto last_cmd = std::chrono::steady_clock::now();
++    std::vector<uint8_t> batch_buf;
++    std::vector<rpc_msg_ptr> batch_msgs;
++    batch_buf.reserve(65536);
++    batch_msgs.reserve(16);
++
++    auto append_cmd = [&](const rpc_msg_ptr & m) {
++        const uint8_t  cmd_byte     = m->cmd;
++        const uint64_t request_size = m->input_size + m->payload_size;
++        const size_t   old_sz       = batch_buf.size();
++        batch_buf.resize(old_sz + sizeof(cmd_byte) + sizeof(request_size) + request_size);
++        uint8_t * p = batch_buf.data() + old_sz;
++        memcpy(p, &cmd_byte, sizeof(cmd_byte));         p += sizeof(cmd_byte);
++        memcpy(p, &request_size, sizeof(request_size)); p += sizeof(request_size);
++        if (m->input_size > 0) {
++            memcpy(p, m->input.get(), m->input_size);   p += m->input_size;
++        }
++        if (m->payload_size > 0) {
++            memcpy(p, m->payload, m->payload_size);
++        }
++    };
++
++    auto finish_batch = [&]() {
++        if (!batch_buf.empty()) {
++            bool status = sock->send_data(batch_buf.data(), batch_buf.size()) && sock->flush();
++            RPC_STATUS_ASSERT(status);
++            batch_buf.clear();
++        }
++        for (auto & m : batch_msgs) {
++            if (m->on_done) {
++                m->on_done();
++            }
++            m->completion.set_value();
++        }
++        batch_msgs.clear();
++    };
++
+     while (running) {
+         rpc_msg_ptr msg_ptr;
+         // spin only while commands keep coming, so an idle dispatcher does not keep a core busy
+@@ -865,26 +1051,80 @@
+         } else if (!queue.pop(&msg_ptr)) {
+             break;
+         }
+-        if (msg_ptr->cmd != RPC_CMD_NONE) {
+-            LOG_DBG2("[%s] %s (in: %s, out: %s)\n", __func__, rpc_cmd_name(msg_ptr->cmd),
+-                     rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
+-            const bool trace = rpc_log_debug_level() >= 3;
+-            const auto t0 = std::chrono::steady_clock::now();
+-            if (msg_ptr->output) {
+-                bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
+-                RPC_STATUS_ASSERT(status);
++
++        // Coalesce consecutive small queued commands (e.g. SET_TENSOR*3 + GRAPH_RECOMPUTE + GET_TENSOR)
++        // into a single TCP write so all fit in one packet with zero inter-command syscall overhead.
++        constexpr size_t MAX_COALESCE_BYTES = 60000;
++        while (msg_ptr) {
++            if (msg_ptr->wait_event != nullptr) {
++                ggml_backend_event_synchronize(msg_ptr->wait_event);
++            }
++            if (msg_ptr->cmd == RPC_CMD_NONE) {
++                LOG_DBG3("[%s] sync barrier\n", __func__);
++                batch_msgs.push_back(std::move(msg_ptr));
+             } else {
+-                bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
+-                RPC_STATUS_ASSERT(status);
++                const size_t wire_sz = 1 + sizeof(uint64_t) + msg_ptr->input_size + msg_ptr->payload_size;
++                LOG_DBG2("[%s] %s (in: %s, out: %s)\n", __func__, rpc_cmd_name(msg_ptr->cmd),
++                         rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
++
++                if (msg_ptr->output != nullptr) {
++                    // Request expects a response: coalesce its request header with any pending writes, flush once, then recv.
++                    if (batch_buf.size() + wire_sz <= MAX_COALESCE_BYTES) {
++                        append_cmd(msg_ptr);
++                        bool status = sock->send_data(batch_buf.data(), batch_buf.size()) && sock->flush();
++                        RPC_STATUS_ASSERT(status);
++                        batch_buf.clear();
++                    } else {
++                        finish_batch();
++                        bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size);
++                        RPC_STATUS_ASSERT(status);
++                    }
++                    // Complete prior fire-and-forget msgs immediately after their bytes are on the wire
++                    for (auto & m : batch_msgs) {
++                        if (m->on_done) {
++                            m->on_done();
++                        }
++                        m->completion.set_value();
++                    }
++                    batch_msgs.clear();
++
++                    uint64_t out_size = 0;
++                    bool status = sock->recv_data(&out_size, sizeof(out_size)) &&
++                                  out_size == msg_ptr->output_size &&
++                                  sock->recv_data(msg_ptr->output, msg_ptr->output_size);
++                    RPC_STATUS_ASSERT(status);
++                    if (msg_ptr->on_done) {
++                        msg_ptr->on_done();
++                    }
++                    msg_ptr->completion.set_value();
++                    msg_ptr.reset();
++                    break;
++                } else if (wire_sz <= MAX_COALESCE_BYTES) {
++                    if (batch_buf.size() + wire_sz > MAX_COALESCE_BYTES) {
++                        finish_batch();
++                    }
++                    append_cmd(msg_ptr);
++                    batch_msgs.push_back(std::move(msg_ptr));
++                } else {
++                    finish_batch();
++                    bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size,
++                                                       msg_ptr->payload, msg_ptr->payload_size);
++                    RPC_STATUS_ASSERT(status);
++                    if (msg_ptr->on_done) {
++                        msg_ptr->on_done();
++                    }
++                    msg_ptr->completion.set_value();
++                    msg_ptr.reset();
++                }
+             }
+-            if (trace) {
+-                const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - t0;
+-                LOG_DBG3("[%s] %s done in %.3f ms\n", __func__, rpc_cmd_name(msg_ptr->cmd), elapsed.count());
++
++            // Pull next already-queued command if available so we coalesce the whole burst
++            if (!queue.try_pop(&msg_ptr)) {
++                break;
+             }
+-        } else {
+-            LOG_DBG3("[%s] sync barrier\n", __func__);
+         }
+-        msg_ptr->completion.set_value();
++
++        finish_batch();
+         last_cmd = std::chrono::steady_clock::now();
+     }
+ }
+@@ -896,6 +1136,24 @@
+     if (thread.joinable()) {
+         thread.join();
+     }
++    rpc_msg_ptr leftover;
++    while (queue.try_pop(&leftover)) {
++        leftover->on_done = nullptr;
++    }
++    std::lock_guard<std::mutex> lock(pool_mutex);
++    for (auto & kv : dev_pools) {
++        for (ggml_backend_event_t ev : kv.second.all_events) {
++            ggml_backend_event_free(ev);
++        }
++        for (auto & slot : kv.second.all_bufs) {
++            if (slot.buf != nullptr) {
++                ggml_backend_buffer_free(slot.buf);
++            } else if (slot.heap && slot.ptr != nullptr) {
++                free(slot.ptr);
++            }
++        }
++    }
++    dev_pools.clear();
+ }
+ 
+ static std::shared_ptr<rpc_dispatcher> get_dispatcher(const std::string & endpoint) {
+@@ -1414,6 +1672,70 @@
+     GGML_UNUSED(backend);
+ }
+ 
++static bool ggml_backend_rpc_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
++    if (!ggml_backend_is_rpc(backend_dst) || ggml_backend_is_rpc(backend_src)) {
++        return false;
++    }
++    if (!ggml_are_same_layout(src, dst)) {
++        return false;
++    }
++    const size_t size = ggml_nbytes(src);
++    if (size == 0) {
++        return true;
++    }
++    ggml_backend_rpc_context * ctx = (ggml_backend_rpc_context *) backend_dst->context;
++    if (rpc_use_hash_cache(*ctx->dispatcher, dst, size)) {
++        return false;
++    }
++    const rpc_tensor wire = serialize_tensor(dst);
++
++    ggml_backend_buffer_t src_buf = src->view_src ? src->view_src->buffer : src->buffer;
++    if (src_buf != nullptr && ggml_backend_buffer_is_host(src_buf)) {
++        rpc_writer writer(sizeof(rpc_msg_set_tensor_req) + size);
++        writer.write(rpc_msg_set_tensor_req{ wire, /*cache_flag=*/0, /*offset=*/0 });
++        writer.write_bytes(src->data, size);
++        ctx->dispatcher->send_async(RPC_CMD_SET_TENSOR, writer.data(), writer.size());
++        return true;
++    }
++
++    if (backend_src->iface.get_tensor_async == NULL || backend_src->device == NULL) {
++        return false;
++    }
++    // Cap async pinned staging at 16 MiB; larger tensors fall back cleanly
++    if (size > 16 * 1024 * 1024) {
++        return false;
++    }
++
++    ggml_backend_event_t ev = ctx->dispatcher->acquire_src_event(backend_src->device);
++    if (ev == nullptr) {
++        return false;
++    }
++    auto staging = ctx->dispatcher->acquire_staging(backend_src->device, size);
++    if (staging.ptr == nullptr) {
++        ctx->dispatcher->release_src_event(backend_src->device, ev);
++        return false;
++    }
++
++    // Queue non-blocking D2H into pinned host memory + record event on backend_src stream;
++    // rpc_dispatcher waits on `ev` off the main thread and blasts SET_TENSOR over TCP.
++    ggml_backend_tensor_get_async(backend_src, src, staging.ptr, 0, size);
++    ggml_backend_event_record(ev, backend_src);
++
++    auto req = std::make_shared<rpc_msg_set_tensor_req>(rpc_msg_set_tensor_req{ wire, /*cache_flag=*/0, /*offset=*/0 });
++    auto disp = ctx->dispatcher;
++    ggml_backend_dev_t src_dev = backend_src->device;
++    disp->send_async_gated(
++        RPC_CMD_SET_TENSOR,
++        req, sizeof(*req),
++        staging.ptr, size,
++        ev,
++        [disp, src_dev, ev, staging]() {
++            disp->release_src_event(src_dev, ev);
++            disp->release_staging(src_dev, staging);
++        });
++    return true;
++}
++
+ static ggml_backend_i ggml_backend_rpc_interface = {
+     /* .get_name                = */ ggml_backend_rpc_name,
+     /* .free                    = */ ggml_backend_rpc_free,
+@@ -1421,7 +1743,7 @@
+     /* .get_tensor_async        = */ ggml_backend_rpc_get_tensor_async,
+     /* .set_tensor_2d_async     = */ ggml_backend_rpc_set_tensor_2d_async,
+     /* .get_tensor_2d_async     = */ ggml_backend_rpc_get_tensor_2d_async,
+-    /* .cpy_tensor_async        = */ NULL,
++    /* .cpy_tensor_async        = */ ggml_backend_rpc_cpy_tensor_async,
+     /* .synchronize             = */ ggml_backend_rpc_synchronize,
+     /* .graph_plan_create       = */ NULL,
+     /* .graph_plan_free         = */ NULL,
+@@ -1715,6 +2037,7 @@
+     // SET_TENSOR data is received in chunks through this buffer
+     std::vector<uint8_t> set_tensor_buf;
+     ggml_context_ptr req_ctx;
++    bool backends_dirty = false;
+ };
+ 
+ void rpc_server::hello(rpc_msg_hello_rsp & response) {
+@@ -2106,6 +2429,11 @@
+     LOG_DBG2("[%s] tensor: %s, buffer: %p, data: %p, offset: %" PRIu64 ", size: %s\n",
+             __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, offset,
+             rpc_log_format_size(size).c_str());
++    if (tensor->buffer != nullptr &&
++            tensor->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
++            ggml_is_quantized(tensor->type) && size >= (1u << 20)) {
++        ggml_backend_buffer_set_usage(tensor->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    }
+ 
+     if (cache_dir && cache_flag) {
+         // the whole data is needed to compute the hash
+@@ -2210,6 +2538,10 @@
+     if (!rpc_check_region(__func__, tensor, request.offset, size)) {
+         return false;
+     }
++    if (tensor->buffer != nullptr &&
++            tensor->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++        ggml_backend_buffer_set_usage(tensor->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    }
+     ggml_backend_tensor_set(tensor, cached_file.data(), request.offset, size);
+     response.result = 1;
+     return true;
+@@ -2371,6 +2703,7 @@
+ 
+     ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
+     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
++    backends_dirty = true;
+     sg.graph = graph;
+     LOG_DBG3("[%s] device: %u, graph build: %.3f ms\n", __func__, device, deserialize_ms.count());
+     return true;
+@@ -2390,14 +2723,19 @@
+     LOG_DBG("[%s] device: %u, uid: %" PRIu64 "\n", __func__, device, request.uid);
+     ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
+     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
++    backends_dirty = true;
+     return true;
+ }
+ 
+ // graph compute is asynchronous; commands that read or write buffer data synchronize first
+ void rpc_server::sync_all_backends() {
++    if (!backends_dirty) {
++        return;
++    }
+     for (ggml_backend_t backend : backends) {
+         ggml_backend_synchronize(backend);
+     }
++    backends_dirty = false;
+ }
+ 
+ void rpc_server::comm_free_device(uint32_t dev_id) {
+@@ -2710,6 +3048,7 @@
+         LOG_ERROR("[%s] allreduce failed for tensor %s\n", __func__, t_dst->name);
+         return false;
+     }
++    backends_dirty = true;
+     return true;
+ }
+ 
+
+diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -1001,6 +1001,22 @@
+     return ret == 0;
+ }
+ 
++static void set_busy_poll(sockfd_t sockfd) {
++#if defined(__linux__) && defined(SO_BUSY_POLL)
++    int busy_poll_us = 50;
++    const char * env = std::getenv("GGML_RPC_BUSY_POLL_US");
++    if (env != nullptr && env[0] != '\0') {
++        busy_poll_us = std::atoi(env);
++    }
++    if (busy_poll_us > 0) {
++        // Best-effort: may return EPERM without CAP_NET_ADMIN; ignore failure
++        (void) setsockopt(sockfd, SOL_SOCKET, SO_BUSY_POLL, (char *)&busy_poll_us, sizeof(busy_poll_us));
++    }
++#else
++    (void) sockfd;
++#endif
++}
++
+ static bool set_reuse_addr(sockfd_t sockfd) {
+     int flag = 1;
+     int ret = setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, (char *)&flag, sizeof(int));
+@@ -1016,6 +1032,7 @@
+         LOG_ERROR("Failed to set TCP_NODELAY\n");
+         return nullptr;
+     }
++    set_busy_poll(client_socket_fd);
+     LOG_DBG("[%s] accepted client connection\n", __func__);
+     return socket_ptr(new socket_t(std::make_unique<impl>(client_socket_fd, true)));
+ }
+@@ -1057,6 +1074,7 @@
+         LOG_ERROR("Failed to set TCP_NODELAY\n");
+         return nullptr;
+     }
++    set_busy_poll(sockfd);
+     struct sockaddr_in addr;
+     addr.sin_family = AF_INET;
+     addr.sin_port = htons(port);
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3792,6 +3792,10 @@
+         res += 32u*model.hparams.n_layer_all;
+     }
+ 
++    if (model.has_moe_rpc_split()) {
++        res += 32u*model.hparams.n_layer_all;
++    }
++
+     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
+     // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
+     // models with few tensors per layer (e.g. fused QKV)
+
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1390,6 +1390,89 @@
+     return tensor;
+ }
+ 
++struct ggml_tensor * llama_model_loader::create_tensor_slice(
++        const llama_hparams & hparams, const buft_list_t * buft_list_target,
++        const LLM_TN_IMPL & tn_src, const std::string & dst_name,
++        const std::initializer_list<int64_t> & expected_src_ne,
++        int split_dim, int64_t offset, int64_t count,
++        bool count_created, int flags) {
++    if (files.empty() || (flags & TENSOR_SKIP) || (flags & TENSOR_READ_LAZY) || (flags & TENSOR_DUPLICATED)) {
++        return nullptr;
++    }
++    if (split_dim != 0 && split_dim != 1) {
++        return nullptr;
++    }
++
++    const ggml_tensor * src = check_tensor_dims(tn_src.str(), expected_src_ne, false, false);
++    if (src == nullptr || src->ne[3] != 1 || ggml_needs_scale(src->type)) {
++        return nullptr;
++    }
++    if (offset < 0 || count <= 0 || offset + count > src->ne[split_dim]) {
++        return nullptr;
++    }
++    const int64_t blck = ggml_blck_size(src->type);
++    if (split_dim == 0 && (offset % blck != 0 || count % blck != 0)) {
++        return nullptr;
++    }
++
++    const ggml_type dst_type = src->type;
++    ggml_tensor t_meta;
++    memset(&t_meta, 0, sizeof(ggml_tensor));
++    t_meta.type  = dst_type;
++    t_meta.ne[0] = (split_dim == 0) ? count : src->ne[0];
++    t_meta.ne[1] = (split_dim == 1) ? count : src->ne[1];
++    t_meta.ne[2] = src->ne[2];
++    t_meta.ne[3] = 1;
++    t_meta.nb[0] = ggml_type_size(dst_type);
++    t_meta.nb[1] = ggml_row_size(dst_type, t_meta.ne[0]);
++    t_meta.nb[2] = t_meta.nb[1] * t_meta.ne[1];
++    t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
++    ggml_set_name(&t_meta, dst_name.c_str());
++
++    const ggml_op op = (t_meta.ne[2] > 1) ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT;
++    ggml_backend_buffer_type_t buft = select_weight_buft(hparams, &t_meta, nullptr, op, buft_list_target);
++    if (buft == nullptr) {
++        return nullptr;
++    }
++
++    auto * buft_dev = ggml_backend_buft_get_device(buft);
++    if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
++        auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++        if (!cpu_dev) {
++            return nullptr;
++        }
++        buft = ggml_backend_dev_buffer_type(cpu_dev);
++    }
++
++    const ctx_key key { buft, false };
++    auto it = ctx_map.find(key);
++    ggml_context * ctx = nullptr;
++    if (it == ctx_map.end()) {
++        int max_n_tensors = n_tensors * 2 + 1 + hparams.n_layer_all * 4;
++        ggml_init_params params = {
++            /*.mem_size   =*/ ggml_tensor_overhead() * max_n_tensors,
++            /*.mem_buffer =*/ NULL,
++            /*.no_alloc   =*/ true,
++        };
++        ctx = ggml_init(params);
++        if (!ctx) {
++            throw std::runtime_error(format("failed to create ggml context"));
++        }
++        ctx_map.emplace(key, ctx);
++    } else {
++        ctx = it->second.get();
++    }
++
++    struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta);
++    ggml_set_name(tensor, dst_name.c_str());
++    if (count_created) {
++        n_created += 1;
++    }
++    slice_tensors.emplace(dst_name, slice_tensor_spec{ tn_src.str(), split_dim, offset, count });
++
++    return tensor;
++}
++
+ struct ggml_tensor * llama_model_loader::create_tensor(
+         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
+         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+@@ -2169,6 +2252,92 @@
+             continue;
+         }
+ 
++        auto it_slice = slice_tensors.find(ggml_get_name(cur));
++        if (it_slice != slice_tensors.end()) {
++            if (progress_callback) {
++                if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
++                    return false;
++                }
++            }
++            const auto & spec = it_slice->second;
++            const auto * w = get_weight(spec.src_name.c_str());
++            GGML_ASSERT(w != nullptr);
++            GGML_ASSERT(cur->type == w->tensor->type);
++
++            const ggml_type src_type = w->tensor->type;
++            const int64_t src_ne0 = w->tensor->ne[0];
++            const int64_t src_ne1 = w->tensor->ne[1];
++            const int64_t src_ne2 = w->tensor->ne[2];
++            const size_t src_row_bytes = ggml_row_size(src_type, src_ne0);
++            const size_t dst_nbytes = ggml_nbytes(cur);
++
++            const bool from_mapping = use_mmap || lazy.has(cur);
++            const bool is_host_buf  = ggml_backend_buffer_is_host(cur->buffer);
++            std::vector<uint8_t> full_buf;
++            if (!is_host_buf) {
++                full_buf.resize(dst_nbytes);
++            }
++            uint8_t * dst_base = is_host_buf ? (uint8_t *) cur->data : full_buf.data();
++
++            if (spec.split_dim == 1) {
++                const size_t slice_bytes_per_exp = (size_t) spec.count * src_row_bytes;
++                const size_t src_exp_bytes       = (size_t) src_ne1 * src_row_bytes;
++                const size_t src_exp_offset      = (size_t) spec.offset * src_row_bytes;
++                if (from_mapping) {
++                    const auto & mapping = mappings.at(w->idx);
++                    const uint8_t * src_base = (const uint8_t *) mapping->addr() + w->offs;
++                    for (int64_t e = 0; e < src_ne2; ++e) {
++                        memcpy(dst_base + (size_t) e * slice_bytes_per_exp,
++                               src_base + (size_t) e * src_exp_bytes + src_exp_offset,
++                               slice_bytes_per_exp);
++                    }
++                } else {
++                    const auto & file = files.at(w->idx);
++                    for (int64_t e = 0; e < src_ne2; ++e) {
++                        file->seek(w->offs + (size_t) e * src_exp_bytes + src_exp_offset, SEEK_SET);
++                        file->read_raw(dst_base + (size_t) e * slice_bytes_per_exp, slice_bytes_per_exp);
++                    }
++                }
++            } else {
++                // split_dim == 0
++                const size_t off_bytes = ggml_row_size(src_type, spec.offset);
++                const size_t cnt_bytes = ggml_row_size(src_type, spec.count);
++                if (from_mapping) {
++                    const auto & mapping = mappings.at(w->idx);
++                    const uint8_t * src_base = (const uint8_t *) mapping->addr() + w->offs;
++                    const int64_t total_rows = src_ne1 * src_ne2;
++                    for (int64_t r = 0; r < total_rows; ++r) {
++                        memcpy(dst_base + (size_t) r * cnt_bytes,
++                               src_base + (size_t) r * src_row_bytes + off_bytes,
++                               cnt_bytes);
++                    }
++                } else {
++                    const auto & file = files.at(w->idx);
++                    const size_t src_exp_bytes = (size_t) src_ne1 * src_row_bytes;
++                    std::vector<uint8_t> exp_buf(src_exp_bytes);
++                    for (int64_t e = 0; e < src_ne2; ++e) {
++                        file->seek(w->offs + (size_t) e * src_exp_bytes, SEEK_SET);
++                        file->read_raw(exp_buf.data(), src_exp_bytes);
++                        for (int64_t r = 0; r < src_ne1; ++r) {
++                            memcpy(dst_base + ((size_t) e * (size_t) src_ne1 + (size_t) r) * cnt_bytes,
++                                   exp_buf.data() + (size_t) r * src_row_bytes + off_bytes,
++                                   cnt_bytes);
++                        }
++                    }
++                }
++            }
++
++            if (check_tensors && !ggml_validate_row_data(cur->type, dst_base, dst_nbytes)) {
++                throw std::runtime_error(format("sliced tensor %s (from %s) has invalid data",
++                    ggml_get_name(cur), spec.src_name.c_str()));
++            }
++            if (!is_host_buf) {
++                ggml_backend_tensor_set(cur, full_buf.data(), 0, dst_nbytes);
++            }
++            size_done += dst_nbytes;
++            continue;
++        }
++
+         const auto * weight = get_weight(ggml_get_name(cur));
+         if (weight == nullptr) {
+             // this can happen with split experts models
+
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -136,6 +136,14 @@
+ 
+     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
+     std::unordered_map<std::string, std::vector<std::string>> concat_tensors;
++
++    struct slice_tensor_spec {
++        std::string src_name;
++        int         split_dim = 0; // 0 = slice ne[0] (K), 1 = slice ne[1] (N)
++        int64_t     offset    = 0; // element offset along split_dim
++        int64_t     count     = 0; // element count along split_dim
++    };
++    std::unordered_map<std::string, slice_tensor_spec> slice_tensors;
+     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
+     const llama_model_tensor_buft_override * tensor_buft_overrides;
+ 
+@@ -260,6 +268,13 @@
+         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn_dst,
+         const std::vector<std::pair<LLM_TN_IMPL, std::vector<int64_t>>> & srcs, int flags);
+ 
++    struct ggml_tensor * create_tensor_slice(
++        const llama_hparams & hparams, const buft_list_t * buft_list_target,
++        const LLM_TN_IMPL & tn_src, const std::string & dst_name,
++        const std::initializer_list<int64_t> & expected_src_ne,
++        int split_dim, int64_t offset, int64_t count,
++        bool count_created, int flags);
++
+     void done_getting_tensors(bool partial = false) const;
+ 
+     void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
+
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1514,6 +1514,9 @@
+ 
+     layer_dev dev_input = {};
+     layer_dev dev_output = {};
++    layer_dev dev_moe_rpc = {};
++    float moe_rpc_split_frac  = 0.0f;
++    float head_rpc_split_frac = 0.0f;
+     std::vector<layer_dev> dev_layer;
+ 
+     bool has_tensor_overrides;
+@@ -2001,6 +2004,52 @@
+     // assign the output layer
+     pimpl->dev_output = get_layer_buft_list(n_layer_all);
+ 
++    // Optional asymmetric MoE-TP=2 + LM-head RPC split (LLAMA_MOE_RPC_SPLIT, LLAMA_HEAD_RPC_SPLIT)
++    {
++        auto parse_split_env = [](const char * name) -> float {
++            const char * val = std::getenv(name);
++            if (val == nullptr || val[0] == 0) {
++                return 0.0f;
++            }
++            float f = std::strtof(val, nullptr);
++            return (f > 0.0f && f < 1.0f) ? f : 0.0f;
++        };
++        const float req_moe_split  = parse_split_env("LLAMA_MOE_RPC_SPLIT");
++        const float req_head_split = parse_split_env("LLAMA_HEAD_RPC_SPLIT");
++        if (req_moe_split > 0.0f || req_head_split > 0.0f) {
++            ggml_backend_dev_t local_gpu_dev = nullptr;
++            ggml_backend_dev_t rpc_dev       = nullptr;
++            for (const auto & d : devices) {
++                const char * dname = ggml_backend_dev_name(d.dev);
++                if (dname && strncmp(dname, "RPC", 3) == 0) {
++                    if (!rpc_dev) {
++                        rpc_dev = d.dev;
++                    }
++                } else if (!local_gpu_dev) {
++                    local_gpu_dev = d.dev;
++                }
++            }
++            if (local_gpu_dev && rpc_dev) {
++                const llama_model::impl::layer_dev local_ld { local_gpu_dev, &pimpl->gpu_buft_list.at(local_gpu_dev) };
++                for (int il = 0; il < n_layer_all; ++il) {
++                    pimpl->dev_layer[il] = local_ld;
++                }
++                pimpl->dev_output          = local_ld;
++                pimpl->dev_moe_rpc         = { rpc_dev, &pimpl->gpu_buft_list.at(rpc_dev) };
++                pimpl->moe_rpc_split_frac  = req_moe_split;
++                pimpl->head_rpc_split_frac = req_head_split;
++                LLAMA_LOG_INFO("%s: MoE-TP=2 RPC split enabled: local=%s, remote=%s, moe_rpc_split=%.3f, head_rpc_split=%.3f\n",
++                        __func__, ggml_backend_dev_name(local_gpu_dev), ggml_backend_dev_name(rpc_dev),
++                        req_moe_split, req_head_split);
++            } else {
++                LLAMA_LOG_WARN("%s: LLAMA_MOE_RPC_SPLIT/LLAMA_HEAD_RPC_SPLIT requested, but need both local GPU and RPC0 device (found local=%s, rpc=%s); ignoring\n",
++                        __func__,
++                        local_gpu_dev ? ggml_backend_dev_name(local_gpu_dev) : "none",
++                        rpc_dev ? ggml_backend_dev_name(rpc_dev) : "none");
++            }
++        }
++    }
++
+     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
+ 
+     // create tensors for the weights
+@@ -3884,6 +3933,41 @@
+         tn_dst, srcs, flags);
+ }
+ 
++bool llama_model::has_moe_rpc_split() const {
++    return pimpl->dev_moe_rpc.buft_list != nullptr &&
++           (pimpl->moe_rpc_split_frac > 0.0f || pimpl->head_rpc_split_frac > 0.0f);
++}
++
++float llama_model_base::moe_rpc_split() const {
++    return pimpl->dev_moe_rpc.buft_list != nullptr ? pimpl->moe_rpc_split_frac : 0.0f;
++}
++
++float llama_model_base::head_rpc_split() const {
++    return pimpl->dev_moe_rpc.buft_list != nullptr ? pimpl->head_rpc_split_frac : 0.0f;
++}
++
++ggml_tensor * llama_model_base::create_tensor_slice(
++        const LLM_TN_IMPL & tn_src,
++        const std::string & dst_name,
++        const std::initializer_list<int64_t> & expected_src_ne,
++        int split_dim, int64_t offset, int64_t count,
++        bool remote, bool count_created, int flags) {
++    GGML_ASSERT(ml != nullptr);
++    const buft_list_t * buft_list_target = nullptr;
++    if (remote) {
++        buft_list_target = pimpl->dev_moe_rpc.buft_list;
++    } else if (tn_src.bid != -1) {
++        buft_list_target = (size_t) tn_src.bid < pimpl->dev_layer.size()
++            ? pimpl->dev_layer.at(tn_src.bid).buft_list
++            : pimpl->dev_output.buft_list;
++    } else {
++        buft_list_target = pimpl->dev_output.buft_list;
++    }
++    return ml->create_tensor_slice(
++        hparams, buft_list_target, tn_src, dst_name, expected_src_ne,
++        split_dim, offset, count, count_created, flags);
++}
++
+ void llama_model_base::create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_, int64_t n_ff_, int64_t n_expert_, int flags) {
+     if (flags & TENSOR_SKIP) {
+         const int skip = TENSOR_NOT_REQUIRED | TENSOR_SKIP;
+
+diff --git a/src/llama-model.h b/src/llama-model.h
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -367,8 +367,10 @@
+     struct ggml_tensor * ffn_gate_inp      = nullptr;
+     struct ggml_tensor * ffn_gate_inp_s    = nullptr; // gemma4
+     struct ggml_tensor * ffn_gate_exps     = nullptr;
+-    struct ggml_tensor * ffn_down_exps     = nullptr;
+-    struct ggml_tensor * ffn_up_exps       = nullptr;
++    struct ggml_tensor * ffn_down_exps        = nullptr;
++    struct ggml_tensor * ffn_up_exps          = nullptr;
++    struct ggml_tensor * ffn_down_exps_remote = nullptr;
++    struct ggml_tensor * ffn_up_exps_remote   = nullptr;
+     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
+     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
+     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
+@@ -864,6 +866,7 @@
+     struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
+     struct ggml_tensor * output_norm_b   = nullptr;
+     struct ggml_tensor * output          = nullptr;
++    struct ggml_tensor * output_remote   = nullptr;
+     struct ggml_tensor * output_b        = nullptr;
+     struct ggml_tensor * output_norm_enc = nullptr;
+ 
+@@ -1045,6 +1048,7 @@
+ 
+     size_t size() const; // file size
+     size_t n_tensors() const;
++    bool   has_moe_rpc_split() const;
+     size_t n_devices() const;
+     const float * tensor_split() const;
+ 
+@@ -1173,6 +1177,16 @@
+         const std::vector<std::pair<LLM_TN_IMPL, std::vector<int64_t>>> & srcs,
+         int flags);
+ 
++    float moe_rpc_split() const;
++    float head_rpc_split() const;
++
++    ggml_tensor * create_tensor_slice(
++        const LLM_TN_IMPL & tn_src,
++        const std::string & dst_name,
++        const std::initializer_list<int64_t> & expected_src_ne,
++        int split_dim, int64_t offset, int64_t count,
++        bool remote, bool count_created, int flags);
++
+     // helper: try merged gate_up_exps first, fall back to separate gate and up
+     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
+                 int64_t n_ff_, int64_t n_expert_, int flags);
+
+diff --git a/src/models/models.h b/src/models/models.h
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -1784,7 +1784,10 @@
+         ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
+         ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp);
+         ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+-        ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
++        ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il,
++                ggml_tensor * moe_logits = nullptr,
++                ggml_tensor * moe_latent = nullptr,
++                ggml_tensor * moe_remote = nullptr);
+         // the cells picked by the indexer, nullptr while the whole cache fits in top_k
+         ggml_tensor * build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -101,7 +101,24 @@
+     }
+ 
+     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab},     0);
+-    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab_out}, 0);
++    if (!nf.trunk && head_rpc_split() > 0.0f && n_vocab_out >= 512) {
++        const int64_t align = (n_vocab_out % 256 == 0) ? 256 : 128;
++        int64_t n_vocab_remote = (int64_t) std::llround((double) n_vocab_out * (double) head_rpc_split() / (double) align) * align;
++        n_vocab_remote = std::max<int64_t>(align, std::min<int64_t>(n_vocab_out - align, n_vocab_remote));
++        const int64_t n_vocab_local = n_vocab_out - n_vocab_remote;
++        const auto tn_out = tn(LLM_TENSOR_OUTPUT, "weight");
++        output        = create_tensor_slice(tn_out, tn_out.str() + ".local",  {n_embd, n_vocab_out}, 1, 0,             n_vocab_local,  /*remote=*/false, /*count_created=*/true,  0);
++        output_remote = create_tensor_slice(tn_out, tn_out.str() + ".remote", {n_embd, n_vocab_out}, 1, n_vocab_local, n_vocab_remote, /*remote=*/true,  /*count_created=*/false, 0);
++        if (output && output_remote) {
++            LLAMA_LOG_INFO("%s: NemoChonk LM head split: local=%lld, remote=%lld (total=%lld)\n",
++                    __func__, (long long) n_vocab_local, (long long) n_vocab_remote, (long long) n_vocab_out);
++        } else {
++            output_remote = nullptr;
++            output = create_tensor(tn_out, {n_embd, n_vocab_out}, 0);
++        }
++    } else {
++        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab_out}, 0);
++    }
+     if (!nf.trunk) {
+         output_norm  = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,  "weight"), {n_embd}, 0);
+         hc_head_read = create_tensor(tn(LLM_TENSOR_HC_HEAD_READ, "weight"), {n_stream}, 0);
+@@ -204,8 +221,36 @@
+             l.ffn_latent_down  = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN,  "weight", i), {n_embd, d}, flags);
+             l.ffn_latent_up    = create_tensor(tn(LLM_TENSOR_FFN_LATENT_UP,    "weight", i), {d, n_embd}, flags);
+             l.ffn_routed_norm  = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_NORM,  "weight", i), {d}, flags);
+-            l.ffn_up_exps      = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,      "weight", i), {d, f, n_expert}, flags);
+-            l.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {f, d, n_expert}, flags);
++            if (!draft && moe_rpc_split() > 0.0f && f >= 512) {
++                // Align to 256 when f is a multiple of 256 so both slices stay eligible for Wave 4.6 W1/W2 repacking & kernels
++                const int64_t align = (f % 256 == 0) ? 256 : 128;
++                int64_t f_remote = (int64_t) std::llround((double) f * (double) moe_rpc_split() / (double) align) * align;
++                int64_t min_slice = (f > 2 * d + 2 * align) ? (((d / align) + 1) * align) : align;
++                f_remote = std::max<int64_t>(min_slice, std::min<int64_t>(f - min_slice, f_remote));
++                const int64_t f_local = f - f_remote;
++                const auto tn_up   = tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i);
++                const auto tn_down = tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i);
++                l.ffn_up_exps          = create_tensor_slice(tn_up,   tn_up.str()   + ".local",  {d, f, n_expert}, 1, 0,       f_local,  /*remote=*/false, /*count_created=*/true,  flags);
++                l.ffn_up_exps_remote   = create_tensor_slice(tn_up,   tn_up.str()   + ".remote", {d, f, n_expert}, 1, f_local, f_remote, /*remote=*/true,  /*count_created=*/false, flags);
++                l.ffn_down_exps        = create_tensor_slice(tn_down, tn_down.str() + ".local",  {f, d, n_expert}, 0, 0,       f_local,  /*remote=*/false, /*count_created=*/true,  flags);
++                l.ffn_down_exps_remote = create_tensor_slice(tn_down, tn_down.str() + ".remote", {f, d, n_expert}, 0, f_local, f_remote, /*remote=*/true,  /*count_created=*/false, flags);
++                if (l.ffn_up_exps && l.ffn_up_exps_remote && l.ffn_down_exps && l.ffn_down_exps_remote) {
++                    static bool logged_moe_split = false;
++                    if (!logged_moe_split) {
++                        LLAMA_LOG_INFO("%s: NemoChonk MoE d_ff split (align=%lld): local=%lld, remote=%lld (total=%lld, latent=%lld)\n",
++                                __func__, (long long) align, (long long) f_local, (long long) f_remote, (long long) f, (long long) d);
++                        logged_moe_split = true;
++                    }
++                } else {
++                    l.ffn_up_exps_remote   = nullptr;
++                    l.ffn_down_exps_remote = nullptr;
++                    l.ffn_up_exps          = create_tensor(tn_up,   {d, f, n_expert}, flags);
++                    l.ffn_down_exps        = create_tensor(tn_down, {f, d, n_expert}, flags);
++                }
++            } else {
++                l.ffn_up_exps      = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,      "weight", i), {d, f, n_expert}, flags);
++                l.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {f, d, n_expert}, flags);
++            }
+             l.ffn_up_shexp     = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,     "weight", i), {n_embd, f}, flags);
+             l.ffn_down_shexp   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,   "weight", i), {f, n_embd}, flags);
+         }
+@@ -261,7 +306,17 @@
+         GGML_ASSERT(model.output->ne[1] == model.d2t->ne[0] &&
+                 "NemoChonk MTP: LM head output dimension must match d2t draft vocabulary size");
+     }
+-    ggml_tensor * logits = build_lora_mm(model.output, x);
++    ggml_tensor * logits = nullptr;
++    if (!draft && model.output_remote != nullptr) {
++        // Hoist remote LM head slice on RPC0 so ROCm0 runs local LM head slice concurrently
++        ggml_tensor * logits_remote = build_lora_mm(model.output_remote, x);
++        ggml_build_forward_expand(gf, logits_remote);
++        ggml_tensor * logits_local  = build_lora_mm(model.output, x);
++        ggml_build_forward_expand(gf, logits_local);
++        logits = ggml_concat(ctx0, logits_local, logits_remote, 0);
++    } else {
++        logits = build_lora_mm(model.output, x);
++    }
+     cb(logits, "result_output", -1);
+     if (draft && model.d2t) {
+         const int64_t n_draft_vocab = logits->ne[0];
+@@ -300,6 +355,29 @@
+         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
+         cb(cur, "attn_norm", il);
+         ggml_build_forward_expand(gf, cur);
++
++        // Shortcut-overlapped MoE-TP=2: hoist router + latent_down + remote RPC0 MoE branch
++        // before GDP/DSA so RPC0 executes concurrently with ROCm0 GDP/DSA + shared_expert + local MoE.
++        ggml_tensor * moe_logits = nullptr;
++        ggml_tensor * moe_latent = nullptr;
++        ggml_tensor * moe_remote = nullptr;
++        if (shortcut && l.ffn_up_exps_remote && l.ffn_down_exps_remote) {
++            moe_logits = build_lora_mm(l.ffn_gate_inp, shortcut);
++            moe_latent = build_lora_mm(l.ffn_latent_down, shortcut);
++            moe_remote = build_moe_ffn(moe_latent,
++                    l.ffn_gate_inp,
++                    l.ffn_up_exps_remote,
++                    nullptr,
++                    l.ffn_down_exps_remote,
++                    l.ffn_exp_probs_b,
++                    hparams.n_expert, hparams.n_expert_used(il),
++                    LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
++                    hparams.expert_weights_scale,
++                    (llama_expert_gating_func_type) hparams.expert_gating_func,
++                    il, moe_logits);
++            ggml_build_forward_expand(gf, moe_remote);
++        }
++
+         if (hparams.is_recr(il)) {
+             cur = build_gdp(inp->get_recr(), cur, il);
+         } else {
+@@ -309,7 +387,7 @@
+         if (l.ffn_norm) {
+             cur = read(l.hc_ffn_read, l.ffn_norm, il);
+             if (shortcut) {
+-                cur = build_moe(cur, shortcut, il);
++                cur = build_moe(cur, shortcut, il, moe_logits, moe_latent, moe_remote);
+             } else {
+                 cur = build_ffn(cur,
+                         l.ffn_up,   nullptr,
+@@ -361,10 +439,42 @@
+     return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, nullptr, top_k);
+ }
+ 
+-ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
++ggml_tensor * llama_model_nemochonk::graph::build_moe(
++        ggml_tensor * x, ggml_tensor * routed, int il,
++        ggml_tensor * moe_logits, ggml_tensor * moe_latent, ggml_tensor * moe_remote) {
+     const auto & l = model.layers[il];
+-    auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
+-    auto * latent = build_lora_mm(l.ffn_latent_down, routed);
++    auto * logits = moe_logits ? moe_logits : build_lora_mm(l.ffn_gate_inp, routed);
++    auto * latent = moe_latent ? moe_latent : build_lora_mm(l.ffn_latent_down, routed);
++
++    if (moe_remote != nullptr) {
++        // Compute shared_expert + local MoE slice before joining moe_remote so both stay in
++        // the zero-input ROCm0 split and overlap with RPC0 remote MoE execution.
++        auto * shared = build_ffn(x,
++                l.ffn_up_shexp,   nullptr,
++                nullptr,          nullptr,
++                l.ffn_down_shexp, nullptr,
++                nullptr,
++                LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
++        ggml_build_forward_expand(gf, shared);
++
++        auto * moe_local = build_moe_ffn(latent,
++                l.ffn_gate_inp,
++                l.ffn_up_exps,
++                nullptr,
++                l.ffn_down_exps,
++                l.ffn_exp_probs_b,
++                hparams.n_expert, hparams.n_expert_used(il),
++                LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
++                hparams.expert_weights_scale,
++                (llama_expert_gating_func_type) hparams.expert_gating_func,
++                il, logits);
++        ggml_build_forward_expand(gf, moe_local);
++
++        latent = ggml_add(ctx0, moe_local, moe_remote);
++        latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
++        return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
++    }
++
+     latent = build_moe_ffn(latent,
+             l.ffn_gate_inp,
+             l.ffn_up_exps,
