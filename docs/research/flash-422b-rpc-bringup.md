@@ -25,7 +25,7 @@ cmake --build build --config Release -j 16 \
 - **Combined GPU-accessible pool** (without rebooting Gorgon Halo from its `160 GiB` GTT + `4 GiB` VRAM = `164 GiB` limit):
   - `ROCm0`: `163,840 MiB` (`163,835 MiB` free)
   - `RPC0`: `128,000 MiB` (`124,352 MiB` free)
-  - **Total**: `~281.4 GiB` free across both `gfx1151` APUs — comfortably fits `226.11 GiB` `MXFP4` + `MTP-3` + KV/GDP/scratch using `-ts 34,66` (or `-ts 26,74` if Gorgon Halo's `ttm.pages_limit` is raised to `186 GiB`).
+  - **Total**: `~281.4 GiB` free across both `gfx1151` APUs — comfortably fits `226.11 GiB` total weights (`217.32 GiB` `MXFP4` main + `8.79 GiB` `MTP-3` sidecar) + KV/GDP/scratch using `-ts 34,66` (or `-ts 26,74` if Gorgon Halo's `ttm.pages_limit` is raised to `186 GiB`).
 
 ---
 
@@ -38,7 +38,7 @@ Flash-422B scales the Nano-95B architecture as follows:
 - `n_routed_experts`: `512` (top-10) + `1` shared expert (unchanged)
 - `DSA` sparse attention: `16` -> **`32` query heads x 256** (`32:1` GQA), `4` -> **`8` indexer heads**, `2,048` selected keys
 - `GDP-3` recurrent mixers: `24` -> **`40` heads** (`S_k=128, S_v=64`, 3 Householder steps unchanged)
-- Depth: `44` -> **`56` trunk blocks** + standalone `mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` (`9.44 GB`)
+- Depth: `40` -> **`52` GGUF trunk blocks** (`blk.0..blk.51`, `36` MoE + `16` non-MoE) + standalone `mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` (`blk.52`, `9.44 GB`)
 
 Audit of all custom Wave 1–4 `gfx1151` kernels in `nemochonk-w4-integrated`:
 
@@ -101,7 +101,7 @@ All 4 files passed byte-exact SHA-256 verification and `verify_weights.py --vari
 
 ### 5.1 Four Kernel Unlocks + Upstream `lightning-indexer.cu` Bug Fix
 
-All four guarded kernels were unlocked for Flash-422B dimensions in [`patches/0030-hip-gfx1151-Flash-422B-HC-5632-GQA32-Indexer-8H-HeadSc.patch`](../../patches/0030-hip-gfx1151-Flash-422B-HC-5632-GQA32-Indexer-8H-HeadSc.patch) (8 files under `ggml/src/ggml-cuda/`):
+All four guarded kernels were unlocked for Flash-422B dimensions in [`patches/0030-hip-gfx1151-Flash-422B-HC-5632-GQA32-Indexer-8H-HeadSc.patch`](../../patches/0030-hip-gfx1151-Flash-422B-HC-5632-GQA32-Indexer-8H-HeadSc.patch) (13 files under `ggml/src/ggml-cuda/` including Wave 4.6):
 
 1. **HC Residual (`hc_residual.cu`, `hc_residual.cuh`, `fusion.cu`)**: Added 3 compile-time register tiers (`MAX_REG=16` for `<=4096`, `24` for `4097..6144` covering `d_model=5632`, `32` for `6145..8192`) and relaxed `fusion.cu` from `<=4096` to `<=8192`, unlocking fused `HC_WRITE + 1x/2x HC_READ_RMS_NORM` + direct F16 `x_panel` emission with zero Nano-95B regression.
 2. **FlashAttention GQA-32 (`fattn-gqa16-d256.cu`)**: Generalized `match_impl` and both dense/sparse kernels to tile any `16×k` GQA ratio (including Flash-422B's `32:1` GQA) across `grid.y`, reusing the exact zero-spill 16-head WMMA inner loop.
@@ -117,6 +117,7 @@ All four guarded kernels were unlocked for Flash-422B dimensions in [`patches/00
 | Kernel (`gfx1151`, Wave32) | VGPRs | SGPRs | VGPR/SGPR Spills | LDS (Bytes) | Occupancy (waves/SIMD) |
 |---|---:|---:|---:|---:|---:|
 | `hc_write_read_rms_norm_f32_kernel<*, MAX_REG=24>` (`5632`) | 58–79 | 42–53 | **0 / 0** | 32–64 | 16 |
+| `hc_write_read_rms_norm_f32_kernel<*, MAX_REG=32>` (`6145..8192`) | 68–100 | 42–53 | **0 / 0** | 32–64 | 12–16 |
 | `hc_read_rms_norm_f32_kernel<*, MAX_REG=24>` (`5632`) | 46–47 | 22–25 | **0 / 0** | 32–64 | 16 |
 | `gqa16_d256_fa_hip_kernel<4/8>` (`GQA=32:1` tiled) | 178 | 65 | **0 / 0** | 25,088 / 33,280 | 8 |
 | `nemochonk_indexer_tile_kernel<*, 8>` (`F8_E4M3` & `F16`) | 76 | 54 | **0 / 0** | 25,088 | 10 |
@@ -142,7 +143,7 @@ Standardized 3-prompt suite (`-dev RPC0,ROCm0 -devd ROCm0 -ts 36,64 -lm none -fa
 | Config | `P1` Prefill (`933` tok) | `P2` Decode (`512` tok) | `P3` Decode (`256` tok) | `P1` Decode (`16` tok) | Draft Accept (`P1` / `P2` / `P3`) | Gain vs Initial `10.04` AR |
 |---|---:|---:|---:|---:|---|---|
 | Initial `w4-integrated` AR (`Q8_0` trunk) | 138.57 *(872 tok)* | 10.01–10.04 | — | — | — | baseline (`1.00×`) |
-| **`A_ar_q8`** (`w4-422b-opt` 4 kernel unlocks, `Q8_0` trunk) | 142.51 | 10.54 | 10.55 | 10.41 | — | **+5.1%** (pure kernel unlock) |
+| **`A_ar_q8`** (`w4-422b-opt` Wave 4.5 unlocks; `gqa16_d256` inactive under `q8_0` KV) | 142.51 | 10.54 | 10.55 | 10.41 | — | **+5.1%** (pure kernel unlock) |
 | **`B_ar_q4k`** (`w4-422b-opt` + `--requant-trunk-q4k`) | **158.21** | 14.43 | 14.52 | 14.24 | — | **+44.6%** pure AR decode, **+14.2%** prefill |
 | **`C1_mtp3_d2t48k_q4k`** (MTP `n=3`, `d2t-48k`, `q4k`) | 137.97 | 15.23 | 13.13 | **20.41** | 76.9% / 41.2% / 30.7% | +51.7% (`P2`), **2.03×** (`P1`) |
 | **`C2_mtp2_d2t48k_q4k`** (MTP `n=2`, `d2t-48k`, `q4k`) | 131.06 | **16.83** | **15.39** | 18.04 | **81.8% / 50.0% / 41.1%** | **+67.6%** (`P2`), **+53.3%** (`P3`) |
@@ -188,7 +189,7 @@ Measured via `llama-bench -p 512,2048 -n 64 -r 1 -dev RPC0/ROCm0 -ts 36/64 -sm l
 
 ### 6.2 Three Root-Cause Discoveries Targeted for Wave 4.6
 
-1. **`mxfp4_regw_moe_kernel` had `0` calls (46.6% of prefill)**: `nemochonk_mxfp4_layout.cuh` hardcodes `w2->ne[0] != W2_K || w2->ne[1] != W2_N` (Nano-95B's `768/512/4096`), rejecting Flash-422B's `K=1536, d_ff=7168`. This blocked both Wave 4 `mxfp4_regw_moe_kernel` prefill and `nemochonk_moe_w2_sparse_pairs` decode.
+1. **`mxfp4_regw_moe_kernel` had `0` calls (46.6% of prefill)**: `nemochonk_mxfp4_layout.cuh` hardcodes `w2->ne[0] != W2_K || w2->ne[1] != W2_N` (Nano-95B's `W2 [4096, 768, 512]`), rejecting Flash-422B's `K=1536, d_ff=7168`. This blocked both Wave 4 `mxfp4_regw_moe_kernel` prefill and `nemochonk_moe_w2_sparse_pairs` decode.
 2. **`nemochonk_head_screen<5632>` regressed `llama-bench` `tg64` (`9.90 ms/tok` vs `~5.75 ms/tok` raw `Q8_0`)**: Root-cause audit confirmed `nemochonk_head_screen<5632>` is mathematically bug-free (`coarse` hits `242 GB/s`), but `llama-bench` feeds random token IDs (flat logits), and Flash-422B's `output.weight` has 30% smaller logit std (`1.27` vs `1.82` on Nano-95B) at the same `CS_bound` (`~9.9`), making `CS_bound / logit_std` 38% looser (`7.80×` vs `5.66×`).
 3. **`hc_write_read_rms_norm` and `hc_write_f32` had `0` calls**: Two compounding causes discovered — (a) `fusion.cu` required `convert_scratch == nullptr` even for `ne[1] > MMVQ_MAX_BATCH_SIZE`, and (b) one `HC_WRITE` weight tensor on Flash-422B is **`BF16`**, which `ggml_cuda_match_hc_write` rejected, dropping all 57 sites into `mul_mat_small_k<bf16>` + `k_bin_bcast` (`~213 ms` excl in `pp2048`).
 

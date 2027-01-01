@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Supply-chain provenance & architecture verifier for NemoChonk-Nano-95B-A7B-Preview GGUFs.
+"""Supply-chain provenance & architecture verifier for NemoChonk (Nano-95B & Flash-422B) GGUFs.
 
 Zero external dependencies (Python 3 stdlib only).
 
@@ -335,12 +335,14 @@ def verify_architecture(
     d2t_vocab: int | None = None
     if mode == "mtp" and "d2t" in tensor_map:
         d2t_t = tensor_map["d2t"]
-        d2t_dims = [d for d in d2t_t["dims"] if d != 1]
-        if len(d2t_dims) == 1 and d2t_t["type_name"] == "I32" and 0 < d2t_dims[0] < spec["vocab_size"]:
+        d2t_dims = list(d2t_t["dims"])
+        while len(d2t_dims) > 1 and d2t_dims[-1] == 1:
+            d2t_dims.pop()
+        if len(d2t_dims) == 1 and d2t_t["type_name"] == "I32" and 1 <= d2t_dims[0] <= spec["vocab_size"]:
             d2t_vocab = d2t_dims[0]
         else:
             errors.append(
-                f"tensor d2t invalid: dims={d2t_t['dims']} type={d2t_t['type_name']} (expected 1D I32 with 0 < n < {spec['vocab_size']})"
+                f"tensor d2t invalid: dims={d2t_t['dims']} type={d2t_t['type_name']} (expected 1D I32 with 1 <= n <= {spec['vocab_size']})"
             )
 
     for tname in ("token_embd.weight", "output.weight"):

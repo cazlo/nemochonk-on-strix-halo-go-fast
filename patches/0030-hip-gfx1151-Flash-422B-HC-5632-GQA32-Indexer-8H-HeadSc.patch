@@ -1,15 +1,31 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 9024c51c53406e7ea2a98aa920dd84ab1d812bad Mon Sep 17 00:00:00 2001
 From: NemoChonk Strix Halo Contributors <noreply@users.noreply.github.com>
-Date: Thu, 1 Jan 2027 00:25:00 -0800
-Subject: [PATCH 30/30] hip(gfx1151): generalize Wave 1-4 kernels for Flash-422B
- (HC-5632, BF16 HC_WRITE, GQA-32, Indexer-8H, HeadScreen-5632, MoE RegW 1536x7168,
- persistent-RPC & layout_epoch HIP-graph invalidation)
+Date: Fri, 1 Jan 2027 00:29:00 -0800
+Subject: [PATCH] hip(gfx1151): generalize Wave 1-4 kernels for Flash-422B
+ (HC-5632, BF16 HC_WRITE, GQA-32, Indexer-8H, HeadScreen-5632, MoE RegW
+ 1536x7168, persistent-RPC & layout_epoch)
 
 ---
+ ggml/src/ggml-cuda/fattn-gqa16-d256.cu        |  81 ++-
+ ggml/src/ggml-cuda/fusion.cu                  |  45 +-
+ ggml/src/ggml-cuda/ggml-cuda.cu               |  53 ++
+ ggml/src/ggml-cuda/hc_residual.cu             | 496 +++++++++++-------
+ ggml/src/ggml-cuda/hc_residual.cuh            |   5 +-
+ ggml/src/ggml-cuda/lightning-indexer.cu       |  23 +-
+ ggml/src/ggml-cuda/mm.cu                      |  13 +-
+ ggml/src/ggml-cuda/nemochonk_head_screen.cuh  | 190 +++++--
+ ggml/src/ggml-cuda/nemochonk_indexer.cu       | 224 ++++----
+ ggml/src/ggml-cuda/nemochonk_indexer.cuh      |   2 +-
+ ggml/src/ggml-cuda/nemochonk_moe.cu           | 114 ++--
+ .../ggml-cuda/nemochonk_moe_prefill_wmma.cu   |  51 +-
+ ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh | 230 ++++++--
+ 13 files changed, 999 insertions(+), 528 deletions(-)
+
 diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-gqa16-d256.cu
---- a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu	2026-12-31 09:53:48.705399614 -0800
-+++ b/ggml/src/ggml-cuda/fattn-gqa16-d256.cu	2026-12-31 22:13:11.453940756 -0800
-@@ -43,8 +43,9 @@
+index 4f9798f..f130187 100644
+--- a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu
++++ b/ggml/src/ggml-cuda/fattn-gqa16-d256.cu
+@@ -43,8 +43,9 @@ struct Gqa16D256SparseLds {
  };
  #endif
  
@@ -21,7 +37,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
  // top-2048 masks (skipping all-masked 16-key blocks in 1 vector load before K/V loads),
  // and optional indirect kv_rows (dst->src[5]).
  // 2 channel-waves per query row (cw=0,1; 128 dims/wave -> qf[8] + o[8] = ~150 VGPRs, 0 spills).
-@@ -62,6 +63,7 @@
+@@ -62,6 +63,7 @@ gqa16_d256_fa_hip_kernel(
          const uint32_t n_q,
          const uint32_t n_kv,
          const uint32_t n_kv_head,
@@ -29,7 +45,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
          const uint32_t n_stream,
          const uint32_t n_split,
          const uint64_t q_s1,
-@@ -94,14 +96,16 @@
+@@ -94,14 +96,16 @@ gqa16_d256_fa_hip_kernel(
      const uint32_t h_local     = lane & 15u;  // 0..15 (16 Q heads per KV head)
      const uint32_t hi_half     = lane >> 4;   // 0 or 1
  
@@ -50,7 +66,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
  
      // Deterministic split-K range strictly clamped to per-(tile, stream) visible [blk_min, blk_max) bounds.
      const uint2 bounds        = kv_bounds_blks[gx * n_stream + stream];
-@@ -441,7 +445,7 @@
+@@ -441,7 +445,7 @@ gqa16_d256_fa_hip_kernel(
      }
  #else
      GGML_UNUSED_VARS(q_buf, k_buf, v_buf, mask_buf, kv_rows_buf, kv_bounds_blks, out_buf, ml_buf,
@@ -59,7 +75,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
                       q_s1, q_s2, q_s3, k_s1, k_s2, k_s3, v_s1, v_s2, v_s3, m_s1, m_s3, kv_rows_s1, sm_scale);
      NO_DEVICE_CODE;
  #endif
-@@ -656,6 +660,7 @@
+@@ -656,6 +660,7 @@ gqa16_d256_fa_sparse_hip_kernel(
          const uint32_t n_q_total,
          const uint32_t n_kv,
          const uint32_t n_kv_head,
@@ -67,7 +83,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
          const uint32_t n_stream,
          const uint32_t n_split,
          const uint64_t q_s1,
-@@ -684,11 +689,13 @@
+@@ -684,11 +689,13 @@ gqa16_d256_fa_sparse_hip_kernel(
      const uint32_t h_local = lane & 15u;
      const uint32_t hi_half = lane >> 4;
  
@@ -86,7 +102,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
  
      const uint32_t row_idx    = stream * n_q_chunk + rq;
      const uint32_t meta       = vis_cnt_buf[row_idx];
-@@ -1012,7 +1019,7 @@
+@@ -1012,7 +1019,7 @@ gqa16_d256_fa_sparse_hip_kernel(
      }
  #else
      GGML_UNUSED_VARS(q_buf, k_buf, v_buf, mask_buf, vis_cnt_buf, vis_idx_buf, out_buf, ml_buf,
@@ -95,7 +111,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
                       q_s1, q_s2, q_s3, k_s1, k_s2, k_s3, v_s1, v_s2, v_s3, m_s1, m_s3, sm_scale);
      NO_DEVICE_CODE;
  #endif
-@@ -1023,8 +1030,26 @@
+@@ -1023,8 +1030,26 @@ static bool match_impl(
          const ggml_tensor * dst,
          LaunchConfig & cfg,
          bool check_ptrs) {
@@ -124,7 +140,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
          /*min_R*/ 1, /*max_R*/ 4096,
          /*min_L*/ 16, /*max_L*/ 262144,
          /*max_S*/ 16
-@@ -1034,9 +1059,10 @@
+@@ -1034,9 +1059,10 @@ static bool match_impl(
      }
  
      // Keep T=4 (WG=256, 24.8 KB LDS, 2 WG/WGP) for R <= 16 (fixes M=8 5.9x regression vs T=8 WG=512 33 KB LDS).
@@ -138,7 +154,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
      // Target 40 concurrent workgroups on gfx1151 (20 WGPs / 40 CUs).
      int P = std::max(1, (40 + base - 1) / base);
      const int max_p = std::max(1, (int) (cfg.L / 16u));
-@@ -1089,6 +1115,9 @@
+@@ -1089,6 +1115,9 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
      const ggml_tensor * mask    = dst->src[3];
      const ggml_tensor * kv_rows = dst->src[5];
  
@@ -148,7 +164,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
      // Sparse-gather path for long context (L > 4096, L <= 65536, no external kv_rows):
      // compacts visible key indices per query row so top-2048 sparse masks skip 4-8x dense masked KV tiles.
      // At L <= 4096, the 8-row/WG dense kernel is faster and needs no vis_idx scratch.
-@@ -1097,8 +1126,8 @@
+@@ -1097,8 +1126,8 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
          const size_t align256 = 256;
          auto align_up_256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
  
@@ -159,7 +175,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
          int P = std::max(1, (40 + base - 1) / base);
          const int max_p = std::max(1, (int) (gqa16_d256_fa::SPARSE_MAX_VIS / 16u));
          if (P > max_p) {
-@@ -1156,7 +1185,7 @@
+@@ -1156,7 +1185,7 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
                      cfg.m_s1, cfg.m_s3);
                  CUDA_CHECK(cudaGetLastError());
  
@@ -168,7 +184,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
                  const dim3 fa_block(64u, 1u, 1u);
                  gqa16_d256_fa::gqa16_d256_fa_sparse_hip_kernel<<<fa_grid, fa_block, 0, stream>>>(
                      (const float *) Q->data,
-@@ -1165,7 +1194,7 @@
+@@ -1165,7 +1194,7 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
                      (const _Float16 *) mask->data,
                      vis_cnt_buf, vis_idx_buf,
                      out_buf, ml_buf,
@@ -177,7 +193,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
                      cfg.q_s1, cfg.q_s2, cfg.q_s3,
                      cfg.k_s1, cfg.k_s2, cfg.k_s3,
                      cfg.v_s1, cfg.v_s2, cfg.v_s3,
-@@ -1202,9 +1231,9 @@
+@@ -1202,9 +1231,9 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
      // 1. Scan mask for strict [blk_min, blk_max) bounds per (query_tile, stream) on device.
      ggml_cuda_fattn_gqa::launch_scan_kv_bounds(mask, kv_bounds_blks, cfg, stream);
  
@@ -189,7 +205,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
          const dim3 block((unsigned int) (64 * cfg.T), 1u, 1u);
          const int32_t * kv_rows_ptr = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
          if (cfg.T == 4) {
-@@ -1216,7 +1245,7 @@
+@@ -1216,7 +1245,7 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
                  kv_rows_ptr,
                  kv_bounds_blks,
                  out_buf, ml_buf,
@@ -198,7 +214,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
                  cfg.q_s1, cfg.q_s2, cfg.q_s3,
                  cfg.k_s1, cfg.k_s2, cfg.k_s3,
                  cfg.v_s1, cfg.v_s2, cfg.v_s3,
-@@ -1232,7 +1261,7 @@
+@@ -1232,7 +1261,7 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
                  kv_rows_ptr,
                  kv_bounds_blks,
                  out_buf, ml_buf,
@@ -208,9 +224,10 @@ diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-g
                  cfg.k_s1, cfg.k_s2, cfg.k_s3,
                  cfg.v_s1, cfg.v_s2, cfg.v_s3,
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
---- a/ggml/src/ggml-cuda/fusion.cu	2026-12-31 11:38:21.274616717 -0800
-+++ b/ggml/src/ggml-cuda/fusion.cu	2026-12-31 23:21:29.846381315 -0800
-@@ -2750,7 +2750,7 @@
+index 06d9ce7..094778f 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2750,7 +2750,7 @@ static bool ggml_cuda_match_hc_read_rms_norm(const ggml_cgraph * cgraph, int i,
      }
      const ggml_tensor * weights = sum->src[0];
      const ggml_tensor * streams = sum->src[1];
@@ -219,7 +236,7 @@ diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
          return false;
      }
      if (weights->ne[0] != 3 || weights->ne[1] != 1 || weights->ne[2] != 1 || weights->ne[3] != 1) {
-@@ -2886,7 +2886,7 @@
+@@ -2886,7 +2886,7 @@ static bool ggml_cuda_match_hc_write(const ggml_cgraph * cgraph, int i, ggml_cud
      auto is_mix_mm = [](const ggml_tensor * mm) -> bool {
          const ggml_tensor * a = mm->src[0];
          const ggml_tensor * b = mm->src[1];
@@ -228,7 +245,7 @@ diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
                 ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
                 a->ne[0] == 3 && a->ne[1] == 3 && a->ne[2] == 1 && a->ne[3] == 1 &&
                 b->ne[0] == 3 && b->ne[2] == 1 && b->ne[3] == 1;
-@@ -2894,7 +2894,7 @@
+@@ -2894,7 +2894,7 @@ static bool ggml_cuda_match_hc_write(const ggml_cgraph * cgraph, int i, ggml_cud
      auto is_upd_mm = [](const ggml_tensor * mm) -> bool {
          const ggml_tensor * a = mm->src[0];
          const ggml_tensor * b = mm->src[1];
@@ -237,7 +254,7 @@ diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
                 ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
                 a->ne[0] == 1 && a->ne[1] == 3 && a->ne[2] == 1 && a->ne[3] == 1 &&
                 b->ne[0] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
-@@ -2961,12 +2961,19 @@
+@@ -2961,12 +2961,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                      return env != nullptr && atoi(env) != 0;
                  }();
                  if (!disable_hc_wr_fuse && hc_write.last_idx + 1 < cgraph->n_nodes) {
@@ -260,7 +277,7 @@ diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
                          !ggml_cuda_tensors_overlap(hc_write.mix, hc_read1.dst) &&
                          !ggml_cuda_tensors_overlap(hc_write.weights, hc_read1.dst) &&
                          !ggml_cuda_tensors_overlap(hc_write.streams, hc_read1.dst) &&
-@@ -2974,14 +2981,18 @@
+@@ -2974,14 +2981,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                          !ggml_cuda_tensors_overlap(hc_write.dst, hc_read1.dst) &&
                          !ggml_cuda_tensors_overlap(hc_read1.weights, hc_read1.dst) &&
                          (!hc_read1.norm_w || !ggml_cuda_tensors_overlap(hc_read1.norm_w, hc_read1.dst))) {
@@ -282,7 +299,7 @@ diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
                              !ggml_cuda_tensors_overlap(hc_write.mix, hc_read2.dst) &&
                              !ggml_cuda_tensors_overlap(hc_write.weights, hc_read2.dst) &&
                              !ggml_cuda_tensors_overlap(hc_write.streams, hc_read2.dst) &&
-@@ -3779,9 +3790,13 @@
+@@ -3779,9 +3790,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                  params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hc_write.streams), hc_write.dst);
                  params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hc_write.update), hc_write.dst);
                  int next_i = hc_write.last_idx;
@@ -298,7 +315,7 @@ diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
                      hc_read1.streams == hc_write.dst) {
                      for (const ggml_tensor * t : { hc_write.mix, hc_write.weights, hc_write.streams, hc_write.update,
                                                     (const ggml_tensor *) hc_write.dst, hc_read1.weights, hc_read1.norm_w }) {
-@@ -3790,9 +3805,13 @@
+@@ -3790,9 +3805,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                          }
                      }
                      next_i = hc_read1.last_idx;
@@ -315,15 +332,17 @@ diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
                          for (const ggml_tensor * t : { hc_write.mix, hc_write.weights, hc_write.streams, hc_write.update,
                                                         (const ggml_tensor *) hc_write.dst, hc_read1.weights, hc_read1.norm_w,
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
---- a/ggml/src/ggml-cuda/ggml-cuda.cu	2026-12-31 11:38:21.108616248 -0800
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu	2027-01-01 00:04:09.080337846 -0800
-@@ -1,4 +1,5 @@
+index 6fa12e9..6e46921 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1,4 +1,6 @@
  #include "ggml-cuda.h"
 +#include "nemochonk_mxfp4_layout.cuh"
++#include "nemochonk_head_screen.cuh"
  #include "ggml-impl.h"
  #include "ggml-backend-impl.h"
  
-@@ -1033,10 +1034,43 @@
+@@ -1033,10 +1035,43 @@ static std::mutex ggml_cuda_lock;
  static std::condition_variable ggml_cuda_lock_cv;
  static std::atomic<int> ggml_cuda_lock_counter;
  
@@ -367,26 +386,28 @@ diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
  #if defined(GGML_USE_HIP)
      ggml_cuda_fattn_gqa_free_scratch(*this);
  #endif
-@@ -1198,6 +1232,8 @@
+@@ -1198,6 +1233,9 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
      ggml_cuda_mmq_iu4_forget_range(ctx->dev_ptr, buffer->size);
      ggml_cuda_dense_prefill_forget_w_panel_range(ctx->dev_ptr, buffer->size);
 +    nemochonk_w1_layout::forget_w1_range(ctx->dev_ptr, buffer->size);
 +    nemochonk_w2_layout::forget_w2_range(ctx->dev_ptr, buffer->size);
++    nemochonk_head_screen::forget_head_screen_range(ctx->dev_ptr, buffer->size);
      delete ctx;
  }
  
-@@ -1433,6 +1469,9 @@
+@@ -1433,6 +1471,10 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
  
      ggml_cuda_set_device(ctx->device);
      ggml_cuda_mmq_iu4_forget_range(ctx->dev_ptr, buffer->size);
 +    ggml_cuda_dense_prefill_forget_w_panel_range(ctx->dev_ptr, buffer->size);
 +    nemochonk_w1_layout::forget_w1_range(ctx->dev_ptr, buffer->size);
 +    nemochonk_w2_layout::forget_w2_range(ctx->dev_ptr, buffer->size);
++    nemochonk_head_screen::forget_head_screen_range(ctx->dev_ptr, buffer->size);
      CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
      CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
  }
-@@ -3049,6 +3088,17 @@
+@@ -3049,6 +3091,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
      const void * graph_key = nullptr;
  
  #ifdef USE_CUDA_GRAPH
@@ -405,9 +426,10 @@ diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
  
      ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.cu
---- a/ggml/src/ggml-cuda/hc_residual.cu	2026-12-31 11:39:19.263780335 -0800
-+++ b/ggml/src/ggml-cuda/hc_residual.cu	2026-12-31 23:21:29.847197082 -0800
-@@ -21,7 +21,15 @@
+index 95d483c..ced453f 100644
+--- a/ggml/src/ggml-cuda/hc_residual.cu
++++ b/ggml/src/ggml-cuda/hc_residual.cu
+@@ -21,7 +21,15 @@ void register_prepacked_x_panel(cudaStream_t stream, const void * src1_data, int
  namespace {
  
  constexpr int HC_READ_BLOCK_SIZE = 256;
@@ -424,7 +446,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
  
  #if defined(GGML_USE_HIP)
  struct hc_xpanel_slot {
-@@ -132,10 +140,44 @@
+@@ -132,10 +140,44 @@ static __device__ __forceinline__ void hc_store_xpanel_f4(
  }
  #endif
  
@@ -471,7 +493,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
          const float * __restrict__ streams,
          const float * __restrict__ norm_w,
          float       * __restrict__ dst,
-@@ -145,7 +187,9 @@
+@@ -145,7 +187,9 @@ static __global__ void hc_read_rms_norm_f32_kernel(
          const int n_tokens,
          const int64_t dst_stride,
          const int64_t q8_stride_row,
@@ -482,7 +504,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
      const int tid = threadIdx.x;
      const int tok = blockIdx.x;
  
-@@ -159,7 +203,7 @@
+@@ -159,7 +203,7 @@ static __global__ void hc_read_rms_norm_f32_kernel(
                  const int64_t k_groups = n_embd >> 3;
                  const uint4 z = make_uint4(0u, 0u, 0u, 0u);
  #pragma unroll
@@ -491,7 +513,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
                      const int v = tid + r * HC_READ_BLOCK_SIZE;
                      if (v < n_vec4) {
                          xpanel_dst[(tile * k_groups + (v >> 1)) * 128 + row_in_t] = z;
-@@ -173,14 +217,13 @@
+@@ -173,14 +217,13 @@ static __global__ void hc_read_rms_norm_f32_kernel(
      GGML_UNUSED_VARS(xpanel_dst, n_tokens);
  #endif
  
@@ -509,7 +531,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
      float sum_sq = 0.0f;
  
      // Vectorized float4 fast path for prefill / non-q8_1 when n_embd is a multiple of 4 (e.g. 3072 = 3 * 256 * 4).
-@@ -189,9 +232,9 @@
+@@ -189,9 +232,9 @@ static __global__ void hc_read_rms_norm_f32_kernel(
              const int n_vec4 = n_embd >> 2;
              const float4 * __restrict__ s4_tok = reinterpret_cast<const float4 *>(s_tok);
              float4       * __restrict__ d4_tok = reinterpret_cast<float4 *>(d_tok);
@@ -521,7 +543,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
                  const int v = tid + r * HC_READ_BLOCK_SIZE;
                  if (v < n_vec4) {
                      const float4 sA = s4_tok[v * 3 + 0]; // [s0_0, s1_0, s2_0, s0_1]
-@@ -226,7 +269,7 @@
+@@ -226,7 +269,7 @@ static __global__ void hc_read_rms_norm_f32_kernel(
              if (norm_w != nullptr) {
                  const float4 * __restrict__ nw4 = reinterpret_cast<const float4 *>(norm_w);
  #pragma unroll
@@ -530,7 +552,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
                      const int v = tid + r * HC_READ_BLOCK_SIZE;
                      if (v < n_vec4) {
                          const float4 nw = nw4[v];
-@@ -243,7 +286,7 @@
+@@ -243,7 +286,7 @@ static __global__ void hc_read_rms_norm_f32_kernel(
                  }
              } else {
  #pragma unroll
@@ -539,7 +561,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
                      const int v = tid + r * HC_READ_BLOCK_SIZE;
                      if (v < n_vec4) {
                          const float4 x = reg4[r];
-@@ -349,18 +392,18 @@
+@@ -349,18 +392,18 @@ constexpr int HC_WRITE_BLOCK_SIZE = 256;
  
  __launch_bounds__(HC_WRITE_BLOCK_SIZE, 2)
  static __global__ void hc_write_f32_kernel(
@@ -567,7 +589,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
  
      // Fast vectorized path: each thread processes 4 consecutive cols = 12 floats (3 coalesced float4s!)
      const int64_t n_vec4 = n_cols >> 2;
-@@ -411,19 +454,19 @@
+@@ -411,19 +454,19 @@ static __global__ void hc_write_f32_kernel(
      }
  }
  
@@ -592,7 +614,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
          const float * __restrict__ norm_w2,
          float       * __restrict__ dst2,
          uint4       * __restrict__ xpanel2,
-@@ -432,7 +475,9 @@
+@@ -432,7 +475,9 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
          const int64_t dst1_stride,
          const int64_t dst2_stride,
          const float eps1,
@@ -603,7 +625,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
      const int tid = threadIdx.x;
      const int tok = blockIdx.x;
  
-@@ -446,7 +491,7 @@
+@@ -446,7 +491,7 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
                  const int64_t k_groups = n_embd >> 3;
                  const uint4 z = make_uint4(0u, 0u, 0u, 0u);
  #pragma unroll
@@ -612,7 +634,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
                      const int v = tid + r * HC_READ_BLOCK_SIZE;
                      if (v < n_vec4) {
                          const int64_t pidx = (tile * k_groups + (v >> 1)) * 128 + row_in_t;
-@@ -464,16 +509,15 @@
+@@ -464,16 +509,15 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
      GGML_UNUSED_VARS(xpanel1, xpanel2, n_tokens);
  #endif
  
@@ -636,7 +658,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
      }
  
      const int n_vec4 = n_embd >> 2;
-@@ -483,13 +527,13 @@
+@@ -483,13 +527,13 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
      float4       * __restrict__ d1_tok  = reinterpret_cast<float4 *>(dst1 + static_cast<int64_t>(tok) * dst1_stride);
      float4       * __restrict__ d2_tok  = has_read2 ? reinterpret_cast<float4 *>(dst2 + static_cast<int64_t>(tok) * dst2_stride) : nullptr;
  
@@ -653,7 +675,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
          const int v = tid + r * HC_READ_BLOCK_SIZE;
          if (v < n_vec4) {
              const float4 sA = s4_tok[v * 3 + 0]; // [s0_0, s1_0, s2_0, s0_1]
-@@ -578,7 +622,7 @@
+@@ -578,7 +622,7 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
      if (norm_w1 != nullptr) {
          const float4 * __restrict__ nw4 = reinterpret_cast<const float4 *>(norm_w1);
  #pragma unroll
@@ -662,7 +684,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
              const int v = tid + r * HC_READ_BLOCK_SIZE;
              if (v < n_vec4) {
                  const float4 nw = nw4[v];
-@@ -595,7 +639,7 @@
+@@ -595,7 +639,7 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
          }
      } else {
  #pragma unroll
@@ -671,7 +693,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
              const int v = tid + r * HC_READ_BLOCK_SIZE;
              if (v < n_vec4) {
                  const float4 x = reg1[r];
-@@ -615,7 +659,7 @@
+@@ -615,7 +659,7 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
          if (norm_w2 != nullptr) {
              const float4 * __restrict__ nw4 = reinterpret_cast<const float4 *>(norm_w2);
  #pragma unroll
@@ -680,7 +702,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
                  const int v = tid + r * HC_READ_BLOCK_SIZE;
                  if (v < n_vec4) {
                      const float4 nw = nw4[v];
-@@ -632,7 +676,7 @@
+@@ -632,7 +676,7 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
              }
          } else {
  #pragma unroll
@@ -689,7 +711,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
                  const int v = tid + r * HC_READ_BLOCK_SIZE;
                  if (v < n_vec4) {
                      const float4 x = reg2[r];
-@@ -654,124 +698,76 @@
+@@ -654,124 +698,76 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
      }
  }
  
@@ -867,7 +889,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
          ggml_backend_cuda_context & ctx,
          const ggml_tensor * mix,
          const ggml_tensor * w_write,
-@@ -785,24 +781,18 @@
+@@ -785,24 +781,18 @@ void ggml_cuda_op_hc_write_read_rms_norm(
          const ggml_tensor * w_read2,
          const ggml_tensor * norm_w2,
          ggml_tensor * dst2,
@@ -904,7 +926,7 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
  #if defined(GGML_USE_HIP)
      const int cc = ggml_cuda_info().devices[ctx.device].cc;
      const bool try_xpanel = GGML_CUDA_CC_IS_RDNA3_5(cc) && hc_prepack_xpanel_enabled() &&
-@@ -817,81 +807,213 @@
+@@ -817,81 +807,213 @@ void ggml_cuda_op_hc_write_read_rms_norm(
              const ggml_cuda_kernel_launch_params lp_pad(grid_pad, block_dims, 0, ctx.stream());
              if (dst2 != nullptr) {
                  ggml_cuda_kernel_launch(
@@ -1143,9 +1165,10 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.
  }
  
 diff --git a/ggml/src/ggml-cuda/hc_residual.cuh b/ggml/src/ggml-cuda/hc_residual.cuh
---- a/ggml/src/ggml-cuda/hc_residual.cuh	2026-12-31 11:38:21.183616460 -0800
-+++ b/ggml/src/ggml-cuda/hc_residual.cuh	2026-12-31 22:12:21.871003403 -0800
-@@ -24,9 +24,12 @@
+index a5fde33..9a433a2 100644
+--- a/ggml/src/ggml-cuda/hc_residual.cuh
++++ b/ggml/src/ggml-cuda/hc_residual.cuh
+@@ -24,9 +24,12 @@ void ggml_cuda_op_hc_write(
      const ggml_tensor * update,
      ggml_tensor * dst);
  
@@ -1160,9 +1183,10 @@ diff --git a/ggml/src/ggml-cuda/hc_residual.cuh b/ggml/src/ggml-cuda/hc_residual
      ggml_backend_cuda_context & ctx,
      const ggml_tensor * mix,
 diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
---- a/ggml/src/ggml-cuda/lightning-indexer.cu	2026-12-31 05:50:35.036073504 -0800
-+++ b/ggml/src/ggml-cuda/lightning-indexer.cu	2026-12-31 22:14:51.201926482 -0800
-@@ -557,7 +557,7 @@
+index 44255b4..ed43c57 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer.cu
+@@ -557,7 +557,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
      const int device = ggml_cuda_get_device();
      const int cc     = ggml_cuda_info().devices[device].cc;
  
@@ -1171,7 +1195,7 @@ diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightn
          return;
      }
  
-@@ -715,6 +715,25 @@
+@@ -715,6 +715,25 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
          LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_BF16)
          LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_F32)
          GGML_ABORT("fatal error");
@@ -1197,7 +1221,7 @@ diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightn
      } else {
          GGML_ABORT("fatal error");
      }
-@@ -743,7 +762,7 @@
+@@ -743,7 +762,7 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst)
          return false;
      }
  
@@ -1207,9 +1231,10 @@ diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightn
      }
  
 diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
---- a/ggml/src/ggml-cuda/mm.cu	2026-12-31 05:50:36.534077209 -0800
-+++ b/ggml/src/ggml-cuda/mm.cu	2026-12-31 23:20:13.824139433 -0800
-@@ -756,9 +756,11 @@
+index e749028..5927508 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -756,9 +756,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
              return false;
          }
  
@@ -1224,7 +1249,7 @@ diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
              ggml_cuda_nemochonk_moe_grouped_mxfp4(ctx, src0, src1, ids, dst);
              return false;
          }
-@@ -787,11 +789,6 @@
+@@ -787,11 +789,6 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
              return fold;
          }
  
@@ -1237,8 +1262,9 @@ diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
              ggml_cuda_nemochonk_moe_prefill_wmma(ctx, src0, src1, ids, dst);
              return false;
 diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/nemochonk_head_screen.cuh
---- a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh	2026-12-31 05:50:35.045073526 -0800
-+++ b/ggml/src/ggml-cuda/nemochonk_head_screen.cuh	2026-12-31 22:12:51.987908369 -0800
+index 3394faf..e3c2050 100644
+--- a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh
++++ b/ggml/src/ggml-cuda/nemochonk_head_screen.cuh
 @@ -12,31 +12,38 @@
  #include <mutex>
  #include <unordered_map>
@@ -1288,7 +1314,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
  };
  
  static __device__ __forceinline__ uint16_t f32_to_bf16_bits(float v) {
-@@ -51,13 +58,13 @@
+@@ -51,13 +58,13 @@ static __device__ __forceinline__ float bf16_bits_to_f32(uint16_t b) {
      return __uint_as_float(static_cast<uint32_t>(b) << 16);
  }
  
@@ -1304,7 +1330,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
  static __device__ __forceinline__ float dequant_q6_K_elem(const block_q6_K * row, int k) {
      const block_q6_K & blk = row[k >> 8];
      const int rem    = k & 255;
-@@ -73,13 +80,14 @@
+@@ -73,13 +80,14 @@ static __device__ __forceinline__ float dequant_q6_K_elem(const block_q6_K * row
      return __half2float(blk.d) * static_cast<float>(blk.scales[is]) * static_cast<float>(q6);
  }
  
@@ -1321,7 +1347,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
      const int lane = threadIdx.x & 31;
      float sum = 0.0f;
      if constexpr (T == GGML_TYPE_Q8_0) {
-@@ -101,7 +109,7 @@
+@@ -101,7 +109,7 @@ static __device__ __forceinline__ float exact_score_wave32(
          }
      } else if constexpr (T == GGML_TYPE_Q6_K) {
          const block_q6_K * row = static_cast<const block_q6_K *>(weights) + static_cast<int64_t>(id) * (HEAD_K / QK_K);
@@ -1330,7 +1356,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
  #pragma unroll 1
          for (int sb = 0; sb < HEAD_K / QK_K; ++sb) {
              const block_q6_K & blk = row[sb];
-@@ -134,13 +142,16 @@
+@@ -134,13 +142,16 @@ static __device__ __forceinline__ float exact_score_wave32(
  
  // One-time GPU pack: builds Q4_G64 codes + BF16 scales + exact Cauchy-Schwarz residual radius for each row.
  // Grid: (HEAD_V, 1, 1), Block: (128, 1, 1) = 4 wave32s.
@@ -1348,7 +1374,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
      __shared__ float2 partial[4];
      const int tid  = threadIdx.x;
      const int wave = tid >> 5;   // 0..3
-@@ -153,7 +164,7 @@
+@@ -153,7 +164,7 @@ static __global__ void head_screen_pack_kernel(
      uint16_t * dst_scales = scales + static_cast<int64_t>(id) * HEAD_G64;
  
      float ww = 0.0f, ee = 0.0f;
@@ -1357,7 +1383,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
      for (int g = wave; g < HEAD_G64; g += 4) {
          const int k0 = g * 64 + 2 * lane;
          float u, v;
-@@ -217,13 +228,16 @@
+@@ -217,13 +228,16 @@ static __global__ void head_screen_pack_kernel(
  
  // Coarse Q4_G64 dot for M = 1..4: 4 rows per block (1 wave32 per vocab row), 100% coalesced 128-byte NT loads!
  // Grid: (HEAD_V / 4 = 65536, 1, 1), Block: (32, 4, 1).
@@ -1375,7 +1401,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
      const int lane = threadIdx.x; // 0..31
      const int wave = threadIdx.y; // 0..3
      const int v    = static_cast<int>(blockIdx.x) * 4 + wave;
-@@ -231,7 +245,7 @@
+@@ -231,7 +245,7 @@ static __global__ void head_screen_coarse_m1_to_4_kernel(
      const uint8_t  * c_row = codes  + static_cast<int64_t>(v) * (HEAD_K / 2);
      const uint16_t * s_row = scales + static_cast<int64_t>(v) * HEAD_G64;
  
@@ -1384,7 +1410,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
      // lane >> 3 selects group 0..3 within quad; lane & 7 selects 4 bytes (8 elements) within the 32-byte group.
      const int g_in_q = lane >> 3;      // 0..3
      const int e_off  = (lane & 7) * 8; // 0, 8, ..., 56
-@@ -272,6 +286,7 @@
+@@ -272,6 +286,7 @@ static __global__ void head_screen_coarse_m1_to_4_kernel(
  
  // Coarse Q4_G64 BF16 WMMA dot for M = 5..16 (16 tokens x 64 vocab rows per block).
  // Grid: (HEAD_V / 64 = 4096, 1, 1), Block: (128, 1, 1).
@@ -1392,7 +1418,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
  __launch_bounds__(128, 2)
  static __global__ void head_screen_coarse_wmma_kernel(
          const uint8_t  * __restrict__ codes,
-@@ -280,6 +295,9 @@
+@@ -280,6 +295,9 @@ static __global__ void head_screen_coarse_wmma_kernel(
          float          * __restrict__ rough,
          int n_rows) {
  #if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
@@ -1402,7 +1428,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
      using v16s = __attribute__((ext_vector_type(16))) short;
      using v8f  = __attribute__((ext_vector_type(8))) float;
  
-@@ -364,7 +382,7 @@
+@@ -364,7 +382,7 @@ static __global__ void head_screen_coarse_wmma_kernel(
  
  // Seed exact lower bound from argmax of each 1024-vocab shard (256 shards/token).
  // Grid: (HEAD_SEEDS / 4 = 64, M, 1), Block: (128, 1, 1).
@@ -1411,7 +1437,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
  __launch_bounds__(128, 4)
  static __global__ void head_screen_seed_kernel(
          const void  * __restrict__ weights,
-@@ -397,7 +415,7 @@
+@@ -397,7 +415,7 @@ static __global__ void head_screen_seed_kernel(
          }
      }
      const int win_id = __shfl(best_id, 0, 32);
@@ -1420,7 +1446,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
      if (lane == 0) {
          peaks[r * HEAD_SEEDS + shard] = exact;
      }
-@@ -405,6 +423,7 @@
+@@ -405,6 +423,7 @@ static __global__ void head_screen_seed_kernel(
  
  // Prepare cutoff[r] = { max_shard(peaks[r]), 1.0005f * ||x[r]||_2 }.
  // Grid: (M, 1, 1), Block: (32, 1, 1).
@@ -1428,7 +1454,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
  __launch_bounds__(32, 4)
  static __global__ void head_screen_prepare_kernel(
          const float  * __restrict__ x,
-@@ -442,7 +461,7 @@
+@@ -442,7 +461,7 @@ static __device__ __forceinline__ bool may_win(float coarse, float peak, float n
  
  // Exact rescore of surviving rows; pruned rows receive -1e30f (finite, zero softmax probability).
  // Grid: (HEAD_V / 128 = 2048, M, 1), Block: (128, 1, 1).
@@ -1437,7 +1463,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
  __launch_bounds__(128, 4)
  static __global__ void head_screen_rescore_kernel(
          const void   * __restrict__ weights,
-@@ -467,7 +486,7 @@
+@@ -467,7 +486,7 @@ static __global__ void head_screen_rescore_kernel(
      while (mask != 0u) {
          const int j = __builtin_ctz(mask);
          mask &= mask - 1u;
@@ -1446,7 +1472,22 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
          const float score = __shfl(total, 0, 32);
          if (lane == j) {
              v = score;
-@@ -520,13 +539,13 @@
+@@ -476,12 +495,12 @@ static __global__ void head_screen_rescore_kernel(
+     dst[static_cast<int64_t>(r) * HEAD_V + i] = v;
+ }
+ 
+-static inline std::mutex & head_screen_mutex() {
++inline std::mutex & head_screen_mutex() {
+     static std::mutex m;
+     return m;
+ }
+ 
+-static inline std::unordered_map<const void *, HeadScreenTable> & head_screen_tables() {
++inline std::unordered_map<const void *, HeadScreenTable> & head_screen_tables() {
+     static std::unordered_map<const void *, HeadScreenTable> t;
+     return t;
+ }
+@@ -520,13 +539,13 @@ static inline bool should_use_head_screen(
      if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q6_K) {
          return false;
      }
@@ -1462,7 +1503,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
          return false;
      }
      if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
-@@ -540,12 +559,36 @@
+@@ -540,12 +559,57 @@ static inline bool should_use_head_screen(
  #endif
  }
  
@@ -1478,6 +1519,27 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
 +    } else {
 +        ggml_cuda_kernel_launch(head_screen_pack_kernel<GGML_TYPE_Q6_K, HEAD_K>, lp_pack,
 +            src0->data, tbl.codes, tbl.scales, tbl.radius);
++    }
++}
++
++inline void forget_head_screen_range(const void * base, size_t size) {
++    if (!base || size == 0) {
++        return;
++    }
++    const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
++    const uintptr_t hi = lo + size;
++    std::lock_guard<std::mutex> lock(head_screen_mutex());
++    auto & tbls = head_screen_tables();
++    for (auto it = tbls.begin(); it != tbls.end(); ) {
++        const uintptr_t addr = reinterpret_cast<uintptr_t>(it->first);
++        if (addr >= lo && addr < hi) {
++            if (it->second.codes)  (void) cudaFree(it->second.codes);
++            if (it->second.scales) (void) cudaFree(it->second.scales);
++            if (it->second.radius) (void) cudaFree(it->second.radius);
++            it = tbls.erase(it);
++        } else {
++            ++it;
++        }
 +    }
 +}
 +
@@ -1500,7 +1562,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
              return &it->second;
          }
      }
-@@ -558,8 +601,10 @@
+@@ -558,8 +622,10 @@ static inline const HeadScreenTable * ensure_head_screen_table(
  
      HeadScreenTable tbl;
      tbl.src_type = src0->type;
@@ -1513,7 +1575,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
      const size_t radius_bytes = static_cast<size_t>(HEAD_V) * sizeof(float);
  
      if (cudaMalloc(&tbl.codes,  codes_bytes)  != cudaSuccess ||
-@@ -572,22 +617,17 @@
+@@ -572,22 +638,17 @@ static inline const HeadScreenTable * ensure_head_screen_table(
      }
  
      cudaStream_t stream = ctx.stream();
@@ -1540,7 +1602,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
          if (it->second.codes)  (void) cudaFree(it->second.codes);
          if (it->second.scales) (void) cudaFree(it->second.scales);
          if (it->second.radius) (void) cudaFree(it->second.radius);
-@@ -596,14 +636,11 @@
+@@ -596,14 +657,11 @@ static inline const HeadScreenTable * ensure_head_screen_table(
      return &it->second;
  }
  
@@ -1559,7 +1621,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
      const int n_rows = static_cast<int>(src1->ne[1]);
      cudaStream_t stream = ctx.stream();
  
-@@ -618,19 +655,19 @@
+@@ -618,19 +676,19 @@ static inline bool run_head_screen(
          const ggml_cuda_kernel_launch_params lp_c(grid_c, block_c, 0, stream);
          switch (n_rows) {
              case 1:
@@ -1583,7 +1645,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
                      tbl->codes, tbl->scales, static_cast<const float *>(src1->data), rough.get());
                  break;
          }
-@@ -638,7 +675,7 @@
+@@ -638,7 +696,7 @@ static inline bool run_head_screen(
          const dim3 grid_w(HEAD_V / 64u, 1u, 1u);
          const dim3 block_w(128u, 1u, 1u);
          const ggml_cuda_kernel_launch_params lp_w(grid_w, block_w, 0, stream);
@@ -1592,7 +1654,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
              tbl->codes, tbl->scales, static_cast<const float *>(src1->data), rough.get(), n_rows);
      }
  
-@@ -659,23 +696,41 @@
+@@ -659,23 +717,41 @@ static inline bool run_head_screen(
      const double margin = get_head_screen_margin();
  
      if (src0->type == GGML_TYPE_Q8_0) {
@@ -1641,9 +1703,10 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/n
 +
  } // namespace nemochonk_head_screen
 diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cu b/ggml/src/ggml-cuda/nemochonk_indexer.cu
---- a/ggml/src/ggml-cuda/nemochonk_indexer.cu	2026-12-31 05:50:35.045073526 -0800
-+++ b/ggml/src/ggml-cuda/nemochonk_indexer.cu	2026-12-31 22:14:02.793750891 -0800
-@@ -47,10 +47,10 @@
+index ee4a9e1..aee343d 100644
+--- a/ggml/src/ggml-cuda/nemochonk_indexer.cu
++++ b/ggml/src/ggml-cuda/nemochonk_indexer.cu
+@@ -47,10 +47,10 @@ static __device__ __forceinline__ uint32_t float_to_ordered(float value) {
  }
  #endif
  
@@ -1658,7 +1721,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cu b/ggml/src/ggml-cuda/nemoch
  __global__ void __launch_bounds__(256)
  nemochonk_indexer_decode_kernel(
          const float * __restrict__ Q,
-@@ -66,6 +66,7 @@
+@@ -66,6 +66,7 @@ nemochonk_indexer_decode_kernel(
          const size_t  nbm1, const size_t nbm3,
          const int64_t nem3) {
  #if defined(NEMOCHONK_INDEXER_ENABLED)
@@ -1666,7 +1729,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cu b/ggml/src/ggml-cuda/nemoch
      constexpr int WARPS_PER_BLOCK  = 8;
      constexpr int K_VECS_PER_WARP  = 4;
      constexpr int K_VECS_PER_BLOCK = WARPS_PER_BLOCK * K_VECS_PER_WARP; // 32
-@@ -82,11 +83,11 @@
+@@ -82,11 +83,11 @@ nemochonk_indexer_decode_kernel(
      const char  * q_base = (const char  *) Q + (size_t) i_batch * nbq2 + (size_t) i_stream * nbq3;
      const float * w_base = (const float *) ((const char *) W + (size_t) i_batch * nbw1 + (size_t) i_stream * nbw3);
  
@@ -1682,7 +1745,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cu b/ggml/src/ggml-cuda/nemoch
          float4 qv;
          memcpy(&qv, q_base + (size_t) h * nbq1 + (size_t) i_lane * sizeof(float4), sizeof(float4));
          q0[h] = h2{(_Float16) qv.x, (_Float16) qv.y};
-@@ -115,7 +116,7 @@
+@@ -115,7 +116,7 @@ nemochonk_indexer_decode_kernel(
  
              float score = 0.0f;
  #pragma unroll
@@ -1691,7 +1754,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cu b/ggml/src/ggml-cuda/nemoch
                  float d = fdot2_f16(q0[h], k0, 0.0f);
                  d = fdot2_f16(q1[h], k1, d);
                  d = warp_reduce_sum<32, true>(d);
-@@ -143,10 +144,11 @@
+@@ -143,10 +144,11 @@ nemochonk_indexer_decode_kernel(
  #endif
  }
  
@@ -1707,7 +1770,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cu b/ggml/src/ggml-cuda/nemoch
  __global__ void __launch_bounds__(256)
  nemochonk_indexer_tile_kernel(
          const float * __restrict__ Q,
-@@ -163,12 +165,17 @@
+@@ -163,12 +165,17 @@ nemochonk_indexer_tile_kernel(
          const size_t  nbm1, const size_t nbm3,
          const int64_t nem3) {
  #if defined(NEMOCHONK_INDEXER_ENABLED)
@@ -1725,7 +1788,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cu b/ggml/src/ggml-cuda/nemoch
  
      const int tid         = threadIdx.y * 32 + threadIdx.x;
      const int start_kv    = blockIdx.x * K_VECS_PER_BLOCK;
-@@ -176,8 +183,8 @@
+@@ -176,8 +183,8 @@ nemochonk_indexer_tile_kernel(
      const int i_stream    = blockIdx.z;
  
      __shared__ h2    k_shared[K_VECS_PER_BLOCK][N_EMBD_H2 + 1];
@@ -1736,7 +1799,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cu b/ggml/src/ggml-cuda/nemoch
  
      // Phase 1: stage 64 keys x 128 dims (4 elements per iteration -> 2048 iterations / 256 threads = 8 iters/thread).
  #pragma unroll
-@@ -203,8 +210,8 @@
+@@ -203,8 +210,8 @@ nemochonk_indexer_tile_kernel(
          k_shared[r][2 * c4 + 1] = hi;
      }
  
@@ -1747,7 +1810,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cu b/ggml/src/ggml-cuda/nemoch
          const int h = tid >> 3;
          const int r = tid & 7;
          w_shared[h][r] = (start_batch + r < n_batch)
-@@ -212,59 +219,68 @@
+@@ -212,59 +219,68 @@ nemochonk_indexer_tile_kernel(
              : 0.0f;
      }
  
@@ -1853,7 +1916,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cu b/ggml/src/ggml-cuda/nemoch
      const half * m_base = (const half *) ((const char *) M + (size_t) i_batch * nbm1 + (size_t) (i_stream % nem3) * nbm3);
      float * dst_base    = (float *) ((char *) dst + (size_t) i_batch * nb1 + (size_t) i_stream * nb3);
  
-@@ -447,6 +463,46 @@
+@@ -447,6 +463,46 @@ nemochonk_top_k_2048_kernel(
  #endif
  }
  
@@ -1900,7 +1963,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cu b/ggml/src/ggml-cuda/nemoch
  } // namespace nemochonk_idx
  
  bool ggml_cuda_nemochonk_indexer_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-@@ -460,7 +516,8 @@
+@@ -460,7 +516,8 @@ bool ggml_cuda_nemochonk_indexer_try(ggml_backend_cuda_context & ctx, ggml_tenso
      const ggml_tensor * w = dst->src[2];
      const ggml_tensor * m = dst->src[3];
  
@@ -1910,7 +1973,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cu b/ggml/src/ggml-cuda/nemoch
          return false;
      }
      if (k->type != GGML_TYPE_F8_E4M3 && k->type != GGML_TYPE_F16) {
-@@ -484,60 +541,21 @@
+@@ -484,60 +541,21 @@ bool ggml_cuda_nemochonk_indexer_try(ggml_backend_cuda_context & ctx, ggml_tenso
  
      cudaStream_t stream = ctx.stream();
  
@@ -1981,8 +2044,9 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cu b/ggml/src/ggml-cuda/nemoch
      }
      CUDA_CHECK(cudaGetLastError());
 diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cuh b/ggml/src/ggml-cuda/nemochonk_indexer.cuh
---- a/ggml/src/ggml-cuda/nemochonk_indexer.cuh	2026-12-31 05:50:35.045073526 -0800
-+++ b/ggml/src/ggml-cuda/nemochonk_indexer.cuh	2026-12-31 22:14:02.793602060 -0800
+index 38f4f9c..0c61834 100644
+--- a/ggml/src/ggml-cuda/nemochonk_indexer.cuh
++++ b/ggml/src/ggml-cuda/nemochonk_indexer.cuh
 @@ -4,7 +4,7 @@
  
  #if defined(GGML_USE_HIP)
@@ -1993,9 +2057,10 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cuh b/ggml/src/ggml-cuda/nemoc
  
  // Fast gfx1151 (RDNA 3.5) single-kernel per-query top-2048 selection / gather for n_kv > 2048.
 diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_moe.cu
---- a/ggml/src/ggml-cuda/nemochonk_moe.cu	2026-12-31 05:50:36.534077209 -0800
-+++ b/ggml/src/ggml-cuda/nemochonk_moe.cu	2026-12-31 23:18:50.309494860 -0800
-@@ -20,7 +20,7 @@
+index a1d5fb1..c00d0ff 100644
+--- a/ggml/src/ggml-cuda/nemochonk_moe.cu
++++ b/ggml/src/ggml-cuda/nemochonk_moe.cu
+@@ -20,7 +20,7 @@ namespace {
  constexpr int NEMOCHONK_MOE_WARP_SIZE   = 32;
  constexpr int NEMOCHONK_MOE_NWARPS      = 8;  // 8 wave32s / block = 256 threads
  constexpr int NEMOCHONK_MOE_MAX_SMEM_BK = 128; // up to K=4096 cached in LDS (4608 bytes)
@@ -2004,7 +2069,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
  
  static __device__ __forceinline__ float nemochonk_warp_reduce_sum_w32(float x) {
  #if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
-@@ -279,8 +279,10 @@
+@@ -279,8 +279,10 @@ static __global__ void nemochonk_moe_w1_act_m1_kernel(
  
      const block_mxfp4 * __restrict__ x_row =
          vx + static_cast<int64_t>(expert_id) * stride_exp_x + static_cast<int64_t>(row) * stride_row_x;
@@ -2016,7 +2081,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
  
      const int kbx0 = lane >> 1;      // 0..15
      const int iqs  = (lane & 1) * 2; // 0 or 2
-@@ -295,10 +297,10 @@
+@@ -295,10 +297,10 @@ static __global__ void nemochonk_moe_w1_act_m1_kernel(
              const int c  = ib >> 2;
              const int jb = ib & 3;
              const int * qs = reinterpret_cast<const int *>(
@@ -2029,7 +2094,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
          } else {
              const block_mxfp4 * bq4 = x_row + ib;
              aux0   = gfx1151_get_int_b1_nt(bq4->qs, iqs + 0);
-@@ -364,8 +366,10 @@
+@@ -364,8 +366,10 @@ static __global__ void nemochonk_moe_grouped_mxfp4_q8_1_kernel(
  
      const block_mxfp4 * __restrict__ x_row =
          vx + static_cast<int64_t>(spec.expert) * stride_exp_x + static_cast<int64_t>(row) * stride_row_x;
@@ -2041,7 +2106,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
  
      // Coalesced vdr=2, qi=4: 2 threads per block_mxfp4, 16 blocks per wave32 iteration.
      const int kbx0 = lane >> 1;      // 0..15
-@@ -376,10 +380,10 @@
+@@ -376,10 +380,10 @@ static __global__ void nemochonk_moe_grouped_mxfp4_q8_1_kernel(
              const int c  = ib >> 2;
              const int jb = ib & 3;
              const int * qs = reinterpret_cast<const int *>(
@@ -2054,7 +2119,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
          } else {
              const block_mxfp4 * bq4 = x_row + ib;
              aux0   = gfx1151_get_int_b1_nt(bq4->qs, iqs + 0);
-@@ -504,8 +508,8 @@
+@@ -504,8 +508,8 @@ static __device__ __forceinline__ void nemochonk_fp4x4_to_f32(uint32_t word, int
  }
  
  // ReLU^2-sparse pair-plane W2 kernel (M = 1 fast path, 0 mm_ids_helper overhead).
@@ -2065,7 +2130,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
  // Pair-planes where both (j, j+16) activations are zero are NEVER loaded from DRAM (~85-91% bandwidth saved!).
  __launch_bounds__(128, 4)
  static __global__ void nemochonk_moe_w2_sparse_pairs_m1_kernel(
-@@ -513,10 +517,11 @@
+@@ -513,10 +517,11 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_m1_kernel(
          const float   * __restrict__ h_act,
          const int32_t * __restrict__ ids,
          float         * __restrict__ dst,
@@ -2078,7 +2143,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
      const int lane        = threadIdx.x; // 0..31
      const int wave        = __builtin_amdgcn_readfirstlane(threadIdx.y); // 0..3
      const int row0        = static_cast<int>(blockIdx.x) * 128;
-@@ -532,14 +537,17 @@
+@@ -532,14 +537,17 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_m1_kernel(
          return;
      }
  
@@ -2100,7 +2165,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
          const uint32_t scw[4] = { sc4.x, sc4.y, sc4.z, sc4.w };
  #pragma unroll
          for (int jb = 0; jb < 4; ++jb) {
-@@ -550,12 +558,12 @@
+@@ -550,12 +558,12 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_m1_kernel(
                  continue;
              }
              uint32_t pm = (nz | (nz >> 16)) & 0xFFFFu;
@@ -2115,7 +2180,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
                  if ((nz >> j) & 1u) {
                      float wt[4];
                      nemochonk_fp4x4_to_f32(word, j, wt);
-@@ -602,13 +610,13 @@
+@@ -602,13 +610,13 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_m1_kernel(
          *reinterpret_cast<float4 *>(dst_slot + r) = make_float4(acc[0], acc[1], acc[2], acc[3]);
      }
  #else
@@ -2131,7 +2196,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
  template <int M_TILE>
  __launch_bounds__(128, 2)
  static __global__ void nemochonk_moe_w2_sparse_pairs_grouped_kernel(
-@@ -618,12 +626,13 @@
+@@ -618,12 +626,13 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_grouped_kernel(
          const int32_t                   * __restrict__ ids_dst,
          const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
          float                           * __restrict__ dst,
@@ -2146,7 +2211,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
      const ggml_cuda_mm_id_tile_spec spec = tile_spec[blockIdx.y];
      const int n_cols = spec.col_high - spec.col_low;
      if (spec.expert < 0 || n_cols <= 0) {
-@@ -635,9 +644,12 @@
+@@ -635,9 +644,12 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_grouped_kernel(
      const int row0 = static_cast<int>(blockIdx.x) * 128;
      const int r    = row0 + 4 * lane;
  
@@ -2161,7 +2226,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
  
      const float * x_ptrs[M_TILE];
  #pragma unroll
-@@ -647,8 +659,8 @@
+@@ -647,8 +659,8 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_grouped_kernel(
      }
  
      float acc[M_TILE][4] = {};
@@ -2172,7 +2237,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
          const uint32_t scw[4] = { sc4.x, sc4.y, sc4.z, sc4.w };
  #pragma unroll
          for (int jb = 0; jb < 4; ++jb) {
-@@ -666,12 +678,12 @@
+@@ -666,12 +678,12 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_grouped_kernel(
                  continue;
              }
              uint32_t pm = (any | (any >> 16)) & 0xFFFFu;
@@ -2187,7 +2252,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
                  if ((any >> j) & 1u) {
                      float wt[4];
                      nemochonk_fp4x4_to_f32(word, j, wt);
-@@ -748,7 +760,7 @@
+@@ -748,7 +760,7 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_grouped_kernel(
          __syncthreads();
      }
  #else
@@ -2196,7 +2261,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
                       h_stride_row, dst_stride_slot, dst_stride_tok);
      NO_DEVICE_CODE;
  #endif
-@@ -770,7 +782,7 @@
+@@ -770,7 +782,7 @@ static __device__ __forceinline__ uint32_t nemochonk_fp4_n4_to_i8x4(uint32_t n4)
  #endif
  
  // Prefill double-buffered FP16 WMMA pair-plane W2 kernel (M > 32, J_tile = 32 tokens, N_TILE = 128 rows/block).
@@ -2205,7 +2270,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
  // Each wave owns 32 output rows (r0, r1 = r0+16) x 32 tokens (t0: 0..15, t1: 16..31) -> 8x FP16 WMMAs/block!
  // Double-buffered LDS (8.7 KiB): global loads for block b+1 overlap with 8x FP16 WMMAs on block b (1 barrier/block!).
  // RDNA 3.5 WMMA mapping: wmma(A=h_act[16,16], B=W2[16,16], C) -> lane holds fixed B-col = W2 row (lane & 15),
-@@ -783,12 +795,13 @@
+@@ -783,12 +795,13 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_wmma_kernel(
          const int32_t                   * __restrict__ ids_dst,
          const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
          float                           * __restrict__ dst,
@@ -2220,7 +2285,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
      using v16h = __attribute__((ext_vector_type(16))) _Float16;
      using v8f  = __attribute__((ext_vector_type(8))) float;
  
-@@ -808,9 +821,11 @@
+@@ -808,9 +821,11 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_wmma_kernel(
      const int r0       = row0 + r0_in;
      const int r1       = row0 + r1_in;
  
@@ -2234,7 +2299,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
  
      __shared__ _Float16 smem_x[2][32][36];
      __shared__ uint8_t  smem_w[2][16][128];
-@@ -848,12 +863,12 @@
+@@ -848,12 +863,12 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_wmma_kernel(
          smem_x[buf][load_tok1][load_k4 + 2] = static_cast<_Float16>(v1.z);
          smem_x[buf][load_tok1][load_k4 + 3] = static_cast<_Float16>(v1.w);
  
@@ -2249,7 +2314,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
          }
      };
  
-@@ -890,18 +905,18 @@
+@@ -890,18 +905,18 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_wmma_kernel(
      __syncthreads();
  
      uint32_t sc0 = 0u, sc1 = 0u;
@@ -2272,7 +2337,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
              load_block_to_smem(b + 1, nxt);
          }
  
-@@ -988,7 +1003,7 @@
+@@ -988,7 +1003,7 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_wmma_kernel(
          }
      }
  #else
@@ -2281,7 +2346,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
                       h_stride_row, dst_stride_slot, dst_stride_tok);
      NO_DEVICE_CODE;
  #endif
-@@ -1118,12 +1133,12 @@
+@@ -1118,12 +1133,12 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
      const int64_t dst_stride_tok  = dst->nb[2] / ts_dst;
      const int64_t ids_stride      = ids->nb[1] / ggml_type_size(ids->type);
  
@@ -2297,7 +2362,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
          ggml_cuda_pool_alloc<float> h_act(ctx.pool(), static_cast<size_t>(n_tokens) * n_expert_used * n_ff_inter);
          const float inv_relu_clamp = 1.0f / relu_clamp;
  
-@@ -1153,7 +1168,7 @@
+@@ -1153,7 +1168,7 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
                  }
              }
              {
@@ -2306,7 +2371,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
                  const dim3 block_w2(32u, 4u, 1u);
                  const ggml_cuda_kernel_launch_params lp_w2(grid_w2, block_w2, 0, stream);
                  ggml_cuda_kernel_launch(
-@@ -1162,6 +1177,7 @@
+@@ -1162,6 +1177,7 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
                      h_act.get(),
                      static_cast<const int32_t *>(ids->data),
                      static_cast<float *>(dst->data),
@@ -2314,7 +2379,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
                      static_cast<int64_t>(n_ff_inter), dst_stride_slot);
              }
              return;
-@@ -1216,7 +1232,7 @@
+@@ -1216,7 +1232,7 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
          }
          {
              // h_act is laid out as [n_ff_inter, n_expert_used, n_tokens], so ids_dst[col] == tok*n_expert_used + slot indexes h_act directly!
@@ -2323,7 +2388,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
              const dim3 block_w2(32u, 4u, 1u);
              const ggml_cuda_kernel_launch_params lp_w2(grid_w2, block_w2, 0, stream);
              ggml_cuda_kernel_launch(
-@@ -1227,6 +1243,7 @@
+@@ -1227,6 +1243,7 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
                  ids_dst.get(),
                  tile_spec.get(),
                  static_cast<float *>(dst->data),
@@ -2331,7 +2396,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
                  n_expert_used, static_cast<int64_t>(n_ff_inter), dst_stride_slot, dst_stride_tok);
          }
          return;
-@@ -1427,6 +1444,8 @@
+@@ -1427,6 +1444,8 @@ bool ggml_cuda_nemochonk_moe_w2_sparse_pairs(
      const size_t ts_src1 = ggml_type_size(src1->type);
      const size_t ts_dst  = ggml_type_size(dst->type);
  
@@ -2340,7 +2405,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
      const int64_t ne02          = src0->ne[2];
      const int64_t ne11          = src1->ne[1];
      const int64_t ne12          = src1->ne[2];
-@@ -1436,7 +1455,7 @@
+@@ -1436,7 +1455,7 @@ bool ggml_cuda_nemochonk_moe_w2_sparse_pairs(
      const int64_t dst_stride_tok  = dst->nb[2] / ts_dst;
  
      if (ne12 == 1 && ne11 == n_expert_used) {
@@ -2349,7 +2414,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
          const dim3 block_w2(32u, 4u, 1u);
          const ggml_cuda_kernel_launch_params lp_w2(grid_w2, block_w2, 0, stream);
          ggml_cuda_kernel_launch(
-@@ -1445,6 +1464,7 @@
+@@ -1445,6 +1464,7 @@ bool ggml_cuda_nemochonk_moe_w2_sparse_pairs(
              static_cast<const float *>(src1->data),
              static_cast<const int32_t *>(ids->data),
              static_cast<float *>(dst->data),
@@ -2357,7 +2422,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
              h_stride_row, dst_stride_slot);
          return true;
      }
-@@ -1464,11 +1484,11 @@
+@@ -1464,11 +1484,11 @@ bool ggml_cuda_nemochonk_moe_w2_sparse_pairs(
          static_cast<const int32_t *>(ids->data), ids_src1.get(), ids_dst.get(), tile_spec.get(),
          static_cast<int>(ne02), static_cast<int>(ne12), static_cast<int>(n_expert_used), static_cast<int>(ne11),
          J_tile, si1, sis1, /*write_inverse=*/ false,
@@ -2371,7 +2436,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
          const ggml_cuda_kernel_launch_params lp_w2(grid_w2, block_w2, 0, stream);
          ggml_cuda_kernel_launch(
              nemochonk_moe_w2_sparse_pairs_grouped_kernel<4>, lp_w2,
-@@ -1478,9 +1498,10 @@
+@@ -1478,9 +1498,10 @@ bool ggml_cuda_nemochonk_moe_w2_sparse_pairs(
              ids_dst.get(),
              tile_spec.get(),
              static_cast<float *>(dst->data),
@@ -2383,7 +2448,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
          const ggml_cuda_kernel_launch_params lp_w2(grid_w2, block_w2, 0, stream);
          ggml_cuda_kernel_launch(
              nemochonk_moe_w2_sparse_pairs_wmma_kernel, lp_w2,
-@@ -1490,6 +1511,7 @@
+@@ -1490,6 +1511,7 @@ bool ggml_cuda_nemochonk_moe_w2_sparse_pairs(
              ids_dst.get(),
              tile_spec.get(),
              static_cast<float *>(dst->data),
@@ -2392,9 +2457,10 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_
      }
      return true;
 diff --git a/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu b/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu
---- a/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu	2026-12-31 13:54:48.937225917 -0800
-+++ b/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu	2026-12-31 23:18:50.296494803 -0800
-@@ -637,7 +637,7 @@
+index 1ee2f6b..b6d8d63 100644
+--- a/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu
++++ b/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu
+@@ -637,7 +637,7 @@ mxfp4_regw_moe_kernel(
          return;
      }
  
@@ -2403,7 +2469,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu b/ggml/src/ggml-cu
      const int n_units = n_tiles * n_parts;
  
      const int tid   = threadIdx.x;       // 0..255
-@@ -646,34 +646,39 @@
+@@ -646,34 +646,39 @@ mxfp4_regw_moe_kernel(
      const int wave0 = __builtin_amdgcn_readfirstlane(wave);
      const int ln    = lane & 15;         // 0..15
      const int hi    = lane >> 4;         // 0 or 1
@@ -2452,7 +2518,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu b/ggml/src/ggml-cu
              return UniformBase(w_base + base_off).template load<uint4>(q_off);
          }
      };
-@@ -681,24 +686,13 @@
+@@ -681,24 +686,13 @@ mxfp4_regw_moe_kernel(
      auto load_ex = [&](int expert, int row0, int c) -> uint32_t {
          const int c128 = (kCb == 4) ? c : (c >> 1);
          const int half = (kCb == 4) ? 0 : (c & 1);
@@ -2483,7 +2549,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu b/ggml/src/ggml-cu
          }
      };
  
-@@ -1364,6 +1358,9 @@
+@@ -1364,6 +1358,9 @@ int ggml_cuda_try_fuse_nemochonk_moe_prefill_wmma(
          !nemochonk_w2_layout::is_w2_repack_eligible(down_exps)) {
          return 0;
      }
@@ -2494,13 +2560,15 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu b/ggml/src/ggml-cu
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh b/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh
---- a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh	2026-12-31 05:50:36.535077212 -0800
-+++ b/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh	2027-01-01 00:04:09.079366796 -0800
-@@ -5,50 +5,84 @@
+index 55c10ea..835a4e2 100644
+--- a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh
++++ b/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh
+@@ -5,50 +5,85 @@
  #include "common-launch.cuh"
  #include "gfx1151_buffer_load.cuh"
  
 +#include <atomic>
++#include <climits>
  #include <cstdint>
  #include <mutex>
  #include <unordered_set>
@@ -2526,21 +2594,13 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh b/ggml/src/ggml-cuda/
 +inline uint64_t get_layout_epoch() {
 +    return layout_epoch().load(std::memory_order_acquire);
 +}
- 
--constexpr int W2_K        = 4096;
--constexpr int W2_N        = 768;
--constexpr int W2_BLOCKS   = W2_K / QK_MXFP4; // 128
--constexpr int W2_CHUNKS   = W2_BLOCKS / 4;   // 32
--constexpr int W2_QS_BYTES = W2_BLOCKS * 16 * W2_N; // 1,572,864
--constexpr int W2_EX_BYTES = W2_CHUNKS * W2_N * 4;  //    98,304
--constexpr int W2_EXP_BYTES = W2_QS_BYTES + W2_EX_BYTES; // 1,671,168 == 768 * 128 * 17
++
 +inline void bump_layout_epoch() {
 +    layout_epoch().fetch_add(1, std::memory_order_acq_rel);
 +}
 +
 +} // namespace nemochonk_mxfp4_layout
- 
--static_assert(W2_EXP_BYTES == W2_N * W2_BLOCKS * (int) sizeof(block_mxfp4), "W2 pair-plane layout must match block_mxfp4 byte size");
++
 +// In-place MXFP4 W2 (ffn_down_exps: [K, N, E], e.g. Nano-95B [4096, 768, 512] or Flash-422B [7168, 1536, 512])
 +// pair-plane layout for ReLU^2 zero-skipping and coalesced WMMA Transpose4 loads.
 +// Exact same byte footprint as standard row-major block_mxfp4 (N * (K/32) * 17 bytes / expert -> 0 B extra RAM):
@@ -2549,9 +2609,17 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh b/ggml/src/ggml-cuda/
 +//       When both elements j and j+16 are zero (ReLU^2 ~85-91% sparse), the entire N-byte plane is skipped!
 +//   - Offset qs_bytes .. exp_bytes: ex[chunks][N rows][4 blocks] (uint8_t)
 +//       chunk c = b/4 (0..chunks-1), 4 consecutive block exponents per row -> 4 rows x 4 exponents = 16 B coalesced uint4 load!
-+
+ 
+-constexpr int W2_K        = 4096;
+-constexpr int W2_N        = 768;
+-constexpr int W2_BLOCKS   = W2_K / QK_MXFP4; // 128
+-constexpr int W2_CHUNKS   = W2_BLOCKS / 4;   // 32
+-constexpr int W2_QS_BYTES = W2_BLOCKS * 16 * W2_N; // 1,572,864
+-constexpr int W2_EX_BYTES = W2_CHUNKS * W2_N * 4;  //    98,304
+-constexpr int W2_EXP_BYTES = W2_QS_BYTES + W2_EX_BYTES; // 1,671,168 == 768 * 128 * 17
 +namespace nemochonk_w2_layout {
-+
+ 
+-static_assert(W2_EXP_BYTES == W2_N * W2_BLOCKS * (int) sizeof(block_mxfp4), "W2 pair-plane layout must match block_mxfp4 byte size");
 +struct Layout {
 +    int32_t K;         // ne[0], multiple of 128
 +    int32_t N;         // ne[1], multiple of 256
@@ -2605,7 +2673,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh b/ggml/src/ggml-cuda/
          }
      }
  }
-@@ -78,7 +112,11 @@
+@@ -78,7 +113,11 @@ inline bool is_w2_repack_eligible(const ggml_tensor * w2) {
      if (!w2 || w2->type != GGML_TYPE_MXFP4) {
          return false;
      }
@@ -2614,11 +2682,11 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh b/ggml/src/ggml-cuda/
 +    const int64_t N = w2->ne[1];
 +    // Down-projection W2: K > N (strictly disjoint from W1 where K < N),
 +    // K multiple of 128 (4 MXFP4 blocks / chunk), N multiple of 256 (kBN = 256, also multiple of 128).
-+    if (K < 128 || (K % 128) != 0 || N < 256 || (N % 256) != 0 || K <= N || w2->ne[2] < 64 || w2->ne[3] != 1) {
++    if (K < 128 || K > INT32_MAX || (K % 128) != 0 || N < 256 || N > INT32_MAX || (N % 256) != 0 || K <= N || w2->ne[2] < 64 || w2->ne[2] > INT32_MAX || w2->ne[3] != 1) {
          return false;
      }
      if (!ggml_is_contiguous(w2)) {
-@@ -95,6 +133,31 @@
+@@ -95,6 +134,31 @@ inline bool is_w2_repack_eligible(const ggml_tensor * w2) {
      return true;
  }
  
@@ -2650,7 +2718,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh b/ggml/src/ggml-cuda/
  inline bool is_w2_repacked(const ggml_tensor * w2) {
      if (!w2 || !w2->data) {
          return false;
-@@ -122,23 +185,27 @@
+@@ -122,23 +186,27 @@ inline bool ensure_w2_repacked_inplace(ggml_backend_cuda_context & ctx, const gg
      }
  #endif
  
@@ -2684,7 +2752,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh b/ggml/src/ggml-cuda/
      }
      CUDA_CHECK(cudaStreamSynchronize(stream));
  
-@@ -146,42 +213,56 @@
+@@ -146,42 +214,56 @@ inline bool ensure_w2_repacked_inplace(ggml_backend_cuda_context & ctx, const gg
          std::lock_guard<std::mutex> lock(repacked_w2_mutex());
          repacked_w2_set().insert(w2->data);
      }
@@ -2761,7 +2829,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh b/ggml/src/ggml-cuda/
          uint8_t * row_qs = dst_qs + static_cast<int64_t>(r) * 64;
          uint8_t * row_ex = dst_ex + static_cast<int64_t>(r) * 4;
  #pragma unroll
-@@ -224,7 +305,11 @@
+@@ -224,7 +306,11 @@ inline bool is_w1_repack_eligible(const ggml_tensor * w1) {
      if (!w1 || w1->type != GGML_TYPE_MXFP4) {
          return false;
      }
@@ -2770,11 +2838,11 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh b/ggml/src/ggml-cuda/
 +    const int64_t N = w1->ne[1];
 +    // Up-projection W1: K < N (strictly disjoint from W2 where K > N),
 +    // K multiple of 128 (4 MXFP4 blocks / chunk, KC = 128), N multiple of 256 (kBN = 256).
-+    if (K < 128 || (K % 128) != 0 || N < 256 || (N % 256) != 0 || K >= N || w1->ne[2] < 64 || w1->ne[3] != 1) {
++    if (K < 128 || K > INT32_MAX || (K % 128) != 0 || N < 256 || N > INT32_MAX || (N % 256) != 0 || K >= N || w1->ne[2] < 64 || w1->ne[2] > INT32_MAX || w1->ne[3] != 1) {
          return false;
      }
      if (!ggml_is_contiguous(w1)) {
-@@ -241,6 +326,31 @@
+@@ -241,6 +327,31 @@ inline bool is_w1_repack_eligible(const ggml_tensor * w1) {
      return true;
  }
  
@@ -2806,7 +2874,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh b/ggml/src/ggml-cuda/
  inline bool is_w1_repacked(const ggml_tensor * w1) {
      if (!w1 || !w1->data) {
          return false;
-@@ -267,22 +377,26 @@
+@@ -267,22 +378,26 @@ inline bool ensure_w1_repacked_inplace(ggml_backend_cuda_context & ctx, const gg
      }
  #endif
  
@@ -2838,7 +2906,7 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh b/ggml/src/ggml-cuda/
      }
      CUDA_CHECK(cudaStreamSynchronize(stream));
  
-@@ -290,6 +404,7 @@
+@@ -290,6 +405,7 @@ inline bool ensure_w1_repacked_inplace(ggml_backend_cuda_context & ctx, const gg
          std::lock_guard<std::mutex> lock(repacked_w1_mutex());
          repacked_w1_set().insert(w1->data);
      }
@@ -2846,3 +2914,6 @@ diff --git a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh b/ggml/src/ggml-cuda/
      return true;
  }
  
+-- 
+2.98.0
+
