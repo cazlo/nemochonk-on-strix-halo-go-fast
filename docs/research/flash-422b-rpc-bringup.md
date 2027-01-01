@@ -97,18 +97,58 @@ All 4 files passed byte-exact SHA-256 verification and `verify_weights.py --vari
 
 ---
 
-## 5. Bottleneck Diagnosis & Next Optimization Steps
+## 5. Wave 4.5 Flash-422B Kernel Unlocks (`patches/0030-*`) & Serialized A/B Results
 
-Look at the MTP-3 scaling gap: **`2.21×` mean tokens/step** only yielded **`1.15×` wall decode speedup** (`10.04 -> 11.54 tok/s`). Four concrete, high-leverage levers explain why and form our immediate optimization roadmap on this branch:
+### 5.1 Four Kernel Unlocks + Upstream `lightning-indexer.cu` Bug Fix
 
-1. **Trim MTP-3 Draft Vocabulary (`d2t`) + Test `--spec-draft-n-max 2`**:
-   - The standalone `mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` carries the full `262,144 × 5,632` `Q8_0` `lm_head` (`~1.57 GB` read per draft step × 3 = `~4.7 GB` + 3× MoE passes). Trimming it with `scripts/trim_mtp_d2t.py` to 32k–48k corpus tokens cuts MTP head bandwidth by **5–8×**!
-2. **Test `--requant-trunk-q4k` on Flash-422B**:
-   - Currently all 52 trunk layers run at `Q8_0` (2× the memory traffic of `Q4_K` per decode/verify step). Enabling `--requant-trunk-q4k` also saves substantial GTT on both nodes.
-3. **Unlock the 4 Guarded Wave 1–4 Kernels for Flash-422B Dimensions**:
-   - `HC_READ_MAX_REG`: `16 -> 24` (`6,144 >= 5,632`) to re-enable fused `HC_WRITE + 1x/2x HC_READ_RMS_NORM` + direct F16 `x_panel` emission.
-   - `fattn-gqa16-d256`: add `GQA=32` support (`32:1` GQA on 422B).
-   - `nemochonk_indexer`: generalize `q->ne[1] == 4` to support `8` indexer heads.
-   - `nemochonk_head_screen`: parameterize `HEAD_K` (`5,632`) for fast AR/MTP `262K` head screening.
-4. **Raw 2.5GbE TCP (firewall-scoped) / Future Thunderbolt 4 Cutover**:
-   - Benchmark SSH tunnel overhead vs direct LAN TCP (with firewall restricted to peer IP) and raise `-ub 512 -> 2048` once on Thunderbolt 4.
+All four guarded kernels were unlocked for Flash-422B dimensions in [`patches/0030-hip-gfx1151-Flash-422B-HC-5632-GQA32-Indexer-8H-HeadSc.patch`](../../patches/0030-hip-gfx1151-Flash-422B-HC-5632-GQA32-Indexer-8H-HeadSc.patch) (8 files under `ggml/src/ggml-cuda/`):
+
+1. **HC Residual (`hc_residual.cu`, `hc_residual.cuh`, `fusion.cu`)**: Added 3 compile-time register tiers (`MAX_REG=16` for `<=4096`, `24` for `4097..6144` covering `d_model=5632`, `32` for `6145..8192`) and relaxed `fusion.cu` from `<=4096` to `<=8192`, unlocking fused `HC_WRITE + 1x/2x HC_READ_RMS_NORM` + direct F16 `x_panel` emission with zero Nano-95B regression.
+2. **FlashAttention GQA-32 (`fattn-gqa16-d256.cu`)**: Generalized `match_impl` and both dense/sparse kernels to tile any `16×k` GQA ratio (including Flash-422B's `32:1` GQA) across `grid.y`, reusing the exact zero-spill 16-head WMMA inner loop.
+3. **Lightning Indexer 8-Head (`nemochonk_indexer.cu`, `nemochonk_indexer.cuh`, `lightning-indexer.cu`)**:
+   - **Critical upstream `b13844` bug discovered**: `ggml_cuda_lightning_indexer_supported` in `lightning-indexer.cu` only allowed `neq1 in {64, 32, 16, 4}` and rejected `neq1 == 8`, silently forcing all 12 of Flash-422B's DSA indexer layers back to CPU!
+   - Added `N_HEADS=8` support to both `nemochonk_indexer` (using `HEADS_PER_PASS=4` to keep LDS at `25,088 B <= 32 KB`) and `lightning-indexer.cu`.
+4. **Head Screen 5632 (`nemochonk_head_screen.cuh`)**: Templated all 7 `Q4_G64` Cauchy-Schwarz screening kernels on `HEAD_K` (`3072` and `5632`, `88` groups/row) with `(src_type, head_k, device)` cache validation.
+
+### 5.2 Compiler Resource Verification (`-DGGML_HIP_EXPORT_METRICS=ON`, `gfx1151`)
+
+**Total non-zero VGPR/SGPR spills across the entire build: `0`.**
+
+| Kernel (`gfx1151`, Wave32) | VGPRs | SGPRs | VGPR/SGPR Spills | LDS (Bytes) | Occupancy (waves/SIMD) |
+|---|---:|---:|---:|---:|---:|
+| `hc_write_read_rms_norm_f32_kernel<*, MAX_REG=24>` (`5632`) | 58–79 | 42–53 | **0 / 0** | 32–64 | 16 |
+| `hc_read_rms_norm_f32_kernel<*, MAX_REG=24>` (`5632`) | 46–47 | 22–25 | **0 / 0** | 32–64 | 16 |
+| `gqa16_d256_fa_hip_kernel<4/8>` (`GQA=32:1` tiled) | 178 | 65 | **0 / 0** | 25,088 / 33,280 | 8 |
+| `nemochonk_indexer_tile_kernel<*, 8>` (`F8_E4M3` & `F16`) | 76 | 54 | **0 / 0** | 25,088 | 10 |
+| `nemochonk_indexer_decode_kernel<*, 8>` (`F8_E4M3` & `F16`) | 41–47 | 54 | **0 / 0** | 128 | 16 |
+| `head_screen_*<5632>` (pack / coarse / wmma / seed / rescore) | 8–96 | 12–24 | **0 / 0** | 0–2,048 | 16 |
+
+Op-level gate (`test-backend-ops -b ROCm0 -o HC_READ_RMS_NORM,HC_WRITE,LIGHTNING_INDEXER,FLASH_ATTN_EXT`): **5,118 / 5,119 PASS** (100% pass across all `hsk=256`, `LIGHTNING_INDEXER`, `HC_READ_RMS_NORM`, and `HC_WRITE` cases; single failure is an unrelated upstream `hsk=128, bf16, large_values=1` test).
+
+### 5.3 Trimmed 422B MTP Draft Vocab (`d2t`)
+
+Using `scripts/trim_mtp_d2t.py` with corpus-ranked Tekken IDs on `mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` (verified via `scripts/verify_weights.py --variant flash-422b --mode mtp`):
+- Untrimmed `262,144` vocab: `9,000.2 MiB` total (`output.weight` = `1,496.0 MiB`)
+- **`mtp-422b-d2t-48k.gguf`**: `7,778.3 MiB` total (`output.weight` = **`273.9 MiB`**, **5.46× smaller head**)
+- **`mtp-422b-d2t-32k.gguf`**: `7,686.9 MiB` total (`output.weight` = **`182.6 MiB`**, **8.19× smaller head**)
+
+### 5.4 Serialized 5-Config A/B Benchmark Suite (`w4-422b-opt`, Gorgon Halo + Strix Halo over 2.5GbE SSH)
+
+Standardized 3-prompt suite (`-dev RPC0,ROCm0 -devd ROCm0 -ts 36,64 -lm none -fa on -ctk q8_0 -ctv q8_0 -c 32768 -b 2048 -ub 512 -np 1 -ctxcp 4 --kv-unified`):
+- `P1`: Warmed-up `933`-tok prefill + `16`-tok summary decode
+- `P2`: `512`-tok Rust SPSC ring-buffer reasoning (`reasoning_effort: low`)
+- `P3`: `256`-tok direct Rust code generation (`reasoning_effort: low`)
+
+| Config | `P1` Prefill (`933` tok) | `P2` Decode (`512` tok) | `P3` Decode (`256` tok) | `P1` Decode (`16` tok) | Draft Accept (`P1` / `P2` / `P3`) | Gain vs Initial `10.04` AR |
+|---|---:|---:|---:|---:|---|---|
+| Initial `w4-integrated` AR (`Q8_0` trunk) | 138.57 *(872 tok)* | 10.01–10.04 | — | — | — | baseline (`1.00×`) |
+| **`A_ar_q8`** (`w4-422b-opt` 4 kernel unlocks, `Q8_0` trunk) | 142.51 | 10.54 | 10.55 | 10.41 | — | **+5.1%** (pure kernel unlock) |
+| **`B_ar_q4k`** (`w4-422b-opt` + `--requant-trunk-q4k`) | **158.21** | 14.43 | 14.52 | 14.24 | — | **+44.6%** pure AR decode, **+14.2%** prefill |
+| **`C1_mtp3_d2t48k_q4k`** (MTP `n=3`, `d2t-48k`, `q4k`) | 137.97 | 15.23 | 13.13 | **20.41** | 76.9% / 41.2% / 30.7% | +51.7% (`P2`), **2.03×** (`P1`) |
+| **`C2_mtp2_d2t48k_q4k`** (MTP `n=2`, `d2t-48k`, `q4k`) | 131.06 | **16.83** | **15.39** | 18.04 | **81.8% / 50.0% / 41.1%** | **+67.6%** (`P2`), **+53.3%** (`P3`) |
+| **`C3_mtp2_d2t32k_q4k`** (MTP `n=2`, `d2t-32k`, `q4k`) | 135.76 | 15.63 | 14.96 | **20.44** | 75.0% / 44.5% / 38.1% | +55.7% (`P2`), **2.04×** (`P1`) |
+
+### Key Takeaways & Next Steps
+1. **`--requant-trunk-q4k` is the single largest pure-AR win (+37.6% decode, +11.0% prefill)** on Flash-422B (`10.55 -> 14.52 tok/s` AR, `142.5 -> 158.2 tok/s` prefill).
+2. **`C2_mtp2_d2t48k_q4k` (`--spec-draft-n-max 2` + `d2t-48k`) is the best overall serving config**: beats `n-max 3` (`C1`) on both reasoning (`16.83` vs `15.23`) and code (`15.39` vs `13.13`), and beats `d2t-32k` (`C3`) by preserving ~5% higher acceptance (`50.0%` vs `44.5%`).
+3. **Next levers**: Direct firewall-scoped 2.5GbE TCP vs SSH tunnel benchmark, `rocprofv3` kernel-family breakdown on Flash-422B (`pp2048`/`pp4096` + `M=3` verify step), and Thunderbolt 4 cutover (`-ub 512 -> 2048`).

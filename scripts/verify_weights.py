@@ -332,12 +332,24 @@ def verify_architecture(
         errors.append("vocab_size missing in GGUF metadata (expected 262144)")
 
     # Cross-check token_embd / output.weight dims if present (strip trailing singleton dims)
+    d2t_vocab: int | None = None
+    if mode == "mtp" and "d2t" in tensor_map:
+        d2t_t = tensor_map["d2t"]
+        d2t_dims = [d for d in d2t_t["dims"] if d != 1]
+        if len(d2t_dims) == 1 and d2t_t["type_name"] == "I32" and 0 < d2t_dims[0] < spec["vocab_size"]:
+            d2t_vocab = d2t_dims[0]
+        else:
+            errors.append(
+                f"tensor d2t invalid: dims={d2t_t['dims']} type={d2t_t['type_name']} (expected 1D I32 with 0 < n < {spec['vocab_size']})"
+            )
+
     for tname in ("token_embd.weight", "output.weight"):
         if tname in tensor_map:
             dims = [d for d in tensor_map[tname]["dims"] if d != 1]
-            if sorted(dims) != sorted([spec["dim"], spec["vocab_size"]]):
+            expected_vocab = d2t_vocab if (tname == "output.weight" and d2t_vocab is not None) else spec["vocab_size"]
+            if sorted(dims) != sorted([spec["dim"], expected_vocab]):
                 errors.append(
-                    f"tensor {tname} dims={tensor_map[tname]['dims']} != expected [{spec['dim']}, {spec['vocab_size']}]"
+                    f"tensor {tname} dims={tensor_map[tname]['dims']} != expected [{spec['dim']}, {expected_vocab}]"
                 )
 
     # 3. block_count
@@ -399,6 +411,7 @@ def verify_architecture(
         "n_routed_experts": expert_count,
         "expert_feed_forward_length": expert_ffn,
         "vocab_size": vocab_size,
+        "d2t_vocab_size": d2t_vocab,
         "total_tensors": len(all_tensors),
         "quant_by_family": {k: dict(v) for k, v in sorted(family_quants.items())},
     }
