@@ -39,6 +39,12 @@ Measured on idle Gorgon Halo (AMD Ryzen AI Max+ PRO 495 / Radeon 8065S `gfx1151`
    - **Persistent F16 `w_panel` Cache + Sibling `x_panel` Dedup (`--cache-prefill-panels`)**: Eliminates steady-state `dequant_q4_K` / `dequant_q8_0` (`0.0 ms/pass`) and wires `101/101` `hc_write_read_rms_norm` / `hc_read_rms_norm` calls to emit fused F16 `x_panel` directly (`pack_x` slashed **-68.4%** from `104.55 -> 32.99 ms/pass`).
    - **32/32 `SSM_CONV_QKV_L2NORM` Fusion + Dual-Issue RDNA 3.5 `gdp3_prefill_v2`**: Unified matcher hits all 32/32 layers (`63 VGPRs, 0 spills`, `89.83 ms/pass`, `l2_norm=0 ms`, `cpy_scalar=0 ms`, down from `179.6 ms/pass`), and half-head/WG `kStage=8` odd-distance VGPR-paired dual-issue `v_dual_fmac_f32` `gdp3_prefill_v2` (`196 VGPRs, 0 spills`) slashes GDP prefill **2.22x** (`130.0 -> 58.59 ms/pass`).
    - **New All-Time Gorgon Halo Records (`4bbc6a2cf`)**: **`pp4096` 2,343.44 tok/s** (**2.76x** Phase 0; **2,342.88** on full `Q8_0` trunk!), **`pp16384` 2,309.64** (**2.86x**), **`pp32768` 2,233.45** (**3.00x Phase 0!**), **`tg256` 49.96** (`+57.3%`), **`-np 1` `agentic_multiturn` 75.30 eval** (**2.37x** Phase 0!), **`-np 4` `code` 141.48 agg decode / 130.93 agg wall**, **`-np 16` AR 271.44 agg decode / 246.80 agg wall** (`diff = 0.0000` `HLB=0/1` PPL `5.1042`, `0` GDP splits).
+7. **Wave 4 Integrated (PR #4, `nemochonk-w4-integrated` @ `576ca14da`)**:
+   - **Winners (0 VGPR/SGPR spills, 0 ScratchSize)**:
+     * **`W2 NA=7 KC=64 DoubleBuf`** (`213 VGPRs, 7 w/SIMD, 32.7 KB LDS`, 2 launches full/part, dead `s_wave_nz` removed) + 3-class `W1` SGPR `UniformBase` `load_a` + 3-inst hw `tanh` + parallel 256-thread longest-expert-first grouping (`1.61 ms/pass`) -> slashes `W2` by **`-19.5 ms/pass`** (`250.6 -> 231.08 ms/pass`), total MoE GEMM `488.75 ms/pass`.
+     * **Vectorized `float4` `moe_weighted_reduction`** (`17.16 ms/pass`) + opt-in unsigned `E4M4` 1-byte `h_bucket` (`GGML_ENABLE_MOE_E4M4=1`, `-168 MB` scratch VRAM, `5.1035` PPL `diff=0.0`; default stays 100% lossless F16 `h_bucket` because `32-bit` `global_load_b32` at `NA=7, kEl=2` is both faster and lossless!).
+     * **New All-Time Lossless Gorgon Halo Records (`576ca14da`)**: **`pp4096` 2,375.74 tok/s** (**2.80x** Phase 0; **2,373.11** on full `Q8_0` trunk), **`pp16384` 2,339.61** (**2.90x**), **`pp32768` 2,258.61** (**3.04x Phase 0!**), **`-np 1` `agentic_multiturn` 63.22 agg wall** (new all-time agg wall record), **`-np 4` `agentic_multiturn` 146.16 agg decode**, **`5.0999` PPL** (`HLB=0/1 diff = 0.0000`, `-0.0043` better than Wave 3).
+   - **Controlled Negative Results**: See **Section 6** below for the complete table of all 7 Wave 4 MoE prefill negative experiments plus earlier Wave 1–3 ruled-out approaches.
 
 ---
 
@@ -68,3 +74,34 @@ We built and cleanly A/B-tested XDNA 2 NPU co-prefill on Gorgon Halo (`/dev/acce
 - **0 faults, 0 crashes** across all 9 Tier 1 PPL (`c=512` bit-identical `HLB=0 vs 1`; `c=2048` `+0.15%` PPL and faster `1.84s` vs `1.85s/pass`) and `llama-bench` runs.
 - **Architectural Validation**: Restricting offload to NemoChonk's **28 Shortcut-MoE `ffn_down_shexp` blocks** (`LLAMA_NPU_TARGETS=ffn_down_shexp`) with deferred join at `join_node` hides **100% of all `28 x 4.33 ms = 121.2 ms/ubatch` of NPU execution** behind the concurrent `~20 ms/layer` 512-expert `MXFP4` Shortcut MoE branch — delivering a statistically significant net speedup at `pp16384` on both `Q4_K` (`1,229.79 -> 1,233.54 tok/s`, `+0.30%`, `>7σ`) and `IU4=1` (`1,285.50 -> 1,292.13 tok/s`, `+0.52%`) despite `10.6x` zero-padding in Glimmer's fixed-shape xclbin.
 - **Path to `+9%..+13%` NPU Prefill Gain (`~1,500+ tok/s`)**: Keep `LLAMA_NPU_PREFILL=0` (default OFF) in production today; once `peano`/`mlir-aie` compiles native `[K=3072, N=4096]` + `[K=4096, N=3072]` AIE2P xclbins (`~0.41 ms` per `M=256` -> `~6.6 ms` for all `M=2048` rows, well under the `~20 ms` Shortcut MoE window), `wt-npu-offload`'s deferred-join runtime can offload **100% of all 28 Shared Experts (`ffn_up_shexp + ffn_down_shexp`)** for zero-stall `+9%..+13%` prefill throughput.
+
+---
+
+## 6. Controlled Negative Results & Ruled-Out Approaches (`gfx1151`)
+
+Every experiment below was implemented cleanly, verified with `0` register spills (where applicable), benchmarked A/B on idle **Gorgon Halo**, and either discarded or strictly gated/default-OFF based on data:
+
+### A. Wave 4 MoE Prefill Controlled Negative Results
+
+| # | Approach Tested | Measured Result vs Winner | Root Cause | Disposition |
+|---:|---|---|---|---|
+| 1 | **Direct fused `W1 -> LDS -> W2`** (`TM=32` reg-acc & `1-WG-per-expert` `wg_y`) | `827.7 ms` (reg-acc) / `1,116.3 ms` (`wg_y`) vs **`488.8 ms`** 2-pass | `acc_w2` VGPR pressure (low occupancy) or `16×` global `wg_y` RMW exceeds 1× `h_bucket` W+R | Discarded |
+| 2 | **Sparse `ReLU²` `W2` (`v_dot2_f32_f16`)** (`0` bank conflicts, `140 VGPRs, 10 w/SIMD`) | `332.1 ms/pass` on `pp4096` (`1.46×` slower); `137.4` vs `73.5 ms` on real `wiki.test.raw -c 2048` (`1.87×` slower) | `v_wmma_f32_16x16x16_f16` (`256` FLOPs/clk/SIMD) beats `v_dot2_f32_f16` (`64` FLOPs/clk/SIMD) even on real text sparsity | Discarded |
+| 3 | **Fused `OUT_WEIGHTED_ATOMIC_F32` in `W2` epilogue** | `+28 ms/pass` slower than `OUT_SCATTER_F32` + `moe_weighted_reduction` | Uncoalesced global FP32 atomics serialize DRAM writes vs coalesced scatter + `float4` reduction (`17.16 ms`) | Discarded |
+| 4 | **Single-class `W1 NA=5 / TM=80 / KC=64`** | `679.0 ms/pass` vs **`257.7 ms`** 3-class `W1` | `~45%` tile padding waste across skewed expert token counts vs `~8%` for 3-class `TM=16/32/48` | Discarded |
+| 5 | **`W1` 1 KB LDS `PairTable` LUT** | `200.9` vs `195.5 ms` | Random-index LDS bank conflicts lose to register `v_perm_b32` `fp4_lookup` | Discarded |
+| 6 | **`W1` `NA=7` (`KC=64`/`KC=128 SingleBuf`), `BN=512 KC=64`, `NA=4 KC=128 SingleBuf`** | `304–351 ms/pass` vs **`257.7 ms`** 3-class `NA=1/2/3 KC=128 DoubleBuf` | `NA=7` `h_bucket` write footprint (`36 MB > 32 MB` MALL) + `5.3×` more unit boundaries; SingleBuf stalls on global loads | Discarded |
+| 7 | **Unsigned `E4M4` 1-byte `h_bucket` as default on `W2 NA=7 KC=64`** | `2,342.8` vs **`2,375.7 tok/s`** (`-32.9 tok/s`) | `16-bit` `global_load_u16` + 56 unpack VALUs/chunk at `NA=7, kEl=2` loses to `32-bit` `global_load_b32` F16 | Opt-in only (`GGML_ENABLE_MOE_E4M4=1`, `-168 MB` scratch VRAM) |
+
+### B. Wave 1–3 Ruled-Out or Strictly Gated Approaches
+
+| # | Approach Tested | Measured Result | Root Cause | Disposition |
+|---:|---|---|---|---|
+| 8 | **`LLAMA_IU4_PREFILL=1`** (W4A4 FWHT-256 IU4 GEMM) | `+0.4295` PPL (`5.5075` vs `5.0779` lossless) for `+4.6%` prefill on `v2` | 4-bit activation quantization hurts NemoChonk PPL; superseded by 100% lossless F16 `TileProduct` (`2,375.7 t/s`) | Default OFF (`LLAMA_IU4_PREFILL=0`) |
+| 9 | **`hipBLAS` `HSS`/`BBS_BH` dense prefill GEMM** | Slower than custom `f16_tile_product_256x128_kernel` (`621.97 ms/pass`, `0` spills) | Generic library dispatch lacks NemoChonk fused `pack_x`/`clamped_relu2` & `8x8` L2 cluster swizzle | Superseded by `TileProduct` |
+| 10 | **`nemochonk_head_screen` (`Q4_G64` Cauchy-Schwarz) at `M >= 5`** | Slower than INT8 WMMA `mmq-few` for `M >= 5` | Screening overhead outweighs pruning savings once batch `M >= 5` becomes compute-amortized | Gated strictly to `M <= 4` |
+| 11 | **`nemochonk_moe_grouped_mxfp4_q8_1_kernel` at `M >= 17`** | Regressed `-np 12` MTP-2 (`M=36`) from `15.95` → `13.92` eval/slot | Scalar/grouped decode kernel loses to WMMA `mul_mat_q<MXFP4>` at `M=24..48` | Gated strictly to `M <= 16` |
+| 12 | **`LLAMA_SPEC_CONF_EXIT`** (MTP confidence early-exit) | No net gain over `d2t-48k-corpus-n2` `probabilistic` `n_max=2` | Fixed `n_max=2` already sits at the 512-expert MXFP4 verification knee | Opt-in only |
+| 13 | **Naive Tekken ID-order `d2t-32k/64k` vocab slicing** | Code acceptance collapsed from `46%` → `27–33%` | High-frequency code tokens live above Tekken ID `32K–64K` | Replaced by corpus-frequency-ranked `d2t-32k/48k` |
+| 14 | **Default `greedy` MTP draft sampling under `--temp 1.0 --min-p 0.005`** | Acceptance dropped `~10` points (`36.9%` vs `47.3–55.1%`) | Greedy drafts mismatch `temp=1.0` target distribution | Always use `--spec-draft-sampling probabilistic` |
+| 15 | **XDNA 2 NPU co-prefill with `10.6×` zero-padded `[19968, 6656]` xclbin** | `+0.30%..+0.52%` at `pp16384` (Shortcut-MoE only); `-1.46%` at `pp4096`; `-1.5%..-3.1%` on dense layers | `10.6×` AIE2P FLOPs wasted on zero-padding in Glimmer's fixed-shape xclbin | Default OFF until native `peano` xclbins are compiled |

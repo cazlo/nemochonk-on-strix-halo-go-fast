@@ -1,0 +1,1051 @@
+From c467c89f08d101b4ab95ccfc02c5a2024b8957b6 Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 13:49:48 -0800
+Subject: [PATCH 28/29] =?UTF-8?q?ggml-hip:=20Wave=204=20Track=202=20?=
+ =?UTF-8?q?=E2=80=94=20NA=3D7=20KC=3D64=20DoubleBuf=20W2=20+=20parallel=20?=
+ =?UTF-8?q?longest-first=20grouping=20+=20SGPR=20UniformBase=20load=5Fa?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../ggml-cuda/nemochonk_moe_prefill_wmma.cu   | 737 +++++++++++++-----
+ 1 file changed, 547 insertions(+), 190 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu b/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu
+index e0742b74b..fc6a674db 100644
+--- a/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu
++++ b/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu
+@@ -17,9 +17,10 @@ static constexpr int kWave       = 32;
+ static constexpr int kNW         = 8;          // 8 waves = 256 threads/WG -> BN = 256 output rows/unit
+ static constexpr int kThreads    = kNW * kWave;
+ static constexpr int kBN         = kThreads;   // 256 output rows per work unit
+-static constexpr int kKC         = 128;        // 4 MXFP4 blocks per K-stage
+-static constexpr int kCb         = kKC / 32;   // 4 blocks/chunk
+-static constexpr int kLdsStride  = kKC + 8;    // 136 F16s/row (bank-conflict-free)
++static constexpr int kW1TileNA   = 3;          // W1: 3-class TM = 16/32/48 (KC=128 DoubleBuf, 6/3/2 WG/WGP, ~140 VGPRs)
++static constexpr int kW1TileRows = 16 * kW1TileNA; // 48
++static constexpr int kW2TileNA   = 7;          // W2: TM = 112 (KC=64 DoubleBuf, 32.7 KB LDS, ~213 VGPRs, 1x weight reads!)
++static constexpr int kW2TileRows = 16 * kW2TileNA; // 112
+ static constexpr int kMaxExperts = 1024;
+ static constexpr int kFoldBias   = 119;
+ static constexpr int kFoldMinE   = 105;
+@@ -27,6 +28,7 @@ static constexpr int kFoldMaxE   = 131;
+ 
+ using v16h     = _Float16 __attribute__((ext_vector_type(16)));
+ using v16h_a16 = _Float16 __attribute__((ext_vector_type(16), aligned(16)));
++using v2h      = _Float16 __attribute__((ext_vector_type(2)));
+ using v4h      = _Float16 __attribute__((ext_vector_type(4)));
+ using v8f      = float    __attribute__((ext_vector_type(8)));
+ using v8u      = unsigned int __attribute__((ext_vector_type(8)));
+@@ -226,55 +228,328 @@ mxfp4_group_count_kernel(
+     }
+ }
+ 
+-// 3 zero-spill double-buffered K128 tile classes:
+-//   cls 0 -> TM=16 (NA=1,  8.7 KB LDS, 6 WG/WGP)
+-//   cls 1 -> TM=32 (NA=2, 17.4 KB LDS, 3 WG/WGP)
+-//   cls 2 -> TM=48 (NA=3, 26.1 KB LDS, 2 WG/WGP)
++// Parallel 256-thread prefix sum + longest-expert-first tile emission for W1 3-class tiles
++// (cls0: <=16 -> NA=1, cls1: 17..32 -> NA=2, cls2: 33..48 -> NA=3).
+ __global__ void __launch_bounds__(256)
+-mxfp4_group_scan_tiles_kernel(
++mxfp4_group_scan_w1_3cls_kernel(
+         const int32_t * __restrict__ counts,
+         int32_t       * __restrict__ offsets,
+         int4          * __restrict__ tiles_cls0,
+         int4          * __restrict__ tiles_cls1,
+         int4          * __restrict__ tiles_cls2,
+-        int32_t       * __restrict__ n_tiles, // [3]
+-        int32_t       * __restrict__ claims,  // [6]
++        int32_t       * __restrict__ n_tiles, // [3]: cls0, cls1, cls2
++        int32_t       * __restrict__ claims,  // [3]
+         const int32_t n_experts) {
+-    if (threadIdx.x != 0) {
+-        return;
++    __shared__ int32_t  s_cnt[kMaxExperts];
++    __shared__ int32_t  s_off[kMaxExperts];
++    __shared__ int32_t  s_bin_cnt[256];
++    __shared__ int32_t  s_bin_off[256];
++    __shared__ uint16_t s_sorted_exp[kMaxExperts];
++    __shared__ int32_t  s_off0[kMaxExperts];
++    __shared__ int32_t  s_off1[kMaxExperts];
++    __shared__ int32_t  s_off2[kMaxExperts];
++    __shared__ int32_t  s_wave_sums[8];
++    __shared__ int32_t  s_total_active;
++
++    const int tid  = static_cast<int>(threadIdx.x);
++    const int lane = tid & 31;
++    const int wave = tid >> 5;
++
++    auto block_exclusive_scan_256 = [&](int32_t val, int32_t & total_out) -> int32_t {
++        int32_t x = val;
++#pragma unroll
++        for (int d = 1; d < 32; d <<= 1) {
++            const int32_t up = __shfl_up(x, d, 32);
++            if (lane >= d) {
++                x += up;
++            }
++        }
++        if (lane == 31) {
++            s_wave_sums[wave] = x;
++        }
++        __syncthreads();
++        if (wave == 0) {
++            int32_t ws = (lane < 8) ? s_wave_sums[lane] : 0;
++#pragma unroll
++            for (int d = 1; d < 8; d <<= 1) {
++                const int32_t up = __shfl_up(ws, d, 32);
++                if (lane >= d) {
++                    ws += up;
++                }
++            }
++            if (lane < 8) {
++                s_wave_sums[lane] = ws;
++            }
++        }
++        __syncthreads();
++        const int32_t wave_base = (wave > 0) ? s_wave_sums[wave - 1] : 0;
++        total_out = s_wave_sums[7];
++        return wave_base + x - val;
++    };
++
++    s_bin_cnt[tid] = 0;
++    __syncthreads();
++
++    int32_t running_off = 0;
++    for (int base = 0; base < n_experts; base += 256) {
++        const int e = base + tid;
++        const int32_t c = (e < n_experts) ? counts[e] : 0;
++        if (e < n_experts) {
++            s_cnt[e] = c;
++            if (c > 0) {
++                atomicAdd(&s_bin_cnt[255 - min(c, 255)], 1);
++            }
++        }
++        int32_t chunk_total = 0;
++        const int32_t ex = block_exclusive_scan_256(c, chunk_total);
++        if (e < n_experts) {
++            const int32_t off_e = running_off + ex;
++            s_off[e]   = off_e;
++            if (offsets != nullptr) {
++                offsets[e] = off_e;
++            }
++        }
++        running_off += chunk_total;
++    }
++    __syncthreads();
++
++    int32_t total_active = 0;
++    s_bin_off[tid] = block_exclusive_scan_256(s_bin_cnt[tid], total_active);
++    if (tid == 0) {
++        s_total_active = total_active;
+     }
+-    int32_t off = 0;
+-    int32_t nt0 = 0, nt1 = 0, nt2 = 0;
+-    for (int32_t e = 0; e < n_experts; ++e) {
+-        const int32_t c = counts[e];
+-        offsets[e] = off;
++    __syncthreads();
++
++    for (int e = tid; e < n_experts; e += 256) {
++        const int32_t c = s_cnt[e];
+         if (c > 0) {
+-            int32_t rem = c;
+-            int32_t cur = off;
+-            while (rem > 0) {
+-                if (rem <= 16) {
+-                    tiles_cls0[nt0++] = make_int4(e, cur, rem, 0);
+-                    cur += rem;
+-                    rem = 0;
+-                } else if (rem <= 32) {
+-                    tiles_cls1[nt1++] = make_int4(e, cur, rem, 1);
+-                    cur += rem;
+-                    rem = 0;
+-                } else {
+-                    const int32_t take = min(rem, 48);
+-                    tiles_cls2[nt2++] = make_int4(e, cur, take, 2);
+-                    cur += take;
+-                    rem -= take;
++            const int pos = atomicAdd(&s_bin_off[255 - min(c, 255)], 1);
++            s_sorted_exp[pos] = static_cast<uint16_t>(e);
++        }
++    }
++    __syncthreads();
++
++    const int n_act = s_total_active;
++    int32_t tot0 = 0, tot1 = 0, tot2 = 0;
++    for (int base = 0; base < n_act; base += 256) {
++        const int idx = base + tid;
++        int32_t n0 = 0, n1 = 0, n2 = 0;
++        if (idx < n_act) {
++            const int32_t c   = s_cnt[s_sorted_exp[idx]];
++            const int32_t q48 = c / 48;
++            const int32_t rem = c - q48 * 48;
++            n2 = q48 + ((rem > 32) ? 1 : 0);
++            n1 = (rem > 16 && rem <= 32) ? 1 : 0;
++            n0 = (rem > 0 && rem <= 16) ? 1 : 0;
++        }
++        int32_t c0 = 0, c1 = 0, c2 = 0;
++        const int32_t e0 = block_exclusive_scan_256(n0, c0);
++        const int32_t e1 = block_exclusive_scan_256(n1, c1);
++        const int32_t e2 = block_exclusive_scan_256(n2, c2);
++        if (idx < n_act) {
++            s_off0[idx] = tot0 + e0;
++            s_off1[idx] = tot1 + e1;
++            s_off2[idx] = tot2 + e2;
++        }
++        tot0 += c0;
++        tot1 += c1;
++        tot2 += c2;
++    }
++    __syncthreads();
++
++    for (int idx = tid; idx < n_act; idx += 256) {
++        const int32_t e   = static_cast<int32_t>(s_sorted_exp[idx]);
++        const int32_t c   = s_cnt[e];
++        const int32_t off = s_off[e];
++        const int32_t q48 = c / 48;
++        const int32_t rem = c - q48 * 48;
++        const int32_t p2  = s_off2[idx];
++        for (int j = 0; j < q48; ++j) {
++            tiles_cls2[p2 + j] = make_int4(e, off + j * 48, 48, 2);
++        }
++        if (rem > 32) {
++            tiles_cls2[p2 + q48] = make_int4(e, off + q48 * 48, rem, 2);
++        } else if (rem > 16) {
++            tiles_cls1[s_off1[idx]] = make_int4(e, off + q48 * 48, rem, 1);
++        } else if (rem > 0) {
++            tiles_cls0[s_off0[idx]] = make_int4(e, off + q48 * 48, rem, 0);
++        }
++    }
++
++    if (tid == 0) {
++        n_tiles[0] = tot0;
++        n_tiles[1] = tot1;
++        n_tiles[2] = tot2;
++        claims[0]  = 0;
++        claims[1]  = 0;
++        claims[2]  = 0;
++    }
++}
++
++// Parallel 256-thread prefix sum + longest-expert-first tile emission for W2 NA=7 (TM = 112).
++template <int TileRows>
++__global__ void __launch_bounds__(256)
++mxfp4_group_scan_tiles_kernel(
++        const int32_t * __restrict__ counts,
++        int32_t       * __restrict__ offsets,
++        int4          * __restrict__ tiles_full,
++        int4          * __restrict__ tiles_part,
++        int4          * __restrict__ tiles_all,
++        int32_t       * __restrict__ n_tiles, // [3]: 0=full, 1=part, 2=all
++        int32_t       * __restrict__ claims,  // [2]
++        const int32_t n_experts) {
++    __shared__ int32_t  s_cnt[kMaxExperts];
++    __shared__ int32_t  s_off[kMaxExperts];
++    __shared__ int32_t  s_bin_cnt[256];
++    __shared__ int32_t  s_bin_off[256];
++    __shared__ uint16_t s_sorted_exp[kMaxExperts];
++    __shared__ int32_t  s_full_off[kMaxExperts];
++    __shared__ int32_t  s_part_off[kMaxExperts];
++    __shared__ int32_t  s_all_off[kMaxExperts];
++    __shared__ int32_t  s_wave_sums[8];
++    __shared__ int32_t  s_total_active;
++
++    const int tid  = static_cast<int>(threadIdx.x);
++    const int lane = tid & 31;
++    const int wave = tid >> 5;
++
++    auto block_exclusive_scan_256 = [&](int32_t val, int32_t & total_out) -> int32_t {
++        int32_t x = val;
++#pragma unroll
++        for (int d = 1; d < 32; d <<= 1) {
++            const int32_t up = __shfl_up(x, d, 32);
++            if (lane >= d) {
++                x += up;
++            }
++        }
++        if (lane == 31) {
++            s_wave_sums[wave] = x;
++        }
++        __syncthreads();
++        if (wave == 0) {
++            int32_t ws = (lane < 8) ? s_wave_sums[lane] : 0;
++#pragma unroll
++            for (int d = 1; d < 8; d <<= 1) {
++                const int32_t up = __shfl_up(ws, d, 32);
++                if (lane >= d) {
++                    ws += up;
+                 }
+             }
+-            off += c;
++            if (lane < 8) {
++                s_wave_sums[lane] = ws;
++            }
++        }
++        __syncthreads();
++        const int32_t wave_base = (wave > 0) ? s_wave_sums[wave - 1] : 0;
++        total_out = s_wave_sums[7];
++        return wave_base + x - val;
++    };
++
++    s_bin_cnt[tid] = 0;
++    __syncthreads();
++
++    // 1. Load counts, compute exclusive prefix sum -> offsets[e], and histogram descending by min(c, 255).
++    int32_t running_off = 0;
++    for (int base = 0; base < n_experts; base += 256) {
++        const int e = base + tid;
++        const int32_t c = (e < n_experts) ? counts[e] : 0;
++        if (e < n_experts) {
++            s_cnt[e] = c;
++            if (c > 0) {
++                const int key = 255 - min(c, 255);
++                atomicAdd(&s_bin_cnt[key], 1);
++            }
++        }
++        int32_t chunk_total = 0;
++        const int32_t ex = block_exclusive_scan_256(c, chunk_total);
++        if (e < n_experts) {
++            const int32_t off_e = running_off + ex;
++            s_off[e]   = off_e;
++            if (offsets != nullptr) {
++                offsets[e] = off_e;
++            }
++        }
++        running_off += chunk_total;
++    }
++    __syncthreads();
++
++    // 2. Exclusive scan of 256 descending count bins -> s_bin_off.
++    int32_t total_active = 0;
++    s_bin_off[tid] = block_exclusive_scan_256(s_bin_cnt[tid], total_active);
++    if (tid == 0) {
++        s_total_active = total_active;
++    }
++    __syncthreads();
++
++    // 3. Scatter active expert IDs into s_sorted_exp[0 .. total_active - 1] (longest-expert-first).
++    for (int e = tid; e < n_experts; e += 256) {
++        const int32_t c = s_cnt[e];
++        if (c > 0) {
++            const int key = 255 - min(c, 255);
++            const int pos = atomicAdd(&s_bin_off[key], 1);
++            s_sorted_exp[pos] = static_cast<uint16_t>(e);
+         }
+     }
+-    n_tiles[0] = nt0;
+-    n_tiles[1] = nt1;
+-    n_tiles[2] = nt2;
+-    for (int i = 0; i < 6; ++i) {
+-        claims[i] = 0;
++    __syncthreads();
++
++    const int n_act = s_total_active;
++
++    // 4. Exclusive scan of full, part, and total tile counts per active expert.
++    int32_t total_full = 0;
++    int32_t total_part = 0;
++    int32_t total_all  = 0;
++    for (int base = 0; base < n_act; base += 256) {
++        const int idx = base + tid;
++        int32_t nf_e = 0, np_e = 0, na_e = 0;
++        if (idx < n_act) {
++            const int32_t c = s_cnt[s_sorted_exp[idx]];
++            nf_e = c / TileRows;
++            np_e = (c % TileRows != 0) ? 1 : 0;
++            na_e = nf_e + np_e;
++        }
++        int32_t cf = 0, cp = 0, ca = 0;
++        const int32_t exf = block_exclusive_scan_256(nf_e, cf);
++        const int32_t exp = block_exclusive_scan_256(np_e, cp);
++        const int32_t exa = block_exclusive_scan_256(na_e, ca);
++        if (idx < n_act) {
++            s_full_off[idx] = total_full + exf;
++            s_part_off[idx] = total_part + exp;
++            s_all_off[idx]  = total_all  + exa;
++        }
++        total_full += cf;
++        total_part += cp;
++        total_all  += ca;
++    }
++    __syncthreads();
++
++    // 5. Emit tiles in parallel (longest-expert-first, all tiles of each expert contiguous).
++    for (int idx = tid; idx < n_act; idx += 256) {
++        const int32_t e    = static_cast<int32_t>(s_sorted_exp[idx]);
++        const int32_t c    = s_cnt[e];
++        const int32_t off  = s_off[e];
++        const int32_t nf_e = c / TileRows;
++        const int32_t rem  = c - nf_e * TileRows;
++        const int32_t f0   = s_full_off[idx];
++        const int32_t p0   = s_part_off[idx];
++        const int32_t a0   = s_all_off[idx];
++        for (int j = 0; j < nf_e; ++j) {
++            const int4 t = make_int4(e, off + j * TileRows, TileRows, 0);
++            tiles_full[f0 + j] = t;
++            tiles_all[a0 + j]  = t;
++        }
++        if (rem > 0) {
++            const int4 t = make_int4(e, off + nf_e * TileRows, rem, 0);
++            tiles_part[p0]        = t;
++            tiles_all[a0 + nf_e]  = t;
++        }
++    }
++
++    if (tid == 0) {
++        n_tiles[0] = total_full;
++        n_tiles[1] = total_part;
++        n_tiles[2] = total_all;
++        claims[0]  = 0;
++        claims[1]  = 0;
+     }
+ }
+ 
+@@ -320,9 +595,9 @@ enum OutMode {
+     OUT_BUCKET_F16_CLAMPED_RELU2 = 1,
+ };
+ 
+-// Pair == false -> nemochonk_w1_layout (16B-aligned chunk-major: qs[c][r][4][16], ex[c][r][4])
+-// Pair == true  -> nemochonk_w2_layout (pair-plane: qs[b][16][r], ex[c][r][4], Transpose4 in-register)
+-template <int NA, bool Pair, typename InT, bool InBucketed, int OutModeVal>
++// Pair == false -> nemochonk_w1_layout (16B-aligned chunk-major: qs[c128][r][4][16], ex[c128][r][4]) -> NA=3, KC=128, DoubleBuf=true (26.1 KB LDS, ~140 VGPRs, MALL-friendly h_bucket!)
++// Pair == true  -> nemochonk_w2_layout (pair-plane: qs[b][16][r], ex[c128][r][4], Transpose4 in-register) -> NA=7, KC=64, DoubleBuf=true (32.7 KB LDS, ~213 VGPRs, 1x weight reads!)
++template <int NA, int KC, bool DoubleBuf, bool Mixed, bool Pair, typename InT, bool InBucketed, int OutModeVal>
+ __global__ void __launch_bounds__(kThreads)
+ mxfp4_regw_moe_kernel(
+         const uint8_t  * __restrict__ w_base,
+@@ -343,15 +618,18 @@ mxfp4_regw_moe_kernel(
+         const float    relu_clamp,
+         const float    inv_relu_clamp) {
+ #if defined(RDNA3_5)
+-    constexpr int kRows = 16 * NA; // 16, 32, or 48 tokens per tile
+-    constexpr int kPf   = kRows / kNW; // rows per wave: 2, 4, or 6
++    constexpr int kCb        = KC / 32;        // 2 (KC=64) or 4 (KC=128)
++    constexpr int kEl        = KC / kWave;     // 2 (KC=64) or 4 (KC=128)
++    constexpr int kLdsStride = KC + 8;         // 72 (KC=64) or 136 (KC=128)
++    constexpr int kBufs      = DoubleBuf ? 2 : 1;
++    constexpr int kRows      = 16 * NA;        // 48 (NA=3) or 112 (NA=7)
++    constexpr int kPf        = kRows / kNW;    // rows per wave: 6 (NA=3) or 14 (NA=7)
+     static_assert(kRows % kNW == 0, "kRows must be multiple of kNW");
++    static_assert(kCb == 2 || kCb == 4, "KC must be 64 or 128");
+ 
+-    __shared__ __align__(64) _Float16 lds_a[2][kRows * kLdsStride];
+-    __shared__ int32_t s_unit;
++    __shared__ __align__(64) _Float16 lds_a[kBufs][kRows * kLdsStride];
+     __shared__ int32_t s_bucket_rows[kRows];
+-    __shared__ int32_t s_tok_rows[kRows];
+-    __shared__ uint8_t s_wave_nz[2][kNW];
++    __shared__ int32_t s_unit;
+ 
+     const int n_tiles = n_tiles_ptr[0];
+     if (n_tiles <= 0) {
+@@ -361,12 +639,13 @@ mxfp4_regw_moe_kernel(
+     const int n_parts = N / kBN; // W1: 4096/256=16, W2: 768/256=3
+     const int n_units = n_tiles * n_parts;
+ 
+-    const int tid  = threadIdx.x;       // 0..255
+-    const int lane = tid & 31;          // 0..31
+-    const int wave = tid >> 5;          // 0..7
+-    const int ln   = lane & 15;         // 0..15
+-    const int hi   = lane >> 4;         // 0 or 1
+-    const int nc   = K / kKC;           // W1: 6, W2: 32
++    const int tid   = threadIdx.x;       // 0..255
++    const int lane  = tid & 31;          // 0..31
++    const int wave  = tid >> 5;          // 0..7
++    const int wave0 = __builtin_amdgcn_readfirstlane(wave);
++    const int ln    = lane & 15;         // 0..15
++    const int hi    = lane >> 4;         // 0 or 1
++    const int nc    = K / KC;            // W1(KC=128): 6, W2(KC=64): 64
+     const Transpose4Sel tsel = make_transpose4_sel(lane);
+ 
+     // Precompute lane-constant byte offsets for coalesced global weight loads.
+@@ -378,7 +657,7 @@ mxfp4_regw_moe_kernel(
+     auto load_q = [&](int expert, int row0, int c, int bb) -> uint4 {
+         if constexpr (Pair) {
+             using namespace nemochonk_w2_layout;
+-            const int b = c * 4 + bb;
++            const int b = c * kCb + bb;
+             const size_t base_off = static_cast<size_t>(expert) * W2_EXP_BYTES
+                                   + static_cast<size_t>(b) * 16 * W2_N + row0;
+             const UniformBase ub(w_base + base_off);
+@@ -390,28 +669,46 @@ mxfp4_regw_moe_kernel(
+             return make_uint4(w[0], w[1], w[2], w[3]);
+         } else {
+             using namespace nemochonk_w1_layout;
++            const int c128  = (kCb == 4) ? c : (c >> 1);
++            const int bb128 = (kCb == 4) ? bb : ((c & 1) * 2 + bb);
+             const size_t base_off = static_cast<size_t>(expert) * W1_EXP_BYTES
+-                                  + (static_cast<size_t>(c) * W1_N + row0) * 64 + bb * 16;
++                                  + (static_cast<size_t>(c128) * W1_N + row0) * 64 + bb128 * 16;
+             return UniformBase(w_base + base_off).template load<uint4>(q_off);
+         }
+     };
+ 
+     auto load_ex = [&](int expert, int row0, int c) -> uint32_t {
++        const int c128 = (kCb == 4) ? c : (c >> 1);
++        const int half = (kCb == 4) ? 0 : (c & 1);
+         if constexpr (Pair) {
+             using namespace nemochonk_w2_layout;
+             const size_t base_off = static_cast<size_t>(expert) * W2_EXP_BYTES
+-                                  + W2_QS_BYTES + (static_cast<size_t>(c) * W2_N + row0) * 4;
+-            return UniformBase(w_base + base_off).template load<uint32_t>(e_off);
++                                  + W2_QS_BYTES + (static_cast<size_t>(c128) * W2_N + row0) * 4 + half * 2;
++            if constexpr (kCb == 4) {
++                return UniformBase(w_base + base_off).template load<uint32_t>(e_off);
++            } else {
++                return static_cast<uint32_t>(UniformBase(w_base + base_off).template load<uint16_t>(e_off));
++            }
+         } else {
+             using namespace nemochonk_w1_layout;
+             const size_t base_off = static_cast<size_t>(expert) * W1_EXP_BYTES
+-                                  + W1_QS_BYTES + (static_cast<size_t>(c) * W1_N + row0) * 4;
+-            return UniformBase(w_base + base_off).template load<uint32_t>(e_off);
++                                  + W1_QS_BYTES + (static_cast<size_t>(c128) * W1_N + row0) * 4 + half * 2;
++            if constexpr (kCb == 4) {
++                return UniformBase(w_base + base_off).template load<uint32_t>(e_off);
++            } else {
++                return static_cast<uint32_t>(UniformBase(w_base + base_off).template load<uint16_t>(e_off));
++            }
+         }
+     };
+ 
+-    using Elem = std::conditional_t<InBucketed, v4h,
+-                 std::conditional_t<std::is_same_v<InT, float>, float4, v4h>>;
++    using HalfVec = std::conditional_t<kEl == 4, v4h, v2h>;
++    using Elem = std::conditional_t<InBucketed, HalfVec,
++                 std::conditional_t<std::is_same_v<InT, float>,
++                     std::conditional_t<kEl == 4, float4, float2>,
++                     std::conditional_t<kEl == 4, uint2, uint32_t>>>;
++    unsigned int a_off = static_cast<unsigned int>(lane * sizeof(Elem));
++    const uint32_t x_s1_bytes = static_cast<uint32_t>(x_s1 * sizeof(InT));
++    const uint32_t x_s2_bytes = static_cast<uint32_t>(x_s2 * sizeof(InT));
+ 
+     while (true) {
+         if (tid == 0) {
+@@ -431,90 +728,80 @@ mxfp4_regw_moe_kernel(
+         const int expert = __builtin_amdgcn_readfirstlane(tile.x);
+         const int start  = __builtin_amdgcn_readfirstlane(tile.y);
+         const int count  = __builtin_amdgcn_readfirstlane(tile.z);
++        const int nf     = __builtin_amdgcn_readfirstlane((count + 15) >> 4);
+ 
+         if constexpr (!InBucketed || OutModeVal == OUT_SCATTER_F32) {
+             if (tid < kRows) {
+                 const int r = min(tid, count - 1);
+-                const int b = bucket[start + r];
+-                s_bucket_rows[tid] = b;
+-                if constexpr (!InBucketed) {
+-                    s_tok_rows[tid] = b / n_expert_used;
+-                }
++                s_bucket_rows[tid] = bucket[start + r];
+             }
+             lds_barrier();
+         }
+ 
+-        // Precompute wave's activation row indices in registers (zero LDS reads during K-loop!).
+-        int act_row[kPf];
+-        int act_slot[kPf];
++        // Precompute wave-uniform 32-bit SGPR byte offsets for activation rows (0 VGPRs, 0 SGPR spills!).
++        uint32_t act_byte_off[InBucketed ? 1 : kPf];
++        if constexpr (!InBucketed) {
+ #pragma unroll
+-        for (int p = 0; p < kPf; ++p) {
+-            const int r = min(wave + p * kNW, count - 1);
+-            if constexpr (InBucketed) {
+-                act_row[p]  = start + r;
+-                act_slot[p] = 0;
+-            } else {
+-                const int tok = s_tok_rows[r];
+-                act_row[p]  = tok;
+-                act_slot[p] = (ne11 == 1) ? 0 : (s_bucket_rows[r] - tok * n_expert_used);
++            for (int p = 0; p < kPf; ++p) {
++                const int r    = min(wave0 + p * kNW, count - 1);
++                const int b    = __builtin_amdgcn_readfirstlane(s_bucket_rows[r]);
++                const int tok  = b / n_expert_used;
++                const int slot = (ne11 == 1) ? 0 : (b - tok * n_expert_used);
++                act_byte_off[p] = static_cast<uint32_t>(tok) * x_s2_bytes + static_cast<uint32_t>(slot) * x_s1_bytes;
+             }
+         }
+ 
+         Elem av[kPf];
+         auto load_a = [&](int c) {
+-            const int k_off = c * kKC + lane * 4;
++            const uint8_t * x_c = reinterpret_cast<const uint8_t *>(x_base)
++                                + static_cast<size_t>(c * KC) * sizeof(InT);
++            if constexpr (InBucketed) {
++                x_c += static_cast<size_t>(start) * static_cast<size_t>(K) * sizeof(InT);
++            }
++            const UniformBase xb(x_c);
+ #pragma unroll
+             for (int p = 0; p < kPf; ++p) {
+                 if constexpr (InBucketed) {
+-                    const _Float16 * xp = reinterpret_cast<const _Float16 *>(x_base)
+-                                        + static_cast<uint64_t>(act_row[p]) * K + k_off;
+-                    av[p] = *reinterpret_cast<const v4h *>(xp);
++                    const int row = min(wave0 + p * kNW, count - 1);
++                    av[p] = xb.at(static_cast<size_t>(row) * static_cast<size_t>(K) * sizeof(InT))
++                              .template load<Elem>(a_off);
+                 } else {
+-                    const InT * xp = x_base + static_cast<uint64_t>(act_row[p]) * x_s2
+-                                   + static_cast<uint64_t>(act_slot[p]) * x_s1 + k_off;
+-                    if constexpr (std::is_same_v<InT, float>) {
+-                        av[p] = *reinterpret_cast<const float4 *>(xp);
+-                    } else {
+-                        v4h h4;
+-                        h4[0] = static_cast<_Float16>(ggml_cuda_cast<float>(xp[0]));
+-                        h4[1] = static_cast<_Float16>(ggml_cuda_cast<float>(xp[1]));
+-                        h4[2] = static_cast<_Float16>(ggml_cuda_cast<float>(xp[2]));
+-                        h4[3] = static_cast<_Float16>(ggml_cuda_cast<float>(xp[3]));
+-                        av[p] = h4;
+-                    }
++                    av[p] = xb.at(static_cast<size_t>(act_byte_off[p])).template load<Elem>(a_off);
+                 }
+             }
+         };
+ 
+         auto store_a = [&](int buf) {
+-            uint32_t local_nz = 0u;
+ #pragma unroll
+             for (int p = 0; p < kPf; ++p) {
+-                v4h h4;
++                HalfVec hv;
+                 if constexpr (InBucketed) {
+-                    h4 = av[p];
+-                    const uint64_t bits = __builtin_bit_cast(uint64_t, h4) & 0x7fff7fff7fff7fffULL;
+-                    local_nz |= (bits != 0ULL) ? 1u : 0u;
++                    hv = av[p];
+                 } else if constexpr (std::is_same_v<InT, float>) {
+-                    h4[0] = static_cast<_Float16>(av[p].x);
+-                    h4[1] = static_cast<_Float16>(av[p].y);
+-                    h4[2] = static_cast<_Float16>(av[p].z);
+-                    h4[3] = static_cast<_Float16>(av[p].w);
++                    if constexpr (kEl == 4) {
++                        hv[0] = static_cast<_Float16>(av[p].x);
++                        hv[1] = static_cast<_Float16>(av[p].y);
++                        hv[2] = static_cast<_Float16>(av[p].z);
++                        hv[3] = static_cast<_Float16>(av[p].w);
++                    } else {
++                        hv[0] = static_cast<_Float16>(av[p].x);
++                        hv[1] = static_cast<_Float16>(av[p].y);
++                    }
+                 } else {
+-                    h4 = av[p];
+-                }
+-                *reinterpret_cast<v4h *>(&lds_a[buf][(wave + p * kNW) * kLdsStride + lane * 4]) = h4;
+-            }
+-            if constexpr (InBucketed) {
+-                const uint32_t m_w = __builtin_amdgcn_ballot_w32(local_nz != 0u);
+-                if (lane == 0) {
+-                    uint8_t bmask = 0u;
+-                    if (m_w & 0x000000ffu) bmask |= 1u;
+-                    if (m_w & 0x0000ff00u) bmask |= 2u;
+-                    if (m_w & 0x00ff0000u) bmask |= 4u;
+-                    if (m_w & 0xff000000u) bmask |= 8u;
+-                    s_wave_nz[buf][wave] = bmask;
++                    if constexpr (kEl == 4) {
++                        const uint32_t r0 = av[p].x;
++                        const uint32_t r1 = av[p].y;
++                        hv[0] = static_cast<_Float16>(__uint_as_float((r0 & 0xffffu) << 16));
++                        hv[1] = static_cast<_Float16>(__uint_as_float(r0 & 0xffff0000u));
++                        hv[2] = static_cast<_Float16>(__uint_as_float((r1 & 0xffffu) << 16));
++                        hv[3] = static_cast<_Float16>(__uint_as_float(r1 & 0xffff0000u));
++                    } else {
++                        const uint32_t raw = av[p];
++                        hv[0] = static_cast<_Float16>(__uint_as_float((raw & 0xffffu) << 16));
++                        hv[1] = static_cast<_Float16>(__uint_as_float(raw & 0xffff0000u));
++                    }
+                 }
++                *reinterpret_cast<HalfVec *>(&lds_a[buf][(wave + p * kNW) * kLdsStride + lane * kEl]) = hv;
+             }
+         };
+ 
+@@ -543,7 +830,7 @@ mxfp4_regw_moe_kernel(
+             }
+         };
+ 
+-        // Per-row centered fold bias from chunk 0's first two nonzero exponents (exact for [fb-14, fb+12]).
++        // Per-row centered fold bias from chunk 0's first two exponents (exact for [fb-14, fb+12]).
+         const int fb = fold_row_bias(sl_e & 0xffu, (sl_e >> 8) & 0xffu);
+ 
+         auto block_fold = [&](int buf, int bb, uint4 q, uint32_t ex) {
+@@ -563,7 +850,11 @@ mxfp4_regw_moe_kernel(
+                 other.v = swap_halves_v16h(own.v);
+ #pragma unroll
+                 for (int m = 0; m < NA; ++m) {
+-                    asm volatile("" : "+v"(aofs));
++                    if constexpr (Mixed) {
++                        if (m >= nf) {
++                            break;
++                        }
++                    }
+                     const Frag a = { *reinterpret_cast<const v16h_a16 *>(
+                         reinterpret_cast<const char *>(&lds_a[buf][m * 16 * kLdsStride]) + aofs) };
+                     acc[m][0].v = wmma_f16(a.v, own.v, acc[m][0].v);
+@@ -574,7 +865,7 @@ mxfp4_regw_moe_kernel(
+ 
+ #pragma unroll 1
+         for (int c = 0; c < nc; ++c) {
+-            const int buf = c & 1;
++            const int buf = DoubleBuf ? (c & 1) : 0;
+             const bool has_next = (c + 1) < nc;
+             if (has_next) {
+                 load_a(c + 1);
+@@ -584,33 +875,27 @@ mxfp4_regw_moe_kernel(
+                 sl_e = load_ex(expert, row0, c + 1);
+             }
+ 
+-            uint32_t blk_nz_mask = 0xfu;
+-            if constexpr (InBucketed) {
+-                blk_nz_mask = 0u;
+-#pragma unroll
+-                for (int w = 0; w < kNW; ++w) {
+-                    blk_nz_mask |= static_cast<uint32_t>(s_wave_nz[buf][w]);
+-                }
+-            }
+-
+ #pragma unroll
+             for (int bb = 0; bb < kCb; ++bb) {
+                 const uint4 q = Pair ? transpose4_bytes(sl_q[bb], tsel) : sl_q[bb];
+                 if (has_next) {
+                     sl_q[bb] = load_q(expert, row0, c + 1, bb);
+                 }
+-                if constexpr (InBucketed) {
+-                    if ((blk_nz_mask & (1u << bb)) == 0u) {
+-                        continue;
+-                    }
+-                }
+                 block_fold(buf, bb, q, ex);
+             }
+ 
+-            if (has_next) {
+-                store_a(buf ^ 1);
++            if constexpr (DoubleBuf) {
++                if (has_next) {
++                    store_a(buf ^ 1);
++                }
++                lds_barrier();
++            } else {
++                lds_barrier();
++                if (has_next) {
++                    store_a(0);
++                    lds_barrier();
++                }
+             }
+-            lds_barrier();
+         }
+ 
+         // Epilogue: apply per-row unscale 2^(fb - 128) ONCE and write output.
+@@ -623,20 +908,30 @@ mxfp4_regw_moe_kernel(
+             const int col = row0 + wave * 32 + ((hi ^ j) * 16 + ln);
+ #pragma unroll
+             for (int m = 0; m < NA; ++m) {
+-                if (m * 16 >= count) {
+-                    break;
++                if constexpr (Mixed || !Pair) {
++                    if (m * 16 >= count) {
++                        break;
++                    }
+                 }
+ #pragma unroll
+                 for (int e = 0; e < 8; ++e) {
+                     const int tl = m * 16 + 2 * e + hi;
+-                    if (tl >= count) {
+-                        continue;
++                    if constexpr (Mixed || !Pair) {
++                        if (tl >= count) {
++                            continue;
++                        }
+                     }
+                     const float val = acc[m][j].v[e] * unscale[j];
+                     if constexpr (OutModeVal == OUT_BUCKET_F16_CLAMPED_RELU2) {
+                         float act = 0.0f;
+                         if (val > 0.0f) {
+-                            const float y = (relu_clamp > 0.0f) ? (relu_clamp * tanhf(val * inv_relu_clamp)) : val;
++                            float y = val;
++                            if (relu_clamp > 0.0f) {
++                                // Fast hardware tanh(x) for x > 0: 1 - 2 / (exp2(2*log2(e)*x) + 1)
++                                const float x = fminf(val * inv_relu_clamp, 10.0f);
++                                const float th = 1.0f - 2.0f * __frcp_rn(exp2f(x * 2.8853900817779268f) + 1.0f);
++                                y = relu_clamp * th;
++                            }
+                             act = y * y;
+                         }
+                         _Float16 * yp = reinterpret_cast<_Float16 *>(y_base) + static_cast<uint64_t>(start + tl) * y_s1 + col;
+@@ -660,8 +955,9 @@ mxfp4_regw_moe_kernel(
+ #endif
+ }
+ 
+-template <bool Pair, typename InT, bool InBucketed, int OutModeVal>
+-static void launch_mxfp4_regw_classes(
++// W1 (!Pair): 3-class NA=1/2/3, KC=128, DoubleBuf=true, Mixed=false (6/3/2 WG/WGP, ~140 VGPRs, MALL-friendly h_bucket).
++template <typename InT, int OutModeVal>
++static void launch_mxfp4_regw_w1_3cls(
+         const uint8_t * w_base,
+         const InT     * x_base,
+         void          * y_base,
+@@ -676,36 +972,81 @@ static void launch_mxfp4_regw_classes(
+         uint64_t y_s1, uint64_t y_s2,
+         float relu_clamp, float inv_relu_clamp,
+         cudaStream_t stream) {
+-    // 80 persistent WGs saturates 20 WGPs x 4 WGs/WGP (for TM=16/32) and 20 x 2 (for TM=48).
++    // 80 persistent WGs saturates 20 WGPs x 4 WGs/WGP (for NA=1/2) and 20 x 2 (for NA=3).
+     const dim3 grid(80u, 1u, 1u);
+     const dim3 block(static_cast<unsigned int>(kThreads), 1u, 1u);
+ 
+-    mxfp4_regw_moe_kernel<1, Pair, InT, InBucketed, OutModeVal><<<grid, block, 0, stream>>>(
++    mxfp4_regw_moe_kernel<1, 128, true, false, false, InT, false, OutModeVal><<<grid, block, 0, stream>>>(
+         w_base, x_base, y_base, bucket, tiles_cls0, n_tiles + 0, claims + 0,
+         N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, relu_clamp, inv_relu_clamp);
+     CUDA_CHECK(cudaGetLastError());
+ 
+-    mxfp4_regw_moe_kernel<2, Pair, InT, InBucketed, OutModeVal><<<grid, block, 0, stream>>>(
+-        w_base, x_base, y_base, bucket, tiles_cls1, n_tiles + 1, claims + 2,
++    mxfp4_regw_moe_kernel<2, 128, true, false, false, InT, false, OutModeVal><<<grid, block, 0, stream>>>(
++        w_base, x_base, y_base, bucket, tiles_cls1, n_tiles + 1, claims + 1,
+         N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, relu_clamp, inv_relu_clamp);
+     CUDA_CHECK(cudaGetLastError());
+ 
+-    mxfp4_regw_moe_kernel<3, Pair, InT, InBucketed, OutModeVal><<<grid, block, 0, stream>>>(
+-        w_base, x_base, y_base, bucket, tiles_cls2, n_tiles + 2, claims + 4,
++    mxfp4_regw_moe_kernel<3, 128, true, false, false, InT, false, OutModeVal><<<grid, block, 0, stream>>>(
++        w_base, x_base, y_base, bucket, tiles_cls2, n_tiles + 2, claims + 2,
+         N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, relu_clamp, inv_relu_clamp);
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++// W2 (Pair): NA=7 (TM=112), KC=64, DoubleBuf=true (32.7 KB LDS, ~213 VGPRs, 1x weight reads on ~85% of experts!).
++template <typename InT, bool InBucketed, int OutModeVal>
++static void launch_mxfp4_regw_w2_na7(
++        const uint8_t * w_base,
++        const InT     * x_base,
++        void          * y_base,
++        const int32_t * bucket,
++        const int4    * tiles_full,
++        const int4    * tiles_part,
++        const int4    * tiles_all,
++        const int32_t * n_tiles,
++        int32_t       * claims,
++        bool            split_full_part,
++        int32_t N, int32_t K, int32_t n_expert_used, int32_t ne11,
++        uint64_t x_s1, uint64_t x_s2,
++        uint64_t y_s1, uint64_t y_s2,
++        float relu_clamp, float inv_relu_clamp,
++        cudaStream_t stream) {
++    // 40 persistent WGs = exact 20 WGPs x 2 WGs/WGP on gfx1151 (zero idle claim contention).
++    const dim3 grid(40u, 1u, 1u);
++    const dim3 block(static_cast<unsigned int>(kThreads), 1u, 1u);
++
++    if (split_full_part) {
++        mxfp4_regw_moe_kernel<kW2TileNA, 64, true, false, true, InT, InBucketed, OutModeVal><<<grid, block, 0, stream>>>(
++            w_base, x_base, y_base, bucket, tiles_full, n_tiles + 0, claims + 0,
++            N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, relu_clamp, inv_relu_clamp);
++        CUDA_CHECK(cudaGetLastError());
++
++        mxfp4_regw_moe_kernel<kW2TileNA, 64, true, true, true, InT, InBucketed, OutModeVal><<<grid, block, 0, stream>>>(
++            w_base, x_base, y_base, bucket, tiles_part, n_tiles + 1, claims + 1,
++            N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, relu_clamp, inv_relu_clamp);
++        CUDA_CHECK(cudaGetLastError());
++    } else {
++        mxfp4_regw_moe_kernel<kW2TileNA, 64, true, true, true, InT, InBucketed, OutModeVal><<<grid, block, 0, stream>>>(
++            w_base, x_base, y_base, bucket, tiles_all, n_tiles + 2, claims + 0,
++            N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, relu_clamp, inv_relu_clamp);
++        CUDA_CHECK(cudaGetLastError());
++    }
++}
++
+ struct RouteScratch {
+     int32_t * counts;
+     int32_t * cursor;
+     int32_t * offsets;
+-    int32_t * n_tiles;
+-    int32_t * claims;
++    int32_t * n_tiles_w1; // [3]: cls0, cls1, cls2
++    int32_t * claims_w1;  // [3]
++    int32_t * n_tiles_w2; // [3]: full, part, all
++    int32_t * claims_w2;  // [2]
+     int32_t * bucket;
+-    int4    * tiles_cls0;
+-    int4    * tiles_cls1;
+-    int4    * tiles_cls2;
++    int4    * tiles_w1_cls0;
++    int4    * tiles_w1_cls1;
++    int4    * tiles_w1_cls2;
++    int4    * tiles_w2_full;
++    int4    * tiles_w2_part;
++    int4    * tiles_w2_all;
+ };
+ 
+ static size_t compute_route_scratch_bytes(int32_t n_experts, int32_t total_pairs, int32_t & max_tiles_out) {
+@@ -715,27 +1056,31 @@ static size_t compute_route_scratch_bytes(int32_t n_experts, int32_t total_pairs
+     bytes += align64(static_cast<size_t>(n_experts) * sizeof(int32_t));   // counts
+     bytes += align64(static_cast<size_t>(n_experts) * sizeof(int32_t));   // cursor
+     bytes += align64(static_cast<size_t>(n_experts) * sizeof(int32_t));   // offsets
+-    bytes += align64(16 * sizeof(int32_t));                               // n_tiles + claims
++    bytes += align64(32 * sizeof(int32_t));                               // n_tiles + claims (W1 & W2)
+     bytes += align64(static_cast<size_t>(total_pairs) * sizeof(int32_t)); // bucket
+-    bytes += align64(static_cast<size_t>(max_tiles_out) * sizeof(int4));  // tiles_cls0
+-    bytes += align64(static_cast<size_t>(max_tiles_out) * sizeof(int4));  // tiles_cls1
+-    bytes += align64(static_cast<size_t>(max_tiles_out) * sizeof(int4));  // tiles_cls2
++    bytes += 6u * align64(static_cast<size_t>(max_tiles_out) * sizeof(int4));
+     return bytes;
+ }
+ 
+ static RouteScratch bind_route_scratch(char * base, int32_t n_experts, int32_t total_pairs, int32_t max_tiles) {
+     auto align64 = [](size_t v) { return (v + 63u) & ~size_t(63u); };
++    const size_t t_bytes = align64(static_cast<size_t>(max_tiles) * sizeof(int4));
+     size_t off = 0;
+     RouteScratch rs;
+     rs.counts     = reinterpret_cast<int32_t *>(base + off); off += align64(static_cast<size_t>(n_experts) * sizeof(int32_t));
+     rs.cursor     = reinterpret_cast<int32_t *>(base + off); off += align64(static_cast<size_t>(n_experts) * sizeof(int32_t));
+     rs.offsets    = reinterpret_cast<int32_t *>(base + off); off += align64(static_cast<size_t>(n_experts) * sizeof(int32_t));
+-    rs.n_tiles    = reinterpret_cast<int32_t *>(base + off);
+-    rs.claims     = rs.n_tiles + 4;                          off += align64(16 * sizeof(int32_t));
++    rs.n_tiles_w1 = reinterpret_cast<int32_t *>(base + off);
++    rs.claims_w1  = rs.n_tiles_w1 + 4;
++    rs.n_tiles_w2 = rs.n_tiles_w1 + 8;
++    rs.claims_w2  = rs.n_tiles_w1 + 12;                      off += align64(32 * sizeof(int32_t));
+     rs.bucket     = reinterpret_cast<int32_t *>(base + off); off += align64(static_cast<size_t>(total_pairs) * sizeof(int32_t));
+-    rs.tiles_cls0 = reinterpret_cast<int4    *>(base + off); off += align64(static_cast<size_t>(max_tiles) * sizeof(int4));
+-    rs.tiles_cls1 = reinterpret_cast<int4    *>(base + off); off += align64(static_cast<size_t>(max_tiles) * sizeof(int4));
+-    rs.tiles_cls2 = reinterpret_cast<int4    *>(base + off);
++    rs.tiles_w1_cls0 = reinterpret_cast<int4 *>(base + off); off += t_bytes;
++    rs.tiles_w1_cls1 = reinterpret_cast<int4 *>(base + off); off += t_bytes;
++    rs.tiles_w1_cls2 = reinterpret_cast<int4 *>(base + off); off += t_bytes;
++    rs.tiles_w2_full = reinterpret_cast<int4 *>(base + off); off += t_bytes;
++    rs.tiles_w2_part = reinterpret_cast<int4 *>(base + off); off += t_bytes;
++    rs.tiles_w2_all  = reinterpret_cast<int4 *>(base + off);
+     return rs;
+ }
+ 
+@@ -743,6 +1088,8 @@ static void launch_route_grouping(
+         const ggml_tensor * ids,
+         int32_t n_experts,
+         const RouteScratch & rs,
++        bool emit_w1,
++        bool emit_w2,
+         float * dst_for_zero,
+         int32_t dst_N,
+         int64_t dst_s1,
+@@ -760,10 +1107,18 @@ static void launch_route_grouping(
+         n_experts, n_expert_used, n_tokens, ids_s1);
+     CUDA_CHECK(cudaGetLastError());
+ 
+-    mxfp4_group_scan_tiles_kernel<<<1u, 256u, 0, stream>>>(
+-        rs.counts, rs.offsets, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2,
+-        rs.n_tiles, rs.claims, n_experts);
+-    CUDA_CHECK(cudaGetLastError());
++    if (emit_w1) {
++        mxfp4_group_scan_w1_3cls_kernel<<<1u, 256u, 0, stream>>>(
++            rs.counts, rs.offsets, rs.tiles_w1_cls0, rs.tiles_w1_cls1, rs.tiles_w1_cls2,
++            rs.n_tiles_w1, rs.claims_w1, n_experts);
++        CUDA_CHECK(cudaGetLastError());
++    }
++    if (emit_w2) {
++        mxfp4_group_scan_tiles_kernel<kW2TileRows><<<1u, 256u, 0, stream>>>(
++            rs.counts, emit_w1 ? nullptr : rs.offsets, rs.tiles_w2_full, rs.tiles_w2_part, rs.tiles_w2_all,
++            rs.n_tiles_w2, rs.claims_w2, n_experts);
++        CUDA_CHECK(cudaGetLastError());
++    }
+ 
+     mxfp4_group_scatter_kernel<<<n_blks, 256u, 0, stream>>>(
+         reinterpret_cast<const int32_t *>(ids->data), rs.offsets, rs.cursor, rs.bucket,
+@@ -872,34 +1227,35 @@ void ggml_cuda_nemochonk_moe_prefill_wmma(
+     const uint64_t y_s1 = dst->nb[1] / sizeof(float);
+     const uint64_t y_s2 = dst->nb[2] / sizeof(float);
+ 
+-    launch_route_grouping(ids, n_experts, rs, static_cast<float *>(dst->data), N, static_cast<int64_t>(y_s1), static_cast<int64_t>(y_s2), stream);
++    launch_route_grouping(ids, n_experts, rs, is_w1, !is_w1, static_cast<float *>(dst->data), N, static_cast<int64_t>(y_s1), static_cast<int64_t>(y_s2), stream);
+ 
++    const bool split_fp = (n_tokens >= 1536);
+     if (src1->type == GGML_TYPE_F32) {
+         const uint64_t x_s1 = src1->nb[1] / sizeof(float);
+         const uint64_t x_s2 = src1->nb[2] / sizeof(float);
+         if (is_w1) {
+-            launch_mxfp4_regw_classes<false, float, false, OUT_SCATTER_F32>(
++            launch_mxfp4_regw_w1_3cls<float, OUT_SCATTER_F32>(
+                 static_cast<const uint8_t *>(src0->data), static_cast<const float *>(src1->data), dst->data,
+-                rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2, rs.n_tiles, rs.claims,
++                rs.bucket, rs.tiles_w1_cls0, rs.tiles_w1_cls1, rs.tiles_w1_cls2, rs.n_tiles_w1, rs.claims_w1,
+                 N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, 0.0f, 0.0f, stream);
+         } else {
+-            launch_mxfp4_regw_classes<true, float, false, OUT_SCATTER_F32>(
++            launch_mxfp4_regw_w2_na7<float, false, OUT_SCATTER_F32>(
+                 static_cast<const uint8_t *>(src0->data), static_cast<const float *>(src1->data), dst->data,
+-                rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2, rs.n_tiles, rs.claims,
++                rs.bucket, rs.tiles_w2_full, rs.tiles_w2_part, rs.tiles_w2_all, rs.n_tiles_w2, rs.claims_w2, split_fp,
+                 N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, 0.0f, 0.0f, stream);
+         }
+     } else {
+         const uint64_t x_s1 = src1->nb[1] / sizeof(nv_bfloat16);
+         const uint64_t x_s2 = src1->nb[2] / sizeof(nv_bfloat16);
+         if (is_w1) {
+-            launch_mxfp4_regw_classes<false, nv_bfloat16, false, OUT_SCATTER_F32>(
++            launch_mxfp4_regw_w1_3cls<nv_bfloat16, OUT_SCATTER_F32>(
+                 static_cast<const uint8_t *>(src0->data), static_cast<const nv_bfloat16 *>(src1->data), dst->data,
+-                rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2, rs.n_tiles, rs.claims,
++                rs.bucket, rs.tiles_w1_cls0, rs.tiles_w1_cls1, rs.tiles_w1_cls2, rs.n_tiles_w1, rs.claims_w1,
+                 N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, 0.0f, 0.0f, stream);
+         } else {
+-            launch_mxfp4_regw_classes<true, nv_bfloat16, false, OUT_SCATTER_F32>(
++            launch_mxfp4_regw_w2_na7<nv_bfloat16, false, OUT_SCATTER_F32>(
+                 static_cast<const uint8_t *>(src0->data), static_cast<const nv_bfloat16 *>(src1->data), dst->data,
+-                rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2, rs.n_tiles, rs.claims,
++                rs.bucket, rs.tiles_w2_full, rs.tiles_w2_part, rs.tiles_w2_all, rs.n_tiles_w2, rs.claims_w2, split_fp,
+                 N, K, n_expert_used, ne11, x_s1, x_s2, y_s1, y_s2, 0.0f, 0.0f, stream);
+         }
+     }
+@@ -1030,36 +1386,37 @@ int ggml_cuda_try_fuse_nemochonk_moe_prefill_wmma(
+     const uint64_t down_y_s1 = down->nb[1] / sizeof(float);
+     const uint64_t down_y_s2 = down->nb[2] / sizeof(float);
+ 
+-    // 1. Single route-grouping pass shared across W1 and W2.
+-    launch_route_grouping(ids, n_experts, rs, static_cast<float *>(down->data), d_out, static_cast<int64_t>(down_y_s1), static_cast<int64_t>(down_y_s2), stream);
++    // 1. Parallel 256-thread longest-expert-first route-grouping pass (W1 3-class TM=16/32/48 + W2 NA=7 TM=112).
++    launch_route_grouping(
++        ids, n_experts, rs, true, true,
++        static_cast<float *>(down->data),
++        d_out, static_cast<int64_t>(down_y_s1), static_cast<int64_t>(down_y_s2), stream);
+ 
+-    // 2. W1 (16B-aligned chunk-major) F16 WMMA + fused clamped_relu2 -> bucket-sorted F16 h_bucket.
++    // 2. W1 (3-class NA=1/2/3, KC=128, DoubleBuf=true, UniformBase SGPR load_a, hw tanh) -> bucket-sorted F16 h_bucket.
+     const int32_t ne11 = static_cast<int32_t>(latent->ne[1]);
+     if (latent->type == GGML_TYPE_F32) {
+         const uint64_t x_s1 = latent->nb[1] / sizeof(float);
+         const uint64_t x_s2 = latent->nb[2] / sizeof(float);
+-        launch_mxfp4_regw_classes<false, float, false, OUT_BUCKET_F16_CLAMPED_RELU2>(
++        launch_mxfp4_regw_w1_3cls<float, OUT_BUCKET_F16_CLAMPED_RELU2>(
+             static_cast<const uint8_t *>(up_exps->data), static_cast<const float *>(latent->data), h_bucket,
+-            rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2, rs.n_tiles, rs.claims,
++            rs.bucket, rs.tiles_w1_cls0, rs.tiles_w1_cls1, rs.tiles_w1_cls2, rs.n_tiles_w1, rs.claims_w1,
+             d_ff, d_in, n_expert_used, ne11, x_s1, x_s2, static_cast<uint64_t>(d_ff), 0ull,
+             relu_clamp, inv_relu_clamp, stream);
+     } else {
+         const uint64_t x_s1 = latent->nb[1] / sizeof(nv_bfloat16);
+         const uint64_t x_s2 = latent->nb[2] / sizeof(nv_bfloat16);
+-        launch_mxfp4_regw_classes<false, nv_bfloat16, false, OUT_BUCKET_F16_CLAMPED_RELU2>(
++        launch_mxfp4_regw_w1_3cls<nv_bfloat16, OUT_BUCKET_F16_CLAMPED_RELU2>(
+             static_cast<const uint8_t *>(up_exps->data), static_cast<const nv_bfloat16 *>(latent->data), h_bucket,
+-            rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2, rs.n_tiles, rs.claims,
++            rs.bucket, rs.tiles_w1_cls0, rs.tiles_w1_cls1, rs.tiles_w1_cls2, rs.n_tiles_w1, rs.claims_w1,
+             d_ff, d_in, n_expert_used, ne11, x_s1, x_s2, static_cast<uint64_t>(d_ff), 0ull,
+             relu_clamp, inv_relu_clamp, stream);
+     }
+ 
+-    // Reset claims for W2 (reuse identical tiles & bucket!).
+-    CUDA_CHECK(cudaMemsetAsync(rs.claims, 0, 6 * sizeof(int32_t), stream));
+-
+-    // 3. W2 (pair-plane + Transpose4 + ReLU^2 zero-block skip) reading contiguous bucket-sorted F16 h_bucket -> scatter F32 down->data.
+-    launch_mxfp4_regw_classes<true, _Float16, true, OUT_SCATTER_F32>(
++    // 3. W2 (NA=7 TM=112, KC=64, DoubleBuf=true, 32.7 KB LDS, 1x weight reads on ~85% of experts!) -> scatter F32 down->data.
++    const bool split_fp = (n_tokens >= 1536);
++    launch_mxfp4_regw_w2_na7<_Float16, true, OUT_SCATTER_F32>(
+         static_cast<const uint8_t *>(down_exps->data), h_bucket, down->data,
+-        rs.bucket, rs.tiles_cls0, rs.tiles_cls1, rs.tiles_cls2, rs.n_tiles, rs.claims,
++        rs.bucket, rs.tiles_w2_full, rs.tiles_w2_part, rs.tiles_w2_all, rs.n_tiles_w2, rs.claims_w2, split_fp,
+         d_out, d_ff, n_expert_used, 1, static_cast<uint64_t>(d_ff), 0ull, down_y_s1, down_y_s2,
+         0.0f, 0.0f, stream);
+ 
+-- 
+2.98.0
+
