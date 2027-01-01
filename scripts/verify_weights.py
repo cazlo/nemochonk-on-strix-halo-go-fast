@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Supply-chain provenance & architecture verifier for NemoChonk-Nano-95B-A7B-Preview GGUFs.
+"""Supply-chain provenance & architecture verifier for NemoChonk (Nano-95B & Flash-422B) GGUFs.
 
 Zero external dependencies (Python 3 stdlib only).
 
@@ -35,17 +35,29 @@ TRUSTED_REPOS = frozenset({
     "mistralai/NemoChonk-Nano-95B-A7B-Preview",
     "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
     "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+    "unsloth/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+    "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
 })
 
-EXPECTED_ARCH = {
-    "dim": 3072,
-    "n_routed_experts": 512,
-    "latent": 768,
-    "vocab_size": 262144,
-    "sublayers_total": 72,
-    "trunk_blocks": 44,
-    "mtp_blocks": 1,
+ARCH_SPECS = {
+    "nano-95b": {
+        "dim": 3072,
+        "n_routed_experts": 512,
+        "latent": 768,
+        "vocab_size": 262144,
+        "valid_block_counts": (40, 44, 45, 72),
+    },
+    "flash-422b": {
+        "dim": 5632,
+        "n_routed_experts": 512,
+        "latent": 1536,
+        "vocab_size": 262144,
+        "valid_block_counts": (52, 56, 57, 92, 93),
+    },
 }
+
+EXPECTED_ARCH = ARCH_SPECS["nano-95b"]
 
 # GGUF metadata value types (gguf.h)
 GGUF_TYPE_UINT8 = 0
@@ -263,8 +275,9 @@ def classify_tensor_family(name: str) -> str:
 def verify_architecture(
     ggufs: list[dict[str, Any]],
     mode: str,
+    variant: str = "auto",
 ) -> tuple[list[str], list[str], dict[str, Any]]:
-    """Verify NemoChonk-Nano-95B-A7B-Preview exact architecture dims across shard(s)."""
+    """Verify NemoChonk (Nano-95B or Flash-422B) exact architecture dims across shard(s)."""
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -294,33 +307,54 @@ def verify_architecture(
     )
     vocab_size = vocab_tokens or vocab_meta
 
+    if variant == "auto":
+        if dim == ARCH_SPECS["flash-422b"]["dim"] or "422b" in Path(ggufs[0]["path"]).name.lower():
+            variant = "flash-422b"
+        else:
+            variant = "nano-95b"
+    spec = ARCH_SPECS[variant]
+
     # Auto-detect full vs mtp drafter
     if mode == "auto":
-        if block_count == 1 or "mtp" in Path(ggufs[0]["path"]).name.lower():
+        if block_count in (1, 2, 3) or "mtp" in Path(ggufs[0]["path"]).name.lower():
             mode = "mtp"
         else:
             mode = "full"
 
-    # 1. dim == 3072
-    if dim != EXPECTED_ARCH["dim"]:
-        errors.append(f"embedding_length={dim} != expected {EXPECTED_ARCH['dim']}")
+    # 1. dim check
+    if dim != spec["dim"]:
+        errors.append(f"embedding_length={dim} != expected {spec['dim']} ({variant})")
 
     # 2. vocab_size == 262144
-    if vocab_size is not None and vocab_size != EXPECTED_ARCH["vocab_size"]:
-        errors.append(f"vocab_size={vocab_size} != expected {EXPECTED_ARCH['vocab_size']}")
+    if vocab_size is not None and vocab_size != spec["vocab_size"]:
+        errors.append(f"vocab_size={vocab_size} != expected {spec['vocab_size']}")
     elif vocab_size is None and mode == "full":
         errors.append("vocab_size missing in GGUF metadata (expected 262144)")
 
     # Cross-check token_embd / output.weight dims if present (strip trailing singleton dims)
+    d2t_vocab: int | None = None
+    if mode == "mtp" and "d2t" in tensor_map:
+        d2t_t = tensor_map["d2t"]
+        d2t_dims = list(d2t_t["dims"])
+        while len(d2t_dims) > 1 and d2t_dims[-1] == 1:
+            d2t_dims.pop()
+        if len(d2t_dims) == 1 and d2t_t["type_name"] == "I32" and 1 <= d2t_dims[0] <= spec["vocab_size"]:
+            d2t_vocab = d2t_dims[0]
+        else:
+            errors.append(
+                f"tensor d2t invalid: dims={d2t_t['dims']} type={d2t_t['type_name']} (expected 1D I32 with 1 <= n <= {spec['vocab_size']})"
+            )
+
     for tname in ("token_embd.weight", "output.weight"):
         if tname in tensor_map:
             dims = [d for d in tensor_map[tname]["dims"] if d != 1]
-            if sorted(dims) != sorted([EXPECTED_ARCH["dim"], EXPECTED_ARCH["vocab_size"]]):
+            expected_vocab = d2t_vocab if (tname == "output.weight" and d2t_vocab is not None) else spec["vocab_size"]
+            if sorted(dims) != sorted([spec["dim"], expected_vocab]):
                 errors.append(
-                    f"tensor {tname} dims={tensor_map[tname]['dims']} != expected [{EXPECTED_ARCH['dim']}, {EXPECTED_ARCH['vocab_size']}]"
+                    f"tensor {tname} dims={tensor_map[tname]['dims']} != expected [{spec['dim']}, {expected_vocab}]"
                 )
 
-    # 3. block_count (40 in Unsloth GGUF, or 44/45/72 depending on encoding; 1 for standalone MTP)
+    # 3. block_count
     block_indices = sorted({
         int(m.group(1))
         for t in all_tensors
@@ -328,19 +362,19 @@ def verify_architecture(
     })
     expert_latent = get_arch_kv("expert_latent_length") or get_arch_kv("latent_length")
     if mode == "full":
-        if block_count not in (40, 44, 45, 72):
+        if block_count not in spec["valid_block_counts"]:
             errors.append(
-                f"block_count={block_count} not in expected NemoChonk set {{40, 44, 45, 72}}"
+                f"block_count={block_count} not in expected {variant} set {spec['valid_block_counts']}"
             )
-        if expert_count != EXPECTED_ARCH["n_routed_experts"]:
+        if expert_count != spec["n_routed_experts"]:
             errors.append(
-                f"expert_count={expert_count} != expected {EXPECTED_ARCH['n_routed_experts']}"
+                f"expert_count={expert_count} != expected {spec['n_routed_experts']}"
             )
-        if expert_latent is not None and expert_latent != EXPECTED_ARCH["latent"]:
+        if expert_latent is not None and expert_latent != spec["latent"]:
             errors.append(
-                f"expert_latent_length={expert_latent} != expected {EXPECTED_ARCH['latent']}"
+                f"expert_latent_length={expert_latent} != expected {spec['latent']}"
             )
-        # Cross-check MoE expert tensor shapes (must contain 512 experts & 768 latent)
+        # Cross-check MoE expert tensor shapes (must contain 512 experts & expected latent)
         exp_tensors = [t for t in all_tensors if "_exps.weight" in t["name"]]
         if not exp_tensors:
             errors.append("No MoE expert tensors (*_exps.weight) found in full model")
@@ -348,19 +382,19 @@ def verify_architecture(
             bad_exp = []
             for t in exp_tensors[:12]:
                 dims = t["dims"]
-                if EXPECTED_ARCH["n_routed_experts"] not in dims or EXPECTED_ARCH["latent"] not in dims:
+                if spec["n_routed_experts"] not in dims or spec["latent"] not in dims:
                     bad_exp.append(f"{t['name']}:{dims}")
             if bad_exp:
                 errors.append(
-                    f"MoE expert tensor dims mismatch (expected 512 experts & 768 latent): {bad_exp}"
+                    f"MoE expert tensor dims mismatch (expected {spec['n_routed_experts']} experts & {spec['latent']} latent): {bad_exp}"
                 )
     elif mode == "mtp":
-        if len(block_indices) not in (1, 2):
+        if len(block_indices) not in (1, 2, 3, 4):
             errors.append(
-                f"MTP drafter distinct_blk_indices={len(block_indices)} (block_count={block_count}) != expected 1 (or 2)"
+                f"MTP drafter distinct_blk_indices={len(block_indices)} (block_count={block_count}) != expected 1..4"
             )
-        if expert_count is not None and expert_count != EXPECTED_ARCH["n_routed_experts"]:
-            warnings.append(f"MTP expert_count={expert_count} (trunk has 512)")
+        if expert_count is not None and expert_count != spec["n_routed_experts"]:
+            warnings.append(f"MTP expert_count={expert_count} (trunk has {spec['n_routed_experts']})")
 
     # Quantization distribution by tensor family
     family_quants: dict[str, Counter[str]] = defaultdict(Counter)
@@ -369,6 +403,7 @@ def verify_architecture(
         family_quants[fam][t["type_name"]] += 1
 
     summary = {
+        "variant": variant,
         "mode": mode,
         "architecture": arch,
         "embedding_length": dim,
@@ -378,6 +413,7 @@ def verify_architecture(
         "n_routed_experts": expert_count,
         "expert_feed_forward_length": expert_ffn,
         "vocab_size": vocab_size,
+        "d2t_vocab_size": d2t_vocab,
         "total_tensors": len(all_tensors),
         "quant_by_family": {k: dict(v) for k, v in sorted(family_quants.items())},
     }
@@ -451,6 +487,7 @@ def main() -> int:
     ap.add_argument("ggufs", nargs="+", type=Path, help="Path(s) to GGUF file(s) (all shards if split)")
     ap.add_argument("--repo", help="Source HF repository ID (enforced against trusted allowlist)")
     ap.add_argument("--mode", choices=["auto", "full", "mtp"], default="auto")
+    ap.add_argument("--variant", choices=["auto", "nano-95b", "flash-422b"], default="auto")
     ap.add_argument(
         "--lfs-pointer",
         action="append",
@@ -559,7 +596,7 @@ def main() -> int:
                 errors.append(f"Failed to parse GGUF {gpath}: {exc}")
 
     if parsed_ggufs:
-        arch_errs, arch_warns, arch_summary = verify_architecture(parsed_ggufs, args.mode)
+        arch_errs, arch_warns, arch_summary = verify_architecture(parsed_ggufs, args.mode, args.variant)
         errors.extend(arch_errs)
         warnings.extend(arch_warns)
         receipt["architecture"] = arch_summary

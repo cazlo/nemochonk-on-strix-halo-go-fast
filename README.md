@@ -4,9 +4,9 @@ Custom HIP/ROCm kernel and runtime patch stack for running **Mistral NemoChonk-N
 
 Built on top of upstream `ggml-org/llama.cpp` `master` @ `4a1463166` (`b13844`) through **`nemochonk-w4-integrated` (`576ca14da`)**.
 
-- **Patch Series (29 patches, `git am` verified)**: [`patches/SERIES.md`](patches/SERIES.md)
+- **Patch Series (30 patches, `git am` verified)**: [`patches/SERIES.md`](patches/SERIES.md)
 - **Agent Guide & Conventions**: [`AGENTS.md`](AGENTS.md)
-- **Research & Engineering Docs**: [`docs/research/nemochonk-95b-gfx1151-handoff-spec.md`](docs/research/nemochonk-95b-gfx1151-handoff-spec.md) | [`docs/research/findings-and-roofline.md`](docs/research/findings-and-roofline.md)
+- **Research & Engineering Docs**: [`docs/research/nemochonk-95b-gfx1151-handoff-spec.md`](docs/research/nemochonk-95b-gfx1151-handoff-spec.md) | [`docs/research/findings-and-roofline.md`](docs/research/findings-and-roofline.md) | [`docs/research/flash-422b-rpc-bringup.md`](docs/research/flash-422b-rpc-bringup.md)
 - **Full Verification Receipts**: [`results/SUMMARY.md`](results/SUMMARY.md)
 
 ---

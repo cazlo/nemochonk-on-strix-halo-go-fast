@@ -1,0 +1,2919 @@
+From 9024c51c53406e7ea2a98aa920dd84ab1d812bad Mon Sep 17 00:00:00 2001
+From: NemoChonk Strix Halo Contributors <noreply@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:29:00 -0800
+Subject: [PATCH] hip(gfx1151): generalize Wave 1-4 kernels for Flash-422B
+ (HC-5632, BF16 HC_WRITE, GQA-32, Indexer-8H, HeadScreen-5632, MoE RegW
+ 1536x7168, persistent-RPC & layout_epoch)
+
+---
+ ggml/src/ggml-cuda/fattn-gqa16-d256.cu        |  81 ++-
+ ggml/src/ggml-cuda/fusion.cu                  |  45 +-
+ ggml/src/ggml-cuda/ggml-cuda.cu               |  53 ++
+ ggml/src/ggml-cuda/hc_residual.cu             | 496 +++++++++++-------
+ ggml/src/ggml-cuda/hc_residual.cuh            |   5 +-
+ ggml/src/ggml-cuda/lightning-indexer.cu       |  23 +-
+ ggml/src/ggml-cuda/mm.cu                      |  13 +-
+ ggml/src/ggml-cuda/nemochonk_head_screen.cuh  | 190 +++++--
+ ggml/src/ggml-cuda/nemochonk_indexer.cu       | 224 ++++----
+ ggml/src/ggml-cuda/nemochonk_indexer.cuh      |   2 +-
+ ggml/src/ggml-cuda/nemochonk_moe.cu           | 114 ++--
+ .../ggml-cuda/nemochonk_moe_prefill_wmma.cu   |  51 +-
+ ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh | 230 ++++++--
+ 13 files changed, 999 insertions(+), 528 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu b/ggml/src/ggml-cuda/fattn-gqa16-d256.cu
+index 4f9798f..f130187 100644
+--- a/ggml/src/ggml-cuda/fattn-gqa16-d256.cu
++++ b/ggml/src/ggml-cuda/fattn-gqa16-d256.cu
+@@ -43,8 +43,9 @@ struct Gqa16D256SparseLds {
+ };
+ #endif
+ 
+-// Zero-spill GQA-16 D=256 WMMA FlashAttention with FP32 accumulation on RDNA 3.5.
+-// Supports NQ = 16 * NKV (including NemoChonk MQA: NQ=16, NKV=1), dense & sparse
++// Zero-spill GQA-16*k D=256 WMMA FlashAttention with FP32 accumulation on RDNA 3.5.
++// Supports NQ = 16 * k * NKV (e.g. GQA 16:1 and Flash-422B 32:1) by tiling query heads
++// into groups of 16 along gridDim.y sharing the same KV head, dense & sparse
+ // top-2048 masks (skipping all-masked 16-key blocks in 1 vector load before K/V loads),
+ // and optional indirect kv_rows (dst->src[5]).
+ // 2 channel-waves per query row (cw=0,1; 128 dims/wave -> qf[8] + o[8] = ~150 VGPRs, 0 spills).
+@@ -62,6 +63,7 @@ gqa16_d256_fa_hip_kernel(
+         const uint32_t n_q,
+         const uint32_t n_kv,
+         const uint32_t n_kv_head,
++        const uint32_t n_q_groups,
+         const uint32_t n_stream,
+         const uint32_t n_split,
+         const uint64_t q_s1,
+@@ -94,14 +96,16 @@ gqa16_d256_fa_hip_kernel(
+     const uint32_t h_local     = lane & 15u;  // 0..15 (16 Q heads per KV head)
+     const uint32_t hi_half     = lane >> 4;   // 0 or 1
+ 
+-    const uint32_t kv_head  = (n_kv_head == 1u) ? 0u : (gy % n_kv_head);
+-    const uint32_t stream   = min((n_kv_head == 1u) ? gy : (gy / n_kv_head), n_stream - 1u);
+-    const uint32_t n_q_head = n_kv_head * 16u;
++    const uint32_t n_q_groups_total = n_kv_head * n_q_groups;
++    const uint32_t g_in_stream      = (n_q_groups_total == 1u) ? 0u : (gy % n_q_groups_total);
++    const uint32_t stream           = min((n_q_groups_total == 1u) ? gy : (gy / n_q_groups_total), n_stream - 1u);
++    const uint32_t kv_head          = (n_kv_head == 1u) ? 0u : ((n_q_groups == 1u) ? g_in_stream : (g_in_stream / n_q_groups));
++    const uint32_t n_q_head         = n_q_groups_total * 16u;
+ 
+     const uint32_t q_row_raw = gx * (uint32_t) T + row_in_tile;
+     const bool     q_real    = (q_row_raw < n_q);
+     const uint32_t q_row     = min(q_row_raw, n_q - 1u);
+-    const uint32_t q_head    = kv_head * 16u + h_local;
++    const uint32_t q_head    = g_in_stream * 16u + h_local;
+ 
+     // Deterministic split-K range strictly clamped to per-(tile, stream) visible [blk_min, blk_max) bounds.
+     const uint2 bounds        = kv_bounds_blks[gx * n_stream + stream];
+@@ -441,7 +445,7 @@ gqa16_d256_fa_hip_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(q_buf, k_buf, v_buf, mask_buf, kv_rows_buf, kv_bounds_blks, out_buf, ml_buf,
+-                     n_q, n_kv, n_kv_head, n_stream, n_split,
++                     n_q, n_kv, n_kv_head, n_q_groups, n_stream, n_split,
+                      q_s1, q_s2, q_s3, k_s1, k_s2, k_s3, v_s1, v_s2, v_s3, m_s1, m_s3, kv_rows_s1, sm_scale);
+     NO_DEVICE_CODE;
+ #endif
+@@ -656,6 +660,7 @@ gqa16_d256_fa_sparse_hip_kernel(
+         const uint32_t n_q_total,
+         const uint32_t n_kv,
+         const uint32_t n_kv_head,
++        const uint32_t n_q_groups,
+         const uint32_t n_stream,
+         const uint32_t n_split,
+         const uint64_t q_s1,
+@@ -684,11 +689,13 @@ gqa16_d256_fa_sparse_hip_kernel(
+     const uint32_t h_local = lane & 15u;
+     const uint32_t hi_half = lane >> 4;
+ 
+-    const uint32_t kv_head  = (n_kv_head == 1u) ? 0u : (gy % n_kv_head);
+-    const uint32_t stream   = min((n_kv_head == 1u) ? gy : (gy / n_kv_head), n_stream - 1u);
+-    const uint32_t n_q_head = n_kv_head * 16u;
+-    const uint32_t q_row    = r0 + rq;
+-    const uint32_t q_head   = kv_head * 16u + h_local;
++    const uint32_t n_q_groups_total = n_kv_head * n_q_groups;
++    const uint32_t g_in_stream      = (n_q_groups_total == 1u) ? 0u : (gy % n_q_groups_total);
++    const uint32_t stream           = min((n_q_groups_total == 1u) ? gy : (gy / n_q_groups_total), n_stream - 1u);
++    const uint32_t kv_head          = (n_kv_head == 1u) ? 0u : ((n_q_groups == 1u) ? g_in_stream : (g_in_stream / n_q_groups));
++    const uint32_t n_q_head         = n_q_groups_total * 16u;
++    const uint32_t q_row            = r0 + rq;
++    const uint32_t q_head           = g_in_stream * 16u + h_local;
+ 
+     const uint32_t row_idx    = stream * n_q_chunk + rq;
+     const uint32_t meta       = vis_cnt_buf[row_idx];
+@@ -1012,7 +1019,7 @@ gqa16_d256_fa_sparse_hip_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(q_buf, k_buf, v_buf, mask_buf, vis_cnt_buf, vis_idx_buf, out_buf, ml_buf,
+-                     r0, n_q_chunk, n_q_total, n_kv, n_kv_head, n_stream, n_split,
++                     r0, n_q_chunk, n_q_total, n_kv, n_kv_head, n_q_groups, n_stream, n_split,
+                      q_s1, q_s2, q_s3, k_s1, k_s2, k_s3, v_s1, v_s2, v_s3, m_s1, m_s3, sm_scale);
+     NO_DEVICE_CODE;
+ #endif
+@@ -1023,8 +1030,26 @@ static bool match_impl(
+         const ggml_tensor * dst,
+         LaunchConfig & cfg,
+         bool check_ptrs) {
+-    static constexpr ShapeSpec spec = {
+-        /*D*/ D, /*gqa_ratio*/ GQA_RATIO,
++    if (!dst || !dst->src[0] || !dst->src[1]) {
++        return false;
++    }
++    const int64_t NQ_raw  = dst->src[0]->ne[2];
++    const int64_t NKV_raw = dst->src[1]->ne[2];
++    if (NKV_raw < 1 || NQ_raw < GQA_RATIO || (NQ_raw % NKV_raw) != 0) {
++        return false;
++    }
++    const int64_t gqa_ratio = NQ_raw / NKV_raw;
++    if ((gqa_ratio % GQA_RATIO) != 0 || gqa_ratio > INT32_MAX) {
++        return false;
++    }
++    // Ensure gridDim.y = (NQ / 16) * S fits in 16-bit grid dimension limit (65535) for S <= 16.
++    const int64_t n_q_groups_total_raw = NQ_raw / GQA_RATIO;
++    if (n_q_groups_total_raw > 65535 / 16) {
++        return false;
++    }
++
++    const ShapeSpec spec = {
++        /*D*/ D, /*gqa_ratio*/ (int) gqa_ratio,
+         /*min_R*/ 1, /*max_R*/ 4096,
+         /*min_L*/ 16, /*max_L*/ 262144,
+         /*max_S*/ 16
+@@ -1034,9 +1059,10 @@ static bool match_impl(
+     }
+ 
+     // Keep T=4 (WG=256, 24.8 KB LDS, 2 WG/WGP) for R <= 16 (fixes M=8 5.9x regression vs T=8 WG=512 33 KB LDS).
+-    const int T    = (cfg.R <= 16u) ? 4 : 8;
+-    const int N    = (int) ((cfg.R + (uint32_t) T - 1u) / (uint32_t) T);
+-    const int base = (int) cfg.S * N * (int) cfg.NKV;
++    const int T = (cfg.R <= 16u) ? 4 : 8;
++    const int N = (int) ((cfg.R + (uint32_t) T - 1u) / (uint32_t) T);
++    const uint32_t n_q_groups_total = cfg.NQ / (uint32_t) GQA_RATIO;
++    const int base = (int) (cfg.S * (uint32_t) N * n_q_groups_total);
+     // Target 40 concurrent workgroups on gfx1151 (20 WGPs / 40 CUs).
+     int P = std::max(1, (40 + base - 1) / base);
+     const int max_p = std::max(1, (int) (cfg.L / 16u));
+@@ -1089,6 +1115,9 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
+     const ggml_tensor * mask    = dst->src[3];
+     const ggml_tensor * kv_rows = dst->src[5];
+ 
++    const uint32_t n_q_groups       = cfg.NQ / (cfg.NKV * (uint32_t) gqa16_d256_fa::GQA_RATIO);
++    const uint32_t n_q_groups_total = cfg.NKV * n_q_groups;
++
+     // Sparse-gather path for long context (L > 4096, L <= 65536, no external kv_rows):
+     // compacts visible key indices per query row so top-2048 sparse masks skip 4-8x dense masked KV tiles.
+     // At L <= 4096, the 8-row/WG dense kernel is faster and needs no vis_idx scratch.
+@@ -1097,8 +1126,8 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
+         const size_t align256 = 256;
+         auto align_up_256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+ 
+-        // Compute split-K P for sparse kernel (1 query row per WG -> base = S * R * NKV).
+-        const int base = (int) (cfg.S * cfg.R * cfg.NKV);
++        // Compute split-K P for sparse kernel (1 query row per WG -> base = S * R * n_q_groups_total).
++        const int base = (int) (cfg.S * cfg.R * n_q_groups_total);
+         int P = std::max(1, (40 + base - 1) / base);
+         const int max_p = std::max(1, (int) (gqa16_d256_fa::SPARSE_MAX_VIS / 16u));
+         if (P > max_p) {
+@@ -1156,7 +1185,7 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
+                     cfg.m_s1, cfg.m_s3);
+                 CUDA_CHECK(cudaGetLastError());
+ 
+-                const dim3 fa_grid(r_chunk, cfg.NKV * cfg.S, (unsigned int) P);
++                const dim3 fa_grid(r_chunk, n_q_groups_total * cfg.S, (unsigned int) P);
+                 const dim3 fa_block(64u, 1u, 1u);
+                 gqa16_d256_fa::gqa16_d256_fa_sparse_hip_kernel<<<fa_grid, fa_block, 0, stream>>>(
+                     (const float *) Q->data,
+@@ -1165,7 +1194,7 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
+                     (const _Float16 *) mask->data,
+                     vis_cnt_buf, vis_idx_buf,
+                     out_buf, ml_buf,
+-                    r0, r_chunk, cfg.R, cfg.L, cfg.NKV, cfg.S, (uint32_t) P,
++                    r0, r_chunk, cfg.R, cfg.L, cfg.NKV, n_q_groups, cfg.S, (uint32_t) P,
+                     cfg.q_s1, cfg.q_s2, cfg.q_s3,
+                     cfg.k_s1, cfg.k_s2, cfg.k_s3,
+                     cfg.v_s1, cfg.v_s2, cfg.v_s3,
+@@ -1202,9 +1231,9 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
+     // 1. Scan mask for strict [blk_min, blk_max) bounds per (query_tile, stream) on device.
+     ggml_cuda_fattn_gqa::launch_scan_kv_bounds(mask, kv_bounds_blks, cfg, stream);
+ 
+-    // 2. Main GQA-16 D=256 grouped attention kernel.
++    // 2. Main GQA-16*k D=256 grouped attention kernel.
+     {
+-        const dim3 grid((unsigned int) cfg.N, (unsigned int) (cfg.NKV * cfg.S), (unsigned int) cfg.P);
++        const dim3 grid((unsigned int) cfg.N, (unsigned int) (n_q_groups_total * cfg.S), (unsigned int) cfg.P);
+         const dim3 block((unsigned int) (64 * cfg.T), 1u, 1u);
+         const int32_t * kv_rows_ptr = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
+         if (cfg.T == 4) {
+@@ -1216,7 +1245,7 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
+                 kv_rows_ptr,
+                 kv_bounds_blks,
+                 out_buf, ml_buf,
+-                cfg.R, cfg.L, cfg.NKV, cfg.S, (uint32_t) cfg.P,
++                cfg.R, cfg.L, cfg.NKV, n_q_groups, cfg.S, (uint32_t) cfg.P,
+                 cfg.q_s1, cfg.q_s2, cfg.q_s3,
+                 cfg.k_s1, cfg.k_s2, cfg.k_s3,
+                 cfg.v_s1, cfg.v_s2, cfg.v_s3,
+@@ -1232,7 +1261,7 @@ bool ggml_cuda_fattn_gqa16_d256_try(ggml_backend_cuda_context & ctx, ggml_tensor
+                 kv_rows_ptr,
+                 kv_bounds_blks,
+                 out_buf, ml_buf,
+-                cfg.R, cfg.L, cfg.NKV, cfg.S, (uint32_t) cfg.P,
++                cfg.R, cfg.L, cfg.NKV, n_q_groups, cfg.S, (uint32_t) cfg.P,
+                 cfg.q_s1, cfg.q_s2, cfg.q_s3,
+                 cfg.k_s1, cfg.k_s2, cfg.k_s3,
+                 cfg.v_s1, cfg.v_s2, cfg.v_s3,
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 06d9ce7..094778f 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2750,7 +2750,7 @@ static bool ggml_cuda_match_hc_read_rms_norm(const ggml_cgraph * cgraph, int i,
+     }
+     const ggml_tensor * weights = sum->src[0];
+     const ggml_tensor * streams = sum->src[1];
+-    if (weights->type != GGML_TYPE_F32 || streams->type != GGML_TYPE_F32 || sum->type != GGML_TYPE_F32) {
++    if ((weights->type != GGML_TYPE_F32 && weights->type != GGML_TYPE_BF16) || streams->type != GGML_TYPE_F32 || sum->type != GGML_TYPE_F32) {
+         return false;
+     }
+     if (weights->ne[0] != 3 || weights->ne[1] != 1 || weights->ne[2] != 1 || weights->ne[3] != 1) {
+@@ -2886,7 +2886,7 @@ static bool ggml_cuda_match_hc_write(const ggml_cgraph * cgraph, int i, ggml_cud
+     auto is_mix_mm = [](const ggml_tensor * mm) -> bool {
+         const ggml_tensor * a = mm->src[0];
+         const ggml_tensor * b = mm->src[1];
+-        return a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
++        return (a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_BF16) && b->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
+                a->ne[0] == 3 && a->ne[1] == 3 && a->ne[2] == 1 && a->ne[3] == 1 &&
+                b->ne[0] == 3 && b->ne[2] == 1 && b->ne[3] == 1;
+@@ -2894,7 +2894,7 @@ static bool ggml_cuda_match_hc_write(const ggml_cgraph * cgraph, int i, ggml_cud
+     auto is_upd_mm = [](const ggml_tensor * mm) -> bool {
+         const ggml_tensor * a = mm->src[0];
+         const ggml_tensor * b = mm->src[1];
+-        return a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
++        return (a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_BF16) && b->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
+                a->ne[0] == 1 && a->ne[1] == 3 && a->ne[2] == 1 && a->ne[3] == 1 &&
+                b->ne[0] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
+@@ -2961,12 +2961,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+                     return env != nullptr && atoi(env) != 0;
+                 }();
+                 if (!disable_hc_wr_fuse && hc_write.last_idx + 1 < cgraph->n_nodes) {
++                    int r1_idx = hc_write.last_idx + 1;
++                    while (r1_idx < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[r1_idx])) {
++                        ++r1_idx;
++                    }
+                     ggml_cuda_hc_read_match hc_read1;
+-                    if (ggml_cuda_match_hc_read_rms_norm(cgraph, hc_write.last_idx + 1, hc_read1) &&
++                    // [TAG_CONVERT_SCRATCH] convert_scratch is attached unconditionally for MMVQ (batch <= MMVQ_MAX_BATCH_SIZE)
++                    // regardless of runtime n_tokens; for ne[1] > MMVQ_MAX_BATCH_SIZE neither hc_read_rms_norm nor MMVQ uses it.
++                    if (r1_idx < cgraph->n_nodes &&
++                        ggml_cuda_match_hc_read_rms_norm(cgraph, r1_idx, hc_read1) &&
+                         hc_read1.streams == hc_write.dst &&
+                         hc_read1.dst->ne[1] >= 17 &&
+-                        hc_read1.dst->ne[0] <= 4096 && (hc_read1.dst->ne[0] & 3) == 0 &&
+-                        ggml_cuda_convert_scratch(hc_read1.dst) == nullptr &&
++                        hc_read1.dst->ne[0] <= GGML_CUDA_HC_MAX_EMBD && (hc_read1.dst->ne[0] & 3) == 0 &&
++                        (ggml_cuda_convert_scratch(hc_read1.dst) == nullptr || hc_read1.dst->ne[1] > MMVQ_MAX_BATCH_SIZE) &&
+                         !ggml_cuda_tensors_overlap(hc_write.mix, hc_read1.dst) &&
+                         !ggml_cuda_tensors_overlap(hc_write.weights, hc_read1.dst) &&
+                         !ggml_cuda_tensors_overlap(hc_write.streams, hc_read1.dst) &&
+@@ -2974,14 +2981,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+                         !ggml_cuda_tensors_overlap(hc_write.dst, hc_read1.dst) &&
+                         !ggml_cuda_tensors_overlap(hc_read1.weights, hc_read1.dst) &&
+                         (!hc_read1.norm_w || !ggml_cuda_tensors_overlap(hc_read1.norm_w, hc_read1.dst))) {
++                        int r2_idx = hc_read1.last_idx + 1;
++                        while (r2_idx < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[r2_idx])) {
++                            ++r2_idx;
++                        }
+                         ggml_cuda_hc_read_match hc_read2;
+                         bool has_read2 = false;
+-                        if (hc_read1.last_idx + 1 < cgraph->n_nodes &&
+-                            ggml_cuda_match_hc_read_rms_norm(cgraph, hc_read1.last_idx + 1, hc_read2) &&
++                        if (r2_idx < cgraph->n_nodes &&
++                            ggml_cuda_match_hc_read_rms_norm(cgraph, r2_idx, hc_read2) &&
+                             hc_read2.streams == hc_write.dst &&
+                             hc_read2.dst->ne[0] == hc_read1.dst->ne[0] &&
+                             hc_read2.dst->ne[1] == hc_read1.dst->ne[1] &&
+-                            ggml_cuda_convert_scratch(hc_read2.dst) == nullptr &&
++                            (ggml_cuda_convert_scratch(hc_read2.dst) == nullptr || hc_read2.dst->ne[1] > MMVQ_MAX_BATCH_SIZE) &&
+                             !ggml_cuda_tensors_overlap(hc_write.mix, hc_read2.dst) &&
+                             !ggml_cuda_tensors_overlap(hc_write.weights, hc_read2.dst) &&
+                             !ggml_cuda_tensors_overlap(hc_write.streams, hc_read2.dst) &&
+@@ -3779,9 +3790,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hc_write.streams), hc_write.dst);
+                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hc_write.update), hc_write.dst);
+                 int next_i = hc_write.last_idx;
++                int r1_idx = hc_write.last_idx + 1;
++                while (r1_idx < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[r1_idx])) {
++                    ++r1_idx;
++                }
+                 ggml_cuda_hc_read_match hc_read1;
+-                if (hc_write.last_idx + 1 < cgraph->n_nodes &&
+-                    ggml_cuda_match_hc_read_rms_norm(cgraph, hc_write.last_idx + 1, hc_read1) &&
++                if (r1_idx < cgraph->n_nodes &&
++                    ggml_cuda_match_hc_read_rms_norm(cgraph, r1_idx, hc_read1) &&
+                     hc_read1.streams == hc_write.dst) {
+                     for (const ggml_tensor * t : { hc_write.mix, hc_write.weights, hc_write.streams, hc_write.update,
+                                                    (const ggml_tensor *) hc_write.dst, hc_read1.weights, hc_read1.norm_w }) {
+@@ -3790,9 +3805,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+                         }
+                     }
+                     next_i = hc_read1.last_idx;
++                    int r2_idx = hc_read1.last_idx + 1;
++                    while (r2_idx < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[r2_idx])) {
++                        ++r2_idx;
++                    }
+                     ggml_cuda_hc_read_match hc_read2;
+-                    if (hc_read1.last_idx + 1 < cgraph->n_nodes &&
+-                        ggml_cuda_match_hc_read_rms_norm(cgraph, hc_read1.last_idx + 1, hc_read2) &&
++                    if (r2_idx < cgraph->n_nodes &&
++                        ggml_cuda_match_hc_read_rms_norm(cgraph, r2_idx, hc_read2) &&
+                         hc_read2.streams == hc_write.dst) {
+                         for (const ggml_tensor * t : { hc_write.mix, hc_write.weights, hc_write.streams, hc_write.update,
+                                                        (const ggml_tensor *) hc_write.dst, hc_read1.weights, hc_read1.norm_w,
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 6fa12e9..6e46921 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1,4 +1,6 @@
+ #include "ggml-cuda.h"
++#include "nemochonk_mxfp4_layout.cuh"
++#include "nemochonk_head_screen.cuh"
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+ 
+@@ -1033,10 +1035,43 @@ static std::mutex ggml_cuda_lock;
+ static std::condition_variable ggml_cuda_lock_cv;
+ static std::atomic<int> ggml_cuda_lock_counter;
+ 
++#ifdef USE_CUDA_GRAPH
++static std::mutex & ggml_cuda_layout_epoch_mutex() {
++    static std::mutex m;
++    return m;
++}
++
++static std::unordered_map<const ggml_backend_cuda_context *, uint64_t> & ggml_cuda_layout_epoch_map() {
++    static std::unordered_map<const ggml_backend_cuda_context *, uint64_t> m;
++    return m;
++}
++
++static bool ggml_cuda_sync_layout_epoch(const ggml_backend_cuda_context * ctx) {
++    const uint64_t cur = nemochonk_mxfp4_layout::get_layout_epoch();
++    std::lock_guard<std::mutex> lock(ggml_cuda_layout_epoch_mutex());
++    auto & m = ggml_cuda_layout_epoch_map();
++    auto [it, inserted] = m.emplace(ctx, cur);
++    if (inserted || it->second == cur) {
++        return false;
++    }
++    it->second = cur;
++    return true;
++}
++
++static void ggml_cuda_forget_layout_epoch(const ggml_backend_cuda_context * ctx) {
++    std::lock_guard<std::mutex> lock(ggml_cuda_layout_epoch_mutex());
++    ggml_cuda_layout_epoch_map().erase(ctx);
++}
++#endif // USE_CUDA_GRAPH
++
+ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+ 
++#ifdef USE_CUDA_GRAPH
++    ggml_cuda_forget_layout_epoch(this);
++#endif
++
+ #if defined(GGML_USE_HIP)
+     ggml_cuda_fattn_gqa_free_scratch(*this);
+ #endif
+@@ -1198,6 +1233,9 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+     ggml_cuda_mmq_iu4_forget_range(ctx->dev_ptr, buffer->size);
+     ggml_cuda_dense_prefill_forget_w_panel_range(ctx->dev_ptr, buffer->size);
++    nemochonk_w1_layout::forget_w1_range(ctx->dev_ptr, buffer->size);
++    nemochonk_w2_layout::forget_w2_range(ctx->dev_ptr, buffer->size);
++    nemochonk_head_screen::forget_head_screen_range(ctx->dev_ptr, buffer->size);
+     delete ctx;
+ }
+ 
+@@ -1433,6 +1471,10 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
+ 
+     ggml_cuda_set_device(ctx->device);
+     ggml_cuda_mmq_iu4_forget_range(ctx->dev_ptr, buffer->size);
++    ggml_cuda_dense_prefill_forget_w_panel_range(ctx->dev_ptr, buffer->size);
++    nemochonk_w1_layout::forget_w1_range(ctx->dev_ptr, buffer->size);
++    nemochonk_w2_layout::forget_w2_range(ctx->dev_ptr, buffer->size);
++    nemochonk_head_screen::forget_head_screen_range(ctx->dev_ptr, buffer->size);
+     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+@@ -3049,6 +3091,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     const void * graph_key = nullptr;
+ 
+ #ifdef USE_CUDA_GRAPH
++    // In-place MXFP4 W1/W2 repacks invalidate captured graphs across all contexts
++    // (e.g. a draft ctx_dft raw-W1 mmvq graph captured before prefill repacked blk.52).
++    if (ggml_cuda_sync_layout_epoch(cuda_ctx) && !cuda_ctx->cuda_graphs.empty()) {
++        if (ggml_cuda_graph_debug_enabled()) {
++            GGML_LOG_DEBUG("%s: MXFP4 weight layout epoch changed, clearing %zu captured CUDA graphs\n",
++                           __func__, cuda_ctx->cuda_graphs.size());
++        }
++        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++        cuda_ctx->cuda_graphs.clear();
++    }
++
+     graph_key = ggml_cuda_graph_get_key(cgraph);
+ 
+     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.cu
+index 95d483c..ced453f 100644
+--- a/ggml/src/ggml-cuda/hc_residual.cu
++++ b/ggml/src/ggml-cuda/hc_residual.cu
+@@ -21,7 +21,15 @@ void register_prepacked_x_panel(cudaStream_t stream, const void * src1_data, int
+ namespace {
+ 
+ constexpr int HC_READ_BLOCK_SIZE = 256;
+-constexpr int HC_READ_MAX_REG    = 16; // 256 * 16 = 4096 elements single-pass in registers
++// Single-pass register tiers (elements = HC_READ_BLOCK_SIZE * MAX_REG):
++//   MAX_REG = 16 -> <= 4096 (e.g. Nano-95B d_model=3072, identical codegen to original)
++//   MAX_REG = 24 -> <= 6144 (e.g. Flash-422B d_model=5632 = 22 * 256)
++//   MAX_REG = 32 -> <= 8192 (GGML_CUDA_HC_MAX_EMBD)
++constexpr int HC_READ_MAX_REG_4K = 16;
++constexpr int HC_READ_MAX_REG_6K = 24;
++constexpr int HC_READ_MAX_REG_8K = 32;
++static_assert(HC_READ_BLOCK_SIZE * HC_READ_MAX_REG_8K == GGML_CUDA_HC_MAX_EMBD,
++              "GGML_CUDA_HC_MAX_EMBD must match HC_READ_BLOCK_SIZE * HC_READ_MAX_REG_8K");
+ 
+ #if defined(GGML_USE_HIP)
+ struct hc_xpanel_slot {
+@@ -132,10 +140,44 @@ static __device__ __forceinline__ void hc_store_xpanel_f4(
+ }
+ #endif
+ 
+-template <bool single_pass, bool write_q8_1 = false, bool write_xpanel = false>
++static __device__ __forceinline__ void hc_load_vec3(
++        const void * __restrict__ ptr, bool is_bf16,
++        float & v0, float & v1, float & v2) {
++    if (is_bf16) {
++        const nv_bfloat16 * p = static_cast<const nv_bfloat16 *>(ptr);
++        v0 = __bfloat162float(p[0]);
++        v1 = __bfloat162float(p[1]);
++        v2 = __bfloat162float(p[2]);
++    } else {
++        const float * p = static_cast<const float *>(ptr);
++        v0 = p[0];
++        v1 = p[1];
++        v2 = p[2];
++    }
++}
++
++static __device__ __forceinline__ void hc_load_mat3x3(
++        const void * __restrict__ ptr, bool is_bf16,
++        float & m00, float & m01, float & m02,
++        float & m10, float & m11, float & m12,
++        float & m20, float & m21, float & m22) {
++    if (is_bf16) {
++        const nv_bfloat16 * p = static_cast<const nv_bfloat16 *>(ptr);
++        m00 = __bfloat162float(p[0]); m01 = __bfloat162float(p[1]); m02 = __bfloat162float(p[2]);
++        m10 = __bfloat162float(p[3]); m11 = __bfloat162float(p[4]); m12 = __bfloat162float(p[5]);
++        m20 = __bfloat162float(p[6]); m21 = __bfloat162float(p[7]); m22 = __bfloat162float(p[8]);
++    } else {
++        const float * p = static_cast<const float *>(ptr);
++        m00 = p[0]; m01 = p[1]; m02 = p[2];
++        m10 = p[3]; m11 = p[4]; m12 = p[5];
++        m20 = p[6]; m21 = p[7]; m22 = p[8];
++    }
++}
++
++template <bool single_pass, bool write_q8_1 = false, bool write_xpanel = false, int MAX_REG = HC_READ_MAX_REG_4K>
+ __launch_bounds__(HC_READ_BLOCK_SIZE, 2)
+ static __global__ void hc_read_rms_norm_f32_kernel(
+-        const float * __restrict__ weights,
++        const void  * __restrict__ weights,
+         const float * __restrict__ streams,
+         const float * __restrict__ norm_w,
+         float       * __restrict__ dst,
+@@ -145,7 +187,9 @@ static __global__ void hc_read_rms_norm_f32_kernel(
+         const int n_tokens,
+         const int64_t dst_stride,
+         const int64_t q8_stride_row,
+-        const float eps) {
++        const float eps,
++        const bool weights_bf16) {
++    static_assert(MAX_REG % 4 == 0, "MAX_REG must be a multiple of 4");
+     const int tid = threadIdx.x;
+     const int tok = blockIdx.x;
+ 
+@@ -159,7 +203,7 @@ static __global__ void hc_read_rms_norm_f32_kernel(
+                 const int64_t k_groups = n_embd >> 3;
+                 const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+ #pragma unroll
+-                for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++                for (int r = 0; r < MAX_REG / 4; ++r) {
+                     const int v = tid + r * HC_READ_BLOCK_SIZE;
+                     if (v < n_vec4) {
+                         xpanel_dst[(tile * k_groups + (v >> 1)) * 128 + row_in_t] = z;
+@@ -173,14 +217,13 @@ static __global__ void hc_read_rms_norm_f32_kernel(
+     GGML_UNUSED_VARS(xpanel_dst, n_tokens);
+ #endif
+ 
+-    const float w0 = weights[0];
+-    const float w1 = weights[1];
+-    const float w2 = weights[2];
++    float w0, w1, w2;
++    hc_load_vec3(weights, weights_bf16, w0, w1, w2);
+ 
+     const float * __restrict__ s_tok = streams + static_cast<int64_t>(tok) * n_embd * 3;
+     float       * __restrict__ d_tok = dst + static_cast<int64_t>(tok) * dst_stride;
+ 
+-    float reg[single_pass ? HC_READ_MAX_REG : 1];
++    float reg[single_pass ? MAX_REG : 1];
+     float sum_sq = 0.0f;
+ 
+     // Vectorized float4 fast path for prefill / non-q8_1 when n_embd is a multiple of 4 (e.g. 3072 = 3 * 256 * 4).
+@@ -189,9 +232,9 @@ static __global__ void hc_read_rms_norm_f32_kernel(
+             const int n_vec4 = n_embd >> 2;
+             const float4 * __restrict__ s4_tok = reinterpret_cast<const float4 *>(s_tok);
+             float4       * __restrict__ d4_tok = reinterpret_cast<float4 *>(d_tok);
+-            float4 reg4[HC_READ_MAX_REG / 4];
++            float4 reg4[MAX_REG / 4];
+ #pragma unroll
+-            for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++            for (int r = 0; r < MAX_REG / 4; ++r) {
+                 const int v = tid + r * HC_READ_BLOCK_SIZE;
+                 if (v < n_vec4) {
+                     const float4 sA = s4_tok[v * 3 + 0]; // [s0_0, s1_0, s2_0, s0_1]
+@@ -226,7 +269,7 @@ static __global__ void hc_read_rms_norm_f32_kernel(
+             if (norm_w != nullptr) {
+                 const float4 * __restrict__ nw4 = reinterpret_cast<const float4 *>(norm_w);
+ #pragma unroll
+-                for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++                for (int r = 0; r < MAX_REG / 4; ++r) {
+                     const int v = tid + r * HC_READ_BLOCK_SIZE;
+                     if (v < n_vec4) {
+                         const float4 nw = nw4[v];
+@@ -243,7 +286,7 @@ static __global__ void hc_read_rms_norm_f32_kernel(
+                 }
+             } else {
+ #pragma unroll
+-                for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++                for (int r = 0; r < MAX_REG / 4; ++r) {
+                     const int v = tid + r * HC_READ_BLOCK_SIZE;
+                     if (v < n_vec4) {
+                         const float4 x = reg4[r];
+@@ -349,18 +392,18 @@ constexpr int HC_WRITE_BLOCK_SIZE = 256;
+ 
+ __launch_bounds__(HC_WRITE_BLOCK_SIZE, 2)
+ static __global__ void hc_write_f32_kernel(
+-        const float * __restrict__ mix,
+-        const float * __restrict__ weights,
++        const void  * __restrict__ mix,
++        const void  * __restrict__ weights,
+         const float * __restrict__ streams,
+         const float * __restrict__ update,
+         float       * __restrict__ dst,
+-        const int64_t n_cols) {
+-    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
+-    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
+-    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+-    const float w0  = weights[0];
+-    const float w1  = weights[1];
+-    const float w2  = weights[2];
++        const int64_t n_cols,
++        const bool mix_bf16,
++        const bool weights_bf16) {
++    float m00, m01, m02, m10, m11, m12, m20, m21, m22;
++    hc_load_mat3x3(mix, mix_bf16, m00, m01, m02, m10, m11, m12, m20, m21, m22);
++    float w0, w1, w2;
++    hc_load_vec3(weights, weights_bf16, w0, w1, w2);
+ 
+     // Fast vectorized path: each thread processes 4 consecutive cols = 12 floats (3 coalesced float4s!)
+     const int64_t n_vec4 = n_cols >> 2;
+@@ -411,19 +454,19 @@ static __global__ void hc_write_f32_kernel(
+     }
+ }
+ 
+-template <bool has_read2, bool write_xpanel = false>
++template <bool has_read2, bool write_xpanel = false, int MAX_REG = HC_READ_MAX_REG_4K>
+ __launch_bounds__(HC_READ_BLOCK_SIZE, 2)
+ static __global__ void hc_write_read_rms_norm_f32_kernel(
+-        const float * __restrict__ mix,
+-        const float * __restrict__ w_write,
++        const void  * __restrict__ mix,
++        const void  * __restrict__ w_write,
+         const float * __restrict__ streams,
+         const float * __restrict__ update,
+         float       * __restrict__ streams_dst,
+-        const float * __restrict__ w_read1,
++        const void  * __restrict__ w_read1,
+         const float * __restrict__ norm_w1,
+         float       * __restrict__ dst1,
+         uint4       * __restrict__ xpanel1,
+-        const float * __restrict__ w_read2,
++        const void  * __restrict__ w_read2,
+         const float * __restrict__ norm_w2,
+         float       * __restrict__ dst2,
+         uint4       * __restrict__ xpanel2,
+@@ -432,7 +475,9 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+         const int64_t dst1_stride,
+         const int64_t dst2_stride,
+         const float eps1,
+-        const float eps2) {
++        const float eps2,
++        const uint32_t bf16_mask) {
++    static_assert(MAX_REG % 4 == 0, "MAX_REG must be a multiple of 4");
+     const int tid = threadIdx.x;
+     const int tok = blockIdx.x;
+ 
+@@ -446,7 +491,7 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+                 const int64_t k_groups = n_embd >> 3;
+                 const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+ #pragma unroll
+-                for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++                for (int r = 0; r < MAX_REG / 4; ++r) {
+                     const int v = tid + r * HC_READ_BLOCK_SIZE;
+                     if (v < n_vec4) {
+                         const int64_t pidx = (tile * k_groups + (v >> 1)) * 128 + row_in_t;
+@@ -464,16 +509,15 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+     GGML_UNUSED_VARS(xpanel1, xpanel2, n_tokens);
+ #endif
+ 
+-    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
+-    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
+-    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+-    const float ww0 = w_write[0], ww1 = w_write[1], ww2 = w_write[2];
+-    const float wr1_0 = w_read1[0], wr1_1 = w_read1[1], wr1_2 = w_read1[2];
++    float m00, m01, m02, m10, m11, m12, m20, m21, m22;
++    hc_load_mat3x3(mix, (bf16_mask & 1u) != 0, m00, m01, m02, m10, m11, m12, m20, m21, m22);
++    float ww0, ww1, ww2;
++    hc_load_vec3(w_write, (bf16_mask & 2u) != 0, ww0, ww1, ww2);
++    float wr1_0, wr1_1, wr1_2;
++    hc_load_vec3(w_read1, (bf16_mask & 4u) != 0, wr1_0, wr1_1, wr1_2);
+     float wr2_0 = 0.0f, wr2_1 = 0.0f, wr2_2 = 0.0f;
+     if constexpr (has_read2) {
+-        wr2_0 = w_read2[0];
+-        wr2_1 = w_read2[1];
+-        wr2_2 = w_read2[2];
++        hc_load_vec3(w_read2, (bf16_mask & 8u) != 0, wr2_0, wr2_1, wr2_2);
+     }
+ 
+     const int n_vec4 = n_embd >> 2;
+@@ -483,13 +527,13 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+     float4       * __restrict__ d1_tok  = reinterpret_cast<float4 *>(dst1 + static_cast<int64_t>(tok) * dst1_stride);
+     float4       * __restrict__ d2_tok  = has_read2 ? reinterpret_cast<float4 *>(dst2 + static_cast<int64_t>(tok) * dst2_stride) : nullptr;
+ 
+-    float4 reg1[HC_READ_MAX_REG / 4];
+-    float4 reg2[has_read2 ? (HC_READ_MAX_REG / 4) : 1];
++    float4 reg1[MAX_REG / 4];
++    float4 reg2[has_read2 ? (MAX_REG / 4) : 1];
+     float sum_sq1 = 0.0f;
+     float sum_sq2 = 0.0f;
+ 
+ #pragma unroll
+-    for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++    for (int r = 0; r < MAX_REG / 4; ++r) {
+         const int v = tid + r * HC_READ_BLOCK_SIZE;
+         if (v < n_vec4) {
+             const float4 sA = s4_tok[v * 3 + 0]; // [s0_0, s1_0, s2_0, s0_1]
+@@ -578,7 +622,7 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+     if (norm_w1 != nullptr) {
+         const float4 * __restrict__ nw4 = reinterpret_cast<const float4 *>(norm_w1);
+ #pragma unroll
+-        for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++        for (int r = 0; r < MAX_REG / 4; ++r) {
+             const int v = tid + r * HC_READ_BLOCK_SIZE;
+             if (v < n_vec4) {
+                 const float4 nw = nw4[v];
+@@ -595,7 +639,7 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+         }
+     } else {
+ #pragma unroll
+-        for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++        for (int r = 0; r < MAX_REG / 4; ++r) {
+             const int v = tid + r * HC_READ_BLOCK_SIZE;
+             if (v < n_vec4) {
+                 const float4 x = reg1[r];
+@@ -615,7 +659,7 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+         if (norm_w2 != nullptr) {
+             const float4 * __restrict__ nw4 = reinterpret_cast<const float4 *>(norm_w2);
+ #pragma unroll
+-            for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++            for (int r = 0; r < MAX_REG / 4; ++r) {
+                 const int v = tid + r * HC_READ_BLOCK_SIZE;
+                 if (v < n_vec4) {
+                     const float4 nw = nw4[v];
+@@ -632,7 +676,7 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+             }
+         } else {
+ #pragma unroll
+-            for (int r = 0; r < HC_READ_MAX_REG / 4; ++r) {
++            for (int r = 0; r < MAX_REG / 4; ++r) {
+                 const int v = tid + r * HC_READ_BLOCK_SIZE;
+                 if (v < n_vec4) {
+                     const float4 x = reg2[r];
+@@ -654,124 +698,76 @@ static __global__ void hc_write_read_rms_norm_f32_kernel(
+     }
+ }
+ 
+-} // namespace
+-
+-void ggml_cuda_op_hc_read_rms_norm(
++template <int MAX_REG>
++static void launch_hc_read_rms_norm_single_pass(
+         ggml_backend_cuda_context & ctx,
+         const ggml_tensor * weights,
+         const ggml_tensor * streams,
+         const ggml_tensor * norm_w,
+         ggml_tensor * dst,
+-        float eps) {
+-    GGML_ASSERT(weights->type == GGML_TYPE_F32 && streams->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+-    GGML_ASSERT(norm_w == nullptr || norm_w->type == GGML_TYPE_F32);
+-    GGML_ASSERT(streams->ne[0] == 3);
+-    GGML_ASSERT(ggml_is_contiguous(weights) && ggml_is_contiguous(streams));
+-    GGML_ASSERT(norm_w == nullptr || ggml_is_contiguous(norm_w));
+-
+-    const int n_embd   = static_cast<int>(dst->ne[0]);
+-    const int n_tokens = static_cast<int>(dst->ne[1] * dst->ne[2] * dst->ne[3]);
+-    const int64_t dst_stride = dst->nb[1] / sizeof(float);
+-
+-    const dim3 grid_dims(n_tokens, 1, 1);
+-    const dim3 block_dims(HC_READ_BLOCK_SIZE, 1, 1);
+-    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+-
+-    if (n_embd <= HC_READ_BLOCK_SIZE * HC_READ_MAX_REG) {
+-        // [TAG_CONVERT_SCRATCH] also write q8_1 rows for downstream MMVQ matmuls linked by graph_optimize
+-        ggml_tensor * scratch = ggml_cuda_convert_scratch(dst);
+-        const int64_t q8_stride_row = GGML_PAD(n_embd, MATRIX_ROW_PADDING) / QK8_1;
+-        if (scratch != nullptr && ctx.curr_stream_no == 0 && (n_embd % QK8_1 == 0) && ggml_is_contiguous(dst) &&
+-                static_cast<int64_t>(n_tokens) * q8_stride_row * static_cast<int64_t>(sizeof(block_q8_1)) <=
+-                static_cast<int64_t>(ggml_nbytes(scratch))) {
++        float eps,
++        int n_embd,
++        int n_tokens,
++        int64_t dst_stride,
++        const dim3 & block_dims,
++        const ggml_cuda_kernel_launch_params & launch_params) {
++    const bool weights_bf16 = (weights->type == GGML_TYPE_BF16);
++    // [TAG_CONVERT_SCRATCH] also write q8_1 rows for downstream MMVQ matmuls linked by graph_optimize
++    ggml_tensor * scratch = ggml_cuda_convert_scratch(dst);
++    const int64_t q8_stride_row = GGML_PAD(n_embd, MATRIX_ROW_PADDING) / QK8_1;
++    if (scratch != nullptr && ctx.curr_stream_no == 0 && (n_embd % QK8_1 == 0) && ggml_is_contiguous(dst) &&
++            static_cast<int64_t>(n_tokens) * q8_stride_row * static_cast<int64_t>(sizeof(block_q8_1)) <=
++            static_cast<int64_t>(ggml_nbytes(scratch))) {
++        ggml_cuda_kernel_launch(
++            hc_read_rms_norm_f32_kernel<true, true, false, MAX_REG>, launch_params,
++            static_cast<const void *>(weights->data),
++            static_cast<const float *>(streams->data),
++            norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
++            static_cast<float *>(dst->data),
++            static_cast<block_q8_1 *>(scratch->data),
++            static_cast<uint4 *>(nullptr),
++            n_embd, n_tokens, dst_stride, q8_stride_row, eps, weights_bf16);
++        ctx.convert_scratch_set(scratch, n_tokens, GGML_TYPE_Q8_1);
++        return;
++    }
++#if defined(GGML_USE_HIP)
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    if (GGML_CUDA_CC_IS_RDNA3_5(cc) && hc_prepack_xpanel_enabled() &&
++            n_tokens >= 256 && (n_embd % 128 == 0) && ggml_is_contiguous(dst)) {
++        uint4 * xp = hc_acquire_xpanel_slot(ctx.stream(), dst->data, n_tokens, n_embd);
++        if (xp != nullptr) {
++            const int n_tokens_pad = (n_tokens + 127) & ~127;
++            const dim3 grid_pad(n_tokens_pad, 1, 1);
++            const ggml_cuda_kernel_launch_params lp_pad(grid_pad, block_dims, 0, ctx.stream());
+             ggml_cuda_kernel_launch(
+-                hc_read_rms_norm_f32_kernel<true, true, false>, launch_params,
+-                static_cast<const float *>(weights->data),
++                hc_read_rms_norm_f32_kernel<true, false, true, MAX_REG>, lp_pad,
++                static_cast<const void *>(weights->data),
+                 static_cast<const float *>(streams->data),
+                 norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
+                 static_cast<float *>(dst->data),
+-                static_cast<block_q8_1 *>(scratch->data),
+-                static_cast<uint4 *>(nullptr),
+-                n_embd, n_tokens, dst_stride, q8_stride_row, eps);
+-            ctx.convert_scratch_set(scratch, n_tokens, GGML_TYPE_Q8_1);
++                static_cast<block_q8_1 *>(nullptr),
++                xp,
++                n_embd, n_tokens, dst_stride, int64_t(0), eps, weights_bf16);
++            nemochonk_dense_prefill::register_prepacked_x_panel(ctx.stream(), dst->data, n_tokens, n_embd, xp, ctx.device);
+             return;
+         }
+-#if defined(GGML_USE_HIP)
+-        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+-        if (GGML_CUDA_CC_IS_RDNA3_5(cc) && hc_prepack_xpanel_enabled() &&
+-                n_tokens >= 256 && (n_embd % 128 == 0) && ggml_is_contiguous(dst)) {
+-            uint4 * xp = hc_acquire_xpanel_slot(ctx.stream(), dst->data, n_tokens, n_embd);
+-            if (xp != nullptr) {
+-                const int n_tokens_pad = (n_tokens + 127) & ~127;
+-                const dim3 grid_pad(n_tokens_pad, 1, 1);
+-                const ggml_cuda_kernel_launch_params lp_pad(grid_pad, block_dims, 0, ctx.stream());
+-                ggml_cuda_kernel_launch(
+-                    hc_read_rms_norm_f32_kernel<true, false, true>, lp_pad,
+-                    static_cast<const float *>(weights->data),
+-                    static_cast<const float *>(streams->data),
+-                    norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
+-                    static_cast<float *>(dst->data),
+-                    static_cast<block_q8_1 *>(nullptr),
+-                    xp,
+-                    n_embd, n_tokens, dst_stride, int64_t(0), eps);
+-                nemochonk_dense_prefill::register_prepacked_x_panel(ctx.stream(), dst->data, n_tokens, n_embd, xp, ctx.device);
+-                return;
+-            }
+-        }
+-#endif
+-        ggml_cuda_kernel_launch(
+-            hc_read_rms_norm_f32_kernel<true, false, false>, launch_params,
+-            static_cast<const float *>(weights->data),
+-            static_cast<const float *>(streams->data),
+-            norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
+-            static_cast<float *>(dst->data),
+-            static_cast<block_q8_1 *>(nullptr),
+-            static_cast<uint4 *>(nullptr),
+-            n_embd, n_tokens, dst_stride, int64_t(0), eps);
+-    } else {
+-        ggml_cuda_kernel_launch(
+-            hc_read_rms_norm_f32_kernel<false, false, false>, launch_params,
+-            static_cast<const float *>(weights->data),
+-            static_cast<const float *>(streams->data),
+-            norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
+-            static_cast<float *>(dst->data),
+-            static_cast<block_q8_1 *>(nullptr),
+-            static_cast<uint4 *>(nullptr),
+-            n_embd, n_tokens, dst_stride, int64_t(0), eps);
+     }
+-}
+-
+-void ggml_cuda_op_hc_write(
+-        ggml_backend_cuda_context & ctx,
+-        const ggml_tensor * mix,
+-        const ggml_tensor * weights,
+-        const ggml_tensor * streams,
+-        const ggml_tensor * update,
+-        ggml_tensor * dst) {
+-    GGML_ASSERT(mix->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32);
+-    GGML_ASSERT(streams->type == GGML_TYPE_F32 && update->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+-    GGML_ASSERT(streams->ne[0] == 3 && dst->ne[0] == 3);
+-    GGML_ASSERT(ggml_is_contiguous(mix) && ggml_is_contiguous(weights) &&
+-                ggml_is_contiguous(streams) && ggml_is_contiguous(update) && ggml_is_contiguous(dst));
+-
+-    const int64_t n_cols = streams->ne[1] * streams->ne[2] * streams->ne[3];
+-    const int64_t n_vec4 = (n_cols + 3) >> 2;
+-    const int64_t n_blocks = (n_vec4 + HC_WRITE_BLOCK_SIZE - 1) / HC_WRITE_BLOCK_SIZE;
+-    const dim3 grid_dims(static_cast<unsigned int>(n_blocks > 65535 ? 65535 : n_blocks), 1, 1);
+-    const dim3 block_dims(HC_WRITE_BLOCK_SIZE, 1, 1);
+-    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+-
++#else
++    GGML_UNUSED_VARS(block_dims);
++#endif
+     ggml_cuda_kernel_launch(
+-        hc_write_f32_kernel, launch_params,
+-        static_cast<const float *>(mix->data),
+-        static_cast<const float *>(weights->data),
++        hc_read_rms_norm_f32_kernel<true, false, false, MAX_REG>, launch_params,
++        static_cast<const void *>(weights->data),
+         static_cast<const float *>(streams->data),
+-        static_cast<const float *>(update->data),
++        norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
+         static_cast<float *>(dst->data),
+-        n_cols);
++        static_cast<block_q8_1 *>(nullptr),
++        static_cast<uint4 *>(nullptr),
++        n_embd, n_tokens, dst_stride, int64_t(0), eps, weights_bf16);
+ }
+ 
+-void ggml_cuda_op_hc_write_read_rms_norm(
++template <int MAX_REG>
++static void launch_hc_write_read_rms_norm(
+         ggml_backend_cuda_context & ctx,
+         const ggml_tensor * mix,
+         const ggml_tensor * w_write,
+@@ -785,24 +781,18 @@ void ggml_cuda_op_hc_write_read_rms_norm(
+         const ggml_tensor * w_read2,
+         const ggml_tensor * norm_w2,
+         ggml_tensor * dst2,
+-        float eps2) {
+-    GGML_ASSERT(mix->type == GGML_TYPE_F32 && w_write->type == GGML_TYPE_F32);
+-    GGML_ASSERT(streams->type == GGML_TYPE_F32 && update->type == GGML_TYPE_F32 && streams_dst->type == GGML_TYPE_F32);
+-    GGML_ASSERT(w_read1->type == GGML_TYPE_F32 && dst1->type == GGML_TYPE_F32);
+-    GGML_ASSERT(norm_w1 == nullptr || norm_w1->type == GGML_TYPE_F32);
+-    GGML_ASSERT(streams->ne[0] == 3 && streams_dst->ne[0] == 3);
+-
+-    const int n_embd   = static_cast<int>(dst1->ne[0]);
+-    const int n_tokens = static_cast<int>(dst1->ne[1] * dst1->ne[2] * dst1->ne[3]);
+-    GGML_ASSERT(n_embd <= HC_READ_BLOCK_SIZE * HC_READ_MAX_REG && (n_embd & 3) == 0);
+-
+-    const int64_t dst1_stride = dst1->nb[1] / sizeof(float);
+-    const int64_t dst2_stride = dst2 ? (dst2->nb[1] / sizeof(float)) : 0;
+-
+-    const dim3 grid_dims(n_tokens, 1, 1);
+-    const dim3 block_dims(HC_READ_BLOCK_SIZE, 1, 1);
+-    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+-
++        float eps2,
++        int n_embd,
++        int n_tokens,
++        int64_t dst1_stride,
++        int64_t dst2_stride,
++        const dim3 & block_dims,
++        const ggml_cuda_kernel_launch_params & launch_params) {
++    const uint32_t bf16_mask =
++        (mix->type == GGML_TYPE_BF16 ? 1u : 0u) |
++        (w_write->type == GGML_TYPE_BF16 ? 2u : 0u) |
++        (w_read1->type == GGML_TYPE_BF16 ? 4u : 0u) |
++        ((w_read2 != nullptr && w_read2->type == GGML_TYPE_BF16) ? 8u : 0u);
+ #if defined(GGML_USE_HIP)
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     const bool try_xpanel = GGML_CUDA_CC_IS_RDNA3_5(cc) && hc_prepack_xpanel_enabled() &&
+@@ -817,81 +807,213 @@ void ggml_cuda_op_hc_write_read_rms_norm(
+             const ggml_cuda_kernel_launch_params lp_pad(grid_pad, block_dims, 0, ctx.stream());
+             if (dst2 != nullptr) {
+                 ggml_cuda_kernel_launch(
+-                    hc_write_read_rms_norm_f32_kernel<true, true>, lp_pad,
+-                    static_cast<const float *>(mix->data),
+-                    static_cast<const float *>(w_write->data),
++                    hc_write_read_rms_norm_f32_kernel<true, true, MAX_REG>, lp_pad,
++                    static_cast<const void *>(mix->data),
++                    static_cast<const void *>(w_write->data),
+                     static_cast<const float *>(streams->data),
+                     static_cast<const float *>(update->data),
+                     static_cast<float *>(streams_dst->data),
+-                    static_cast<const float *>(w_read1->data),
++                    static_cast<const void *>(w_read1->data),
+                     norm_w1 ? static_cast<const float *>(norm_w1->data) : nullptr,
+                     static_cast<float *>(dst1->data),
+                     xp1,
+-                    static_cast<const float *>(w_read2->data),
++                    static_cast<const void *>(w_read2->data),
+                     norm_w2 ? static_cast<const float *>(norm_w2->data) : nullptr,
+                     static_cast<float *>(dst2->data),
+                     xp2,
+-                    n_embd, n_tokens, dst1_stride, dst2_stride, eps1, eps2);
++                    n_embd, n_tokens, dst1_stride, dst2_stride, eps1, eps2, bf16_mask);
+                 nemochonk_dense_prefill::register_prepacked_x_panel(ctx.stream(), dst1->data, n_tokens, n_embd, xp1, ctx.device);
+                 nemochonk_dense_prefill::register_prepacked_x_panel(ctx.stream(), dst2->data, n_tokens, n_embd, xp2, ctx.device);
+             } else {
+                 ggml_cuda_kernel_launch(
+-                    hc_write_read_rms_norm_f32_kernel<false, true>, lp_pad,
+-                    static_cast<const float *>(mix->data),
+-                    static_cast<const float *>(w_write->data),
++                    hc_write_read_rms_norm_f32_kernel<false, true, MAX_REG>, lp_pad,
++                    static_cast<const void *>(mix->data),
++                    static_cast<const void *>(w_write->data),
+                     static_cast<const float *>(streams->data),
+                     static_cast<const float *>(update->data),
+                     static_cast<float *>(streams_dst->data),
+-                    static_cast<const float *>(w_read1->data),
++                    static_cast<const void *>(w_read1->data),
+                     norm_w1 ? static_cast<const float *>(norm_w1->data) : nullptr,
+                     static_cast<float *>(dst1->data),
+                     xp1,
+-                    static_cast<const float *>(nullptr),
++                    static_cast<const void *>(nullptr),
+                     static_cast<const float *>(nullptr),
+                     static_cast<float *>(nullptr),
+                     static_cast<uint4 *>(nullptr),
+-                    n_embd, n_tokens, dst1_stride, int64_t(0), eps1, 0.0f);
++                    n_embd, n_tokens, dst1_stride, int64_t(0), eps1, 0.0f, bf16_mask);
+                 nemochonk_dense_prefill::register_prepacked_x_panel(ctx.stream(), dst1->data, n_tokens, n_embd, xp1, ctx.device);
+             }
+             return;
+         }
+     }
++#else
++    GGML_UNUSED_VARS(ctx, block_dims);
+ #endif
+ 
+     if (dst2 != nullptr) {
+         ggml_cuda_kernel_launch(
+-            hc_write_read_rms_norm_f32_kernel<true, false>, launch_params,
+-            static_cast<const float *>(mix->data),
+-            static_cast<const float *>(w_write->data),
++            hc_write_read_rms_norm_f32_kernel<true, false, MAX_REG>, launch_params,
++            static_cast<const void *>(mix->data),
++            static_cast<const void *>(w_write->data),
+             static_cast<const float *>(streams->data),
+             static_cast<const float *>(update->data),
+             static_cast<float *>(streams_dst->data),
+-            static_cast<const float *>(w_read1->data),
++            static_cast<const void *>(w_read1->data),
+             norm_w1 ? static_cast<const float *>(norm_w1->data) : nullptr,
+             static_cast<float *>(dst1->data),
+             static_cast<uint4 *>(nullptr),
+-            static_cast<const float *>(w_read2->data),
++            static_cast<const void *>(w_read2->data),
+             norm_w2 ? static_cast<const float *>(norm_w2->data) : nullptr,
+             static_cast<float *>(dst2->data),
+             static_cast<uint4 *>(nullptr),
+-            n_embd, n_tokens, dst1_stride, dst2_stride, eps1, eps2);
++            n_embd, n_tokens, dst1_stride, dst2_stride, eps1, eps2, bf16_mask);
+     } else {
+         ggml_cuda_kernel_launch(
+-            hc_write_read_rms_norm_f32_kernel<false, false>, launch_params,
+-            static_cast<const float *>(mix->data),
+-            static_cast<const float *>(w_write->data),
++            hc_write_read_rms_norm_f32_kernel<false, false, MAX_REG>, launch_params,
++            static_cast<const void *>(mix->data),
++            static_cast<const void *>(w_write->data),
+             static_cast<const float *>(streams->data),
+             static_cast<const float *>(update->data),
+             static_cast<float *>(streams_dst->data),
+-            static_cast<const float *>(w_read1->data),
++            static_cast<const void *>(w_read1->data),
+             norm_w1 ? static_cast<const float *>(norm_w1->data) : nullptr,
+             static_cast<float *>(dst1->data),
+             static_cast<uint4 *>(nullptr),
+-            static_cast<const float *>(nullptr),
++            static_cast<const void *>(nullptr),
+             static_cast<const float *>(nullptr),
+             static_cast<float *>(nullptr),
+             static_cast<uint4 *>(nullptr),
+-            n_embd, n_tokens, dst1_stride, int64_t(0), eps1, 0.0f);
++            n_embd, n_tokens, dst1_stride, int64_t(0), eps1, 0.0f, bf16_mask);
++    }
++}
++
++} // namespace
++
++void ggml_cuda_op_hc_read_rms_norm(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * weights,
++        const ggml_tensor * streams,
++        const ggml_tensor * norm_w,
++        ggml_tensor * dst,
++        float eps) {
++    GGML_ASSERT((weights->type == GGML_TYPE_F32 || weights->type == GGML_TYPE_BF16) && streams->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(norm_w == nullptr || norm_w->type == GGML_TYPE_F32);
++    GGML_ASSERT(streams->ne[0] == 3);
++    GGML_ASSERT(ggml_is_contiguous(weights) && ggml_is_contiguous(streams));
++    GGML_ASSERT(norm_w == nullptr || ggml_is_contiguous(norm_w));
++
++    const int n_embd   = static_cast<int>(dst->ne[0]);
++    const int n_tokens = static_cast<int>(dst->ne[1] * dst->ne[2] * dst->ne[3]);
++    const int64_t dst_stride = dst->nb[1] / sizeof(float);
++
++    const dim3 grid_dims(n_tokens, 1, 1);
++    const dim3 block_dims(HC_READ_BLOCK_SIZE, 1, 1);
++    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
++
++    if (n_embd <= HC_READ_BLOCK_SIZE * HC_READ_MAX_REG_4K) {
++        launch_hc_read_rms_norm_single_pass<HC_READ_MAX_REG_4K>(
++            ctx, weights, streams, norm_w, dst, eps, n_embd, n_tokens, dst_stride, block_dims, launch_params);
++    } else if (n_embd <= HC_READ_BLOCK_SIZE * HC_READ_MAX_REG_6K) {
++        launch_hc_read_rms_norm_single_pass<HC_READ_MAX_REG_6K>(
++            ctx, weights, streams, norm_w, dst, eps, n_embd, n_tokens, dst_stride, block_dims, launch_params);
++    } else if (n_embd <= HC_READ_BLOCK_SIZE * HC_READ_MAX_REG_8K) {
++        launch_hc_read_rms_norm_single_pass<HC_READ_MAX_REG_8K>(
++            ctx, weights, streams, norm_w, dst, eps, n_embd, n_tokens, dst_stride, block_dims, launch_params);
++    } else {
++        ggml_cuda_kernel_launch(
++            hc_read_rms_norm_f32_kernel<false, false, false, HC_READ_MAX_REG_4K>, launch_params,
++            static_cast<const void *>(weights->data),
++            static_cast<const float *>(streams->data),
++            norm_w ? static_cast<const float *>(norm_w->data) : nullptr,
++            static_cast<float *>(dst->data),
++            static_cast<block_q8_1 *>(nullptr),
++            static_cast<uint4 *>(nullptr),
++            n_embd, n_tokens, dst_stride, int64_t(0), eps, weights->type == GGML_TYPE_BF16);
++    }
++}
++
++void ggml_cuda_op_hc_write(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * mix,
++        const ggml_tensor * weights,
++        const ggml_tensor * streams,
++        const ggml_tensor * update,
++        ggml_tensor * dst) {
++    GGML_ASSERT((mix->type == GGML_TYPE_F32 || mix->type == GGML_TYPE_BF16) &&
++                (weights->type == GGML_TYPE_F32 || weights->type == GGML_TYPE_BF16));
++    GGML_ASSERT(streams->type == GGML_TYPE_F32 && update->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(streams->ne[0] == 3 && dst->ne[0] == 3);
++    GGML_ASSERT(ggml_is_contiguous(mix) && ggml_is_contiguous(weights) &&
++                ggml_is_contiguous(streams) && ggml_is_contiguous(update) && ggml_is_contiguous(dst));
++
++    const int64_t n_cols = streams->ne[1] * streams->ne[2] * streams->ne[3];
++    const int64_t n_vec4 = (n_cols + 3) >> 2;
++    const int64_t n_blocks = (n_vec4 + HC_WRITE_BLOCK_SIZE - 1) / HC_WRITE_BLOCK_SIZE;
++    const dim3 grid_dims(static_cast<unsigned int>(n_blocks > 65535 ? 65535 : n_blocks), 1, 1);
++    const dim3 block_dims(HC_WRITE_BLOCK_SIZE, 1, 1);
++    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
++
++    ggml_cuda_kernel_launch(
++        hc_write_f32_kernel, launch_params,
++        static_cast<const void *>(mix->data),
++        static_cast<const void *>(weights->data),
++        static_cast<const float *>(streams->data),
++        static_cast<const float *>(update->data),
++        static_cast<float *>(dst->data),
++        n_cols,
++        mix->type == GGML_TYPE_BF16,
++        weights->type == GGML_TYPE_BF16);
++}
++
++void ggml_cuda_op_hc_write_read_rms_norm(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * mix,
++        const ggml_tensor * w_write,
++        const ggml_tensor * streams,
++        const ggml_tensor * update,
++        ggml_tensor * streams_dst,
++        const ggml_tensor * w_read1,
++        const ggml_tensor * norm_w1,
++        ggml_tensor * dst1,
++        float eps1,
++        const ggml_tensor * w_read2,
++        const ggml_tensor * norm_w2,
++        ggml_tensor * dst2,
++        float eps2) {
++    GGML_ASSERT((mix->type == GGML_TYPE_F32 || mix->type == GGML_TYPE_BF16) &&
++                (w_write->type == GGML_TYPE_F32 || w_write->type == GGML_TYPE_BF16));
++    GGML_ASSERT(streams->type == GGML_TYPE_F32 && update->type == GGML_TYPE_F32 && streams_dst->type == GGML_TYPE_F32);
++    GGML_ASSERT((w_read1->type == GGML_TYPE_F32 || w_read1->type == GGML_TYPE_BF16) && dst1->type == GGML_TYPE_F32);
++    GGML_ASSERT(norm_w1 == nullptr || norm_w1->type == GGML_TYPE_F32);
++    GGML_ASSERT(w_read2 == nullptr || w_read2->type == GGML_TYPE_F32 || w_read2->type == GGML_TYPE_BF16);
++    GGML_ASSERT(streams->ne[0] == 3 && streams_dst->ne[0] == 3);
++
++    const int n_embd   = static_cast<int>(dst1->ne[0]);
++    const int n_tokens = static_cast<int>(dst1->ne[1] * dst1->ne[2] * dst1->ne[3]);
++    GGML_ASSERT(n_embd <= GGML_CUDA_HC_MAX_EMBD && (n_embd & 3) == 0);
++
++    const int64_t dst1_stride = dst1->nb[1] / sizeof(float);
++    const int64_t dst2_stride = dst2 ? (dst2->nb[1] / sizeof(float)) : 0;
++
++    const dim3 grid_dims(n_tokens, 1, 1);
++    const dim3 block_dims(HC_READ_BLOCK_SIZE, 1, 1);
++    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
++
++    if (n_embd <= HC_READ_BLOCK_SIZE * HC_READ_MAX_REG_4K) {
++        launch_hc_write_read_rms_norm<HC_READ_MAX_REG_4K>(
++            ctx, mix, w_write, streams, update, streams_dst,
++            w_read1, norm_w1, dst1, eps1, w_read2, norm_w2, dst2, eps2,
++            n_embd, n_tokens, dst1_stride, dst2_stride, block_dims, launch_params);
++    } else if (n_embd <= HC_READ_BLOCK_SIZE * HC_READ_MAX_REG_6K) {
++        launch_hc_write_read_rms_norm<HC_READ_MAX_REG_6K>(
++            ctx, mix, w_write, streams, update, streams_dst,
++            w_read1, norm_w1, dst1, eps1, w_read2, norm_w2, dst2, eps2,
++            n_embd, n_tokens, dst1_stride, dst2_stride, block_dims, launch_params);
++    } else {
++        launch_hc_write_read_rms_norm<HC_READ_MAX_REG_8K>(
++            ctx, mix, w_write, streams, update, streams_dst,
++            w_read1, norm_w1, dst1, eps1, w_read2, norm_w2, dst2, eps2,
++            n_embd, n_tokens, dst1_stride, dst2_stride, block_dims, launch_params);
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/hc_residual.cuh b/ggml/src/ggml-cuda/hc_residual.cuh
+index a5fde33..9a433a2 100644
+--- a/ggml/src/ggml-cuda/hc_residual.cuh
++++ b/ggml/src/ggml-cuda/hc_residual.cuh
+@@ -24,9 +24,12 @@ void ggml_cuda_op_hc_write(
+     const ggml_tensor * update,
+     ggml_tensor * dst);
+ 
++// Maximum n_embd supported by single-pass register-cached hc_read_rms_norm and fused hc_write_read_rms_norm.
++constexpr int GGML_CUDA_HC_MAX_EMBD = 8192;
++
+ // Fused 3-stream hyper-connection write + 1 or 2 immediate read+RMSNorms on the updated streams.
+ // Eliminates reading back the 3-stream residual buffer once (or twice on MoE shortcut layers).
+-// Requires n_embd <= 4096 and (n_embd % 4) == 0. Safe when streams_dst aliases streams.
++// Requires n_embd <= GGML_CUDA_HC_MAX_EMBD and (n_embd % 4) == 0. Safe when streams_dst aliases streams.
+ void ggml_cuda_op_hc_write_read_rms_norm(
+     ggml_backend_cuda_context & ctx,
+     const ggml_tensor * mix,
+diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
+index 44255b4..ed43c57 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer.cu
+@@ -557,7 +557,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const int device = ggml_cuda_get_device();
+     const int cc     = ggml_cuda_info().devices[device].cc;
+ 
+-    if (n_embd == 128 && n_head == 4 && ggml_cuda_nemochonk_indexer_try(ctx, dst)) {
++    if (n_embd == 128 && (n_head == 4 || n_head == 8) && ggml_cuda_nemochonk_indexer_try(ctx, dst)) {
+         return;
+     }
+ 
+@@ -715,6 +715,25 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_BF16)
+         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_F32)
+         GGML_ABORT("fatal error");
++    } else if (n_embd == 128 && n_head == 8) {
++        constexpr int K_VECS_PER_WARP = 8;
++        constexpr int WARPS_PER_BLOCK = 8;
++        constexpr int K_VECS_PER_BLOCK = K_VECS_PER_WARP * WARPS_PER_BLOCK;
++
++        dim3 block(32, WARPS_PER_BLOCK);
++        int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
++        dim3 grid(num_kv_blocks, n_batch, n_stream);
++
++        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 8, k, GGML_TYPE_F16)
++        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 8, k, GGML_TYPE_Q4_0)
++        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 8, k, GGML_TYPE_Q4_1)
++        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 8, k, GGML_TYPE_Q5_0)
++        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 8, k, GGML_TYPE_Q5_1)
++        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 8, k, GGML_TYPE_Q8_0)
++        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 8, k, GGML_TYPE_F8_E4M3)
++        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 8, k, GGML_TYPE_BF16)
++        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 8, k, GGML_TYPE_F32)
++        GGML_ABORT("fatal error");
+     } else {
+         GGML_ABORT("fatal error");
+     }
+@@ -743,7 +762,7 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst)
+         return false;
+     }
+ 
+-    if (neq1 != 64 && neq1 != 32 && neq1 != 16 && neq1 != 4) {
++    if (neq1 != 64 && neq1 != 32 && neq1 != 16 && neq1 != 8 && neq1 != 4) {
+         return false;
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index e749028..5927508 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -756,9 +756,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             return false;
+         }
+ 
+-        // In-place repacked chunk-major W1 ([768, 4096, E]): must never fall through to raw block_mxfp4 mmvq/mmq.
+-        if (nemochonk_w1_layout::is_w1_repacked(src0) &&
+-                ggml_cuda_should_use_nemochonk_moe_grouped_mxfp4(src0, src1, ids, dst, cc)) {
++        // Grouped MXFP4 MoE on RDNA 3.5 (gfx1151): handles M = 2..16 for unrepacked MXFP4
++        // (before mmvq, avoiding re-reading duplicate experts per token) and M = 1..16 for
++        // in-place repacked chunk-major W1 (must never fall through to raw block_mxfp4 mmvq/mmq).
++        // Unrepacked M = 1 returns false from should_use and continues to the fast M=1 mmvq path.
++        if (ggml_cuda_should_use_nemochonk_moe_grouped_mxfp4(src0, src1, ids, dst, cc)) {
+             ggml_cuda_nemochonk_moe_grouped_mxfp4(ctx, src0, src1, ids, dst);
+             return false;
+         }
+@@ -787,11 +789,6 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             return fold;
+         }
+ 
+-        if (ggml_cuda_should_use_nemochonk_moe_grouped_mxfp4(src0, src1, ids, dst, cc)) {
+-            ggml_cuda_nemochonk_moe_grouped_mxfp4(ctx, src0, src1, ids, dst);
+-            return false;
+-        }
+-
+         if (ggml_cuda_should_use_nemochonk_moe_prefill_wmma(src0, src1, ids, dst, cc)) {
+             ggml_cuda_nemochonk_moe_prefill_wmma(ctx, src0, src1, ids, dst);
+             return false;
+diff --git a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh b/ggml/src/ggml-cuda/nemochonk_head_screen.cuh
+index 3394faf..e3c2050 100644
+--- a/ggml/src/ggml-cuda/nemochonk_head_screen.cuh
++++ b/ggml/src/ggml-cuda/nemochonk_head_screen.cuh
+@@ -12,31 +12,38 @@
+ #include <mutex>
+ #include <unordered_map>
+ 
+-// Exact Cauchy-Schwarz screened output.weight ([3072, 262144], Q8_0 or Q6_K) for M = 1..16 on gfx1151.
+-// Builds a compact Q4_G64 proxy (384 MiB codes + 24 MiB BF16 scales + 1 MiB L2 residual radius = 409 MiB)
+-// once on first use, then for M = 1..16:
++// Exact Cauchy-Schwarz screened output.weight ([HEAD_K, 262144], Q8_0 or Q6_K) for M = 1..4 on gfx1151.
++// Supports HEAD_K = 3072 (Nano-95B: 384 MiB codes + 24 MiB BF16 scales + 1 MiB radius = 409 MiB)
++// and HEAD_K = 5632 (Flash-422B: 704 MiB codes + 44 MiB BF16 scales + 1 MiB radius = 749 MiB).
++// Builds a compact Q4_G64 proxy once on first use, then for M = 1..HEAD_MAX_M:
+ //   1. Coarse Q4_G64 dot (coalesced 128B non-temporal loads for M=1..4; BF16 WMMA for M=5..16) -> rough[M, V]
+ //   2. Seed exact Q8_0/Q6_K top-1 across 256 shards -> lower bound `peak`
+ //   3. Prepare exact `peak` + `1.0005 * ||x||_2`
+ //   4. Rescore EVERY row where `rough + 1.0005 * ||x||_2 * radius >= peak + margin` against exact Q8_0/Q6_K weights,
+ //      writing exact logits for all survivors and -1e30f for provably-pruned rows.
+-// Default margin = -12.0 (keeps every token down to p >= 6e-6 * p_max -> 100% mathematically exact for
+-// greedy, min_p >= 1e-5, top_k, top_p <= 0.9999, and Coupled Gumbel-Max!).
++// Default margin = -6.5 (override via GGML_CUDA_HEAD_SCREEN_MARGIN; keeps every token down to p >= 0.0015 * p_max ->
++// 3.3x safer than min_p=0.005, 100% mathematically exact for greedy & Coupled Gumbel-Max).
+ // Escape hatch: GGML_CUDA_DISABLE_HEAD_SCREEN=1.
+ 
+ namespace nemochonk_head_screen {
+ 
+-constexpr int HEAD_K          = 3072;
++constexpr int HEAD_K_NANO     = 3072; // 48 groups of 64 (12 super-blocks of 256)
++constexpr int HEAD_K_FLASH    = 5632; // 88 groups of 64 (22 super-blocks of 256)
+ constexpr int HEAD_V          = 262144;
+-constexpr int HEAD_G64        = HEAD_K / 64;   // 48 groups of 64 per row
+ constexpr int HEAD_SEEDS      = 256;
+ constexpr int HEAD_MAX_M      = 4; // M=1..4 (+6.0%..+8.2% win); M>=5 stays on INT8 WMMA mmq-few
+ 
++static inline bool is_supported_head_k(int64_t k) {
++    return k == HEAD_K_NANO || k == HEAD_K_FLASH;
++}
++
+ struct HeadScreenTable {
+-    uint8_t  * codes  = nullptr; // [HEAD_V, HEAD_K / 2]  = 384 MiB
+-    uint16_t * scales = nullptr; // [HEAD_V, HEAD_G64]    =  24 MiB (BF16)
+-    float    * radius = nullptr; // [HEAD_V]              =   1 MiB
++    uint8_t  * codes  = nullptr; // [HEAD_V, HEAD_K / 2] (384 MiB for K=3072, 704 MiB for K=5632)
++    uint16_t * scales = nullptr; // [HEAD_V, HEAD_G64]   ( 24 MiB for K=3072,  44 MiB for K=5632, BF16)
++    float    * radius = nullptr; // [HEAD_V]             (  1 MiB)
+     ggml_type  src_type = GGML_TYPE_COUNT;
++    int        head_k   = 0;
++    int        device   = -1;
+ };
+ 
+ static __device__ __forceinline__ uint16_t f32_to_bf16_bits(float v) {
+@@ -51,13 +58,13 @@ static __device__ __forceinline__ float bf16_bits_to_f32(uint16_t b) {
+     return __uint_as_float(static_cast<uint32_t>(b) << 16);
+ }
+ 
+-// Exact Q8_0 dequantize element k (0..3071) of a row.
++// Exact Q8_0 dequantize element k (0..HEAD_K-1) of a row.
+ static __device__ __forceinline__ float dequant_q8_0_elem(const block_q8_0 * row, int k) {
+     const block_q8_0 & blk = row[k >> 5];
+     return __half2float(blk.d) * static_cast<float>(blk.qs[k & 31]);
+ }
+ 
+-// Exact Q6_K dequantize element k (0..3071) of a row.
++// Exact Q6_K dequantize element k (0..HEAD_K-1) of a row.
+ static __device__ __forceinline__ float dequant_q6_K_elem(const block_q6_K * row, int k) {
+     const block_q6_K & blk = row[k >> 8];
+     const int rem    = k & 255;
+@@ -73,13 +80,14 @@ static __device__ __forceinline__ float dequant_q6_K_elem(const block_q6_K * row
+     return __half2float(blk.d) * static_cast<float>(blk.scales[is]) * static_cast<float>(q6);
+ }
+ 
+-// Wave32 exact dot product of one vocab row `id` with FP32 vector `x[3072]`.
++// Wave32 exact dot product of one vocab row `id` with FP32 vector `x[HEAD_K]`.
+ // Only lane 0 holds the final sum (caller broadcasts with __shfl if needed).
+-template <ggml_type T>
++template <ggml_type T, int HEAD_K>
+ static __device__ __forceinline__ float exact_score_wave32(
+         const void * __restrict__ weights,
+         const float * __restrict__ x,
+         int id) {
++    static_assert(HEAD_K % QK_K == 0, "HEAD_K must be a multiple of QK_K (256)");
+     const int lane = threadIdx.x & 31;
+     float sum = 0.0f;
+     if constexpr (T == GGML_TYPE_Q8_0) {
+@@ -101,7 +109,7 @@ static __device__ __forceinline__ float exact_score_wave32(
+         }
+     } else if constexpr (T == GGML_TYPE_Q6_K) {
+         const block_q6_K * row = static_cast<const block_q6_K *>(weights) + static_cast<int64_t>(id) * (HEAD_K / QK_K);
+-        // 12 super-blocks of 256 elements; 32 lanes -> each lane handles 8 elements (ip=0,1 x q_quad=0..3) at il=lane.
++        // HEAD_K/256 super-blocks (12 for K=3072, 22 for K=5632); 32 lanes -> 8 elements/lane per super-block.
+ #pragma unroll 1
+         for (int sb = 0; sb < HEAD_K / QK_K; ++sb) {
+             const block_q6_K & blk = row[sb];
+@@ -134,13 +142,16 @@ static __device__ __forceinline__ float exact_score_wave32(
+ 
+ // One-time GPU pack: builds Q4_G64 codes + BF16 scales + exact Cauchy-Schwarz residual radius for each row.
+ // Grid: (HEAD_V, 1, 1), Block: (128, 1, 1) = 4 wave32s.
+-template <ggml_type T>
++template <ggml_type T, int HEAD_K>
+ __launch_bounds__(128, 4)
+ static __global__ void head_screen_pack_kernel(
+         const void * __restrict__ weights,
+         uint8_t    * __restrict__ codes,
+         uint16_t   * __restrict__ scales,
+         float      * __restrict__ radius) {
++    static_assert(HEAD_K % QK_K == 0, "HEAD_K must be a multiple of QK_K (256)");
++    constexpr int HEAD_G64 = HEAD_K / 64;
++
+     __shared__ float2 partial[4];
+     const int tid  = threadIdx.x;
+     const int wave = tid >> 5;   // 0..3
+@@ -153,7 +164,7 @@ static __global__ void head_screen_pack_kernel(
+     uint16_t * dst_scales = scales + static_cast<int64_t>(id) * HEAD_G64;
+ 
+     float ww = 0.0f, ee = 0.0f;
+-    // 48 groups of 64 elements: each wave handles 12 groups (g = wave, wave+4, ..., 44+wave).
++    // HEAD_G64 groups of 64 elements (48 for K=3072 -> 12/wave; 88 for K=5632 -> 22/wave).
+     for (int g = wave; g < HEAD_G64; g += 4) {
+         const int k0 = g * 64 + 2 * lane;
+         float u, v;
+@@ -217,13 +228,16 @@ static __global__ void head_screen_pack_kernel(
+ 
+ // Coarse Q4_G64 dot for M = 1..4: 4 rows per block (1 wave32 per vocab row), 100% coalesced 128-byte NT loads!
+ // Grid: (HEAD_V / 4 = 65536, 1, 1), Block: (32, 4, 1).
+-template <int M_VAL>
++template <int M_VAL, int HEAD_K>
+ __launch_bounds__(128, 4)
+ static __global__ void head_screen_coarse_m1_to_4_kernel(
+         const uint8_t  * __restrict__ codes,
+         const uint16_t * __restrict__ scales,
+         const float    * __restrict__ x,
+         float          * __restrict__ rough) {
++    static_assert(HEAD_K % QK_K == 0, "HEAD_K must be a multiple of QK_K (256)");
++    constexpr int HEAD_G64 = HEAD_K / 64;
++
+     const int lane = threadIdx.x; // 0..31
+     const int wave = threadIdx.y; // 0..3
+     const int v    = static_cast<int>(blockIdx.x) * 4 + wave;
+@@ -231,7 +245,7 @@ static __global__ void head_screen_coarse_m1_to_4_kernel(
+     const uint8_t  * c_row = codes  + static_cast<int64_t>(v) * (HEAD_K / 2);
+     const uint16_t * s_row = scales + static_cast<int64_t>(v) * HEAD_G64;
+ 
+-    // Each wave loads 4 groups (256 elements = 128 bytes) per iteration -> 12 iterations for K = 3072.
++    // Each wave loads 4 groups (256 elements = 128 bytes) per iteration -> 12 iters for K=3072, 22 iters for K=5632.
+     // lane >> 3 selects group 0..3 within quad; lane & 7 selects 4 bytes (8 elements) within the 32-byte group.
+     const int g_in_q = lane >> 3;      // 0..3
+     const int e_off  = (lane & 7) * 8; // 0, 8, ..., 56
+@@ -272,6 +286,7 @@ static __global__ void head_screen_coarse_m1_to_4_kernel(
+ 
+ // Coarse Q4_G64 BF16 WMMA dot for M = 5..16 (16 tokens x 64 vocab rows per block).
+ // Grid: (HEAD_V / 64 = 4096, 1, 1), Block: (128, 1, 1).
++template <int HEAD_K>
+ __launch_bounds__(128, 2)
+ static __global__ void head_screen_coarse_wmma_kernel(
+         const uint8_t  * __restrict__ codes,
+@@ -280,6 +295,9 @@ static __global__ void head_screen_coarse_wmma_kernel(
+         float          * __restrict__ rough,
+         int n_rows) {
+ #if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++    static_assert(HEAD_K % QK_K == 0, "HEAD_K must be a multiple of QK_K (256)");
++    constexpr int HEAD_G64 = HEAD_K / 64;
++
+     using v16s = __attribute__((ext_vector_type(16))) short;
+     using v8f  = __attribute__((ext_vector_type(8))) float;
+ 
+@@ -364,7 +382,7 @@ static __global__ void head_screen_coarse_wmma_kernel(
+ 
+ // Seed exact lower bound from argmax of each 1024-vocab shard (256 shards/token).
+ // Grid: (HEAD_SEEDS / 4 = 64, M, 1), Block: (128, 1, 1).
+-template <ggml_type T>
++template <ggml_type T, int HEAD_K>
+ __launch_bounds__(128, 4)
+ static __global__ void head_screen_seed_kernel(
+         const void  * __restrict__ weights,
+@@ -397,7 +415,7 @@ static __global__ void head_screen_seed_kernel(
+         }
+     }
+     const int win_id = __shfl(best_id, 0, 32);
+-    const float exact = exact_score_wave32<T>(weights, x + static_cast<int64_t>(r) * HEAD_K, win_id);
++    const float exact = exact_score_wave32<T, HEAD_K>(weights, x + static_cast<int64_t>(r) * HEAD_K, win_id);
+     if (lane == 0) {
+         peaks[r * HEAD_SEEDS + shard] = exact;
+     }
+@@ -405,6 +423,7 @@ static __global__ void head_screen_seed_kernel(
+ 
+ // Prepare cutoff[r] = { max_shard(peaks[r]), 1.0005f * ||x[r]||_2 }.
+ // Grid: (M, 1, 1), Block: (32, 1, 1).
++template <int HEAD_K>
+ __launch_bounds__(32, 4)
+ static __global__ void head_screen_prepare_kernel(
+         const float  * __restrict__ x,
+@@ -442,7 +461,7 @@ static __device__ __forceinline__ bool may_win(float coarse, float peak, float n
+ 
+ // Exact rescore of surviving rows; pruned rows receive -1e30f (finite, zero softmax probability).
+ // Grid: (HEAD_V / 128 = 2048, M, 1), Block: (128, 1, 1).
+-template <ggml_type T>
++template <ggml_type T, int HEAD_K>
+ __launch_bounds__(128, 4)
+ static __global__ void head_screen_rescore_kernel(
+         const void   * __restrict__ weights,
+@@ -467,7 +486,7 @@ static __global__ void head_screen_rescore_kernel(
+     while (mask != 0u) {
+         const int j = __builtin_ctz(mask);
+         mask &= mask - 1u;
+-        const float total = exact_score_wave32<T>(weights, x + static_cast<int64_t>(r) * HEAD_K, (i & ~31) + j);
++        const float total = exact_score_wave32<T, HEAD_K>(weights, x + static_cast<int64_t>(r) * HEAD_K, (i & ~31) + j);
+         const float score = __shfl(total, 0, 32);
+         if (lane == j) {
+             v = score;
+@@ -476,12 +495,12 @@ static __global__ void head_screen_rescore_kernel(
+     dst[static_cast<int64_t>(r) * HEAD_V + i] = v;
+ }
+ 
+-static inline std::mutex & head_screen_mutex() {
++inline std::mutex & head_screen_mutex() {
+     static std::mutex m;
+     return m;
+ }
+ 
+-static inline std::unordered_map<const void *, HeadScreenTable> & head_screen_tables() {
++inline std::unordered_map<const void *, HeadScreenTable> & head_screen_tables() {
+     static std::unordered_map<const void *, HeadScreenTable> t;
+     return t;
+ }
+@@ -520,13 +539,13 @@ static inline bool should_use_head_screen(
+     if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q6_K) {
+         return false;
+     }
+-    if (src0->ne[0] != HEAD_K || src0->ne[1] != HEAD_V || src0->ne[2] != 1 || src0->ne[3] != 1) {
++    if (!is_supported_head_k(src0->ne[0]) || src0->ne[1] != HEAD_V || src0->ne[2] != 1 || src0->ne[3] != 1) {
+         return false;
+     }
+     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+         return false;
+     }
+-    if (src1->ne[0] != HEAD_K || src1->ne[1] < 1 || src1->ne[1] > HEAD_MAX_M || src1->ne[2] != 1 || src1->ne[3] != 1) {
++    if (src1->ne[0] != src0->ne[0] || src1->ne[1] < 1 || src1->ne[1] > HEAD_MAX_M || src1->ne[2] != 1 || src1->ne[3] != 1) {
+         return false;
+     }
+     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+@@ -540,12 +559,57 @@ static inline bool should_use_head_screen(
+ #endif
+ }
+ 
++template <int HEAD_K>
++static inline void launch_head_screen_pack(
++        cudaStream_t stream, const ggml_tensor * src0, const HeadScreenTable & tbl) {
++    const dim3 grid_pack(HEAD_V, 1u, 1u);
++    const dim3 block_pack(128u, 1u, 1u);
++    const ggml_cuda_kernel_launch_params lp_pack(grid_pack, block_pack, 0, stream);
++    if (src0->type == GGML_TYPE_Q8_0) {
++        ggml_cuda_kernel_launch(head_screen_pack_kernel<GGML_TYPE_Q8_0, HEAD_K>, lp_pack,
++            src0->data, tbl.codes, tbl.scales, tbl.radius);
++    } else {
++        ggml_cuda_kernel_launch(head_screen_pack_kernel<GGML_TYPE_Q6_K, HEAD_K>, lp_pack,
++            src0->data, tbl.codes, tbl.scales, tbl.radius);
++    }
++}
++
++inline void forget_head_screen_range(const void * base, size_t size) {
++    if (!base || size == 0) {
++        return;
++    }
++    const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
++    const uintptr_t hi = lo + size;
++    std::lock_guard<std::mutex> lock(head_screen_mutex());
++    auto & tbls = head_screen_tables();
++    for (auto it = tbls.begin(); it != tbls.end(); ) {
++        const uintptr_t addr = reinterpret_cast<uintptr_t>(it->first);
++        if (addr >= lo && addr < hi) {
++            if (it->second.codes)  (void) cudaFree(it->second.codes);
++            if (it->second.scales) (void) cudaFree(it->second.scales);
++            if (it->second.radius) (void) cudaFree(it->second.radius);
++            it = tbls.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
++
+ static inline const HeadScreenTable * ensure_head_screen_table(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0) {
++    const int head_k = static_cast<int>(src0->ne[0]);
++    if (!is_supported_head_k(head_k)) {
++        return nullptr;
++    }
++    const int head_g64 = head_k / 64;
++
+     {
+         std::lock_guard<std::mutex> lock(head_screen_mutex());
+         auto it = head_screen_tables().find(src0->data);
+-        if (it != head_screen_tables().end() && it->second.src_type == src0->type) {
++        if (it != head_screen_tables().end() &&
++                it->second.src_type == src0->type &&
++                it->second.head_k == head_k &&
++                it->second.device == ctx.device) {
+             return &it->second;
+         }
+     }
+@@ -558,8 +622,10 @@ static inline const HeadScreenTable * ensure_head_screen_table(
+ 
+     HeadScreenTable tbl;
+     tbl.src_type = src0->type;
+-    const size_t codes_bytes  = static_cast<size_t>(HEAD_V) * (HEAD_K / 2);
+-    const size_t scales_bytes = static_cast<size_t>(HEAD_V) * HEAD_G64 * sizeof(uint16_t);
++    tbl.head_k   = head_k;
++    tbl.device   = ctx.device;
++    const size_t codes_bytes  = static_cast<size_t>(HEAD_V) * (static_cast<size_t>(head_k) / 2);
++    const size_t scales_bytes = static_cast<size_t>(HEAD_V) * static_cast<size_t>(head_g64) * sizeof(uint16_t);
+     const size_t radius_bytes = static_cast<size_t>(HEAD_V) * sizeof(float);
+ 
+     if (cudaMalloc(&tbl.codes,  codes_bytes)  != cudaSuccess ||
+@@ -572,22 +638,17 @@ static inline const HeadScreenTable * ensure_head_screen_table(
+     }
+ 
+     cudaStream_t stream = ctx.stream();
+-    const dim3 grid_pack(HEAD_V, 1u, 1u);
+-    const dim3 block_pack(128u, 1u, 1u);
+-    const ggml_cuda_kernel_launch_params lp_pack(grid_pack, block_pack, 0, stream);
+-    if (src0->type == GGML_TYPE_Q8_0) {
+-        ggml_cuda_kernel_launch(head_screen_pack_kernel<GGML_TYPE_Q8_0>, lp_pack,
+-            src0->data, tbl.codes, tbl.scales, tbl.radius);
++    if (head_k == HEAD_K_NANO) {
++        launch_head_screen_pack<HEAD_K_NANO>(stream, src0, tbl);
+     } else {
+-        ggml_cuda_kernel_launch(head_screen_pack_kernel<GGML_TYPE_Q6_K>, lp_pack,
+-            src0->data, tbl.codes, tbl.scales, tbl.radius);
++        launch_head_screen_pack<HEAD_K_FLASH>(stream, src0, tbl);
+     }
+     CUDA_CHECK(cudaStreamSynchronize(stream));
+ 
+     std::lock_guard<std::mutex> lock(head_screen_mutex());
+     auto [it, inserted] = head_screen_tables().emplace(src0->data, tbl);
+     if (!inserted) {
+-        // Replace stale entry if pointer was reused with different type
++        // Replace stale entry if pointer was reused with different type/shape/device
+         if (it->second.codes)  (void) cudaFree(it->second.codes);
+         if (it->second.scales) (void) cudaFree(it->second.scales);
+         if (it->second.radius) (void) cudaFree(it->second.radius);
+@@ -596,14 +657,11 @@ static inline const HeadScreenTable * ensure_head_screen_table(
+     return &it->second;
+ }
+ 
+-static inline bool run_head_screen(
++template <int HEAD_K>
++static inline bool run_head_screen_k(
+         ggml_backend_cuda_context & ctx,
+-        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+-    const HeadScreenTable * tbl = ensure_head_screen_table(ctx, src0);
+-    if (!tbl) {
+-        return false;
+-    }
+-
++        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
++        const HeadScreenTable * tbl) {
+     const int n_rows = static_cast<int>(src1->ne[1]);
+     cudaStream_t stream = ctx.stream();
+ 
+@@ -618,19 +676,19 @@ static inline bool run_head_screen(
+         const ggml_cuda_kernel_launch_params lp_c(grid_c, block_c, 0, stream);
+         switch (n_rows) {
+             case 1:
+-                ggml_cuda_kernel_launch(head_screen_coarse_m1_to_4_kernel<1>, lp_c,
++                ggml_cuda_kernel_launch(head_screen_coarse_m1_to_4_kernel<1, HEAD_K>, lp_c,
+                     tbl->codes, tbl->scales, static_cast<const float *>(src1->data), rough.get());
+                 break;
+             case 2:
+-                ggml_cuda_kernel_launch(head_screen_coarse_m1_to_4_kernel<2>, lp_c,
++                ggml_cuda_kernel_launch(head_screen_coarse_m1_to_4_kernel<2, HEAD_K>, lp_c,
+                     tbl->codes, tbl->scales, static_cast<const float *>(src1->data), rough.get());
+                 break;
+             case 3:
+-                ggml_cuda_kernel_launch(head_screen_coarse_m1_to_4_kernel<3>, lp_c,
++                ggml_cuda_kernel_launch(head_screen_coarse_m1_to_4_kernel<3, HEAD_K>, lp_c,
+                     tbl->codes, tbl->scales, static_cast<const float *>(src1->data), rough.get());
+                 break;
+             default:
+-                ggml_cuda_kernel_launch(head_screen_coarse_m1_to_4_kernel<4>, lp_c,
++                ggml_cuda_kernel_launch(head_screen_coarse_m1_to_4_kernel<4, HEAD_K>, lp_c,
+                     tbl->codes, tbl->scales, static_cast<const float *>(src1->data), rough.get());
+                 break;
+         }
+@@ -638,7 +696,7 @@ static inline bool run_head_screen(
+         const dim3 grid_w(HEAD_V / 64u, 1u, 1u);
+         const dim3 block_w(128u, 1u, 1u);
+         const ggml_cuda_kernel_launch_params lp_w(grid_w, block_w, 0, stream);
+-        ggml_cuda_kernel_launch(head_screen_coarse_wmma_kernel, lp_w,
++        ggml_cuda_kernel_launch(head_screen_coarse_wmma_kernel<HEAD_K>, lp_w,
+             tbl->codes, tbl->scales, static_cast<const float *>(src1->data), rough.get(), n_rows);
+     }
+ 
+@@ -659,23 +717,41 @@ static inline bool run_head_screen(
+     const double margin = get_head_screen_margin();
+ 
+     if (src0->type == GGML_TYPE_Q8_0) {
+-        ggml_cuda_kernel_launch(head_screen_seed_kernel<GGML_TYPE_Q8_0>, lp_seed,
++        ggml_cuda_kernel_launch(head_screen_seed_kernel<GGML_TYPE_Q8_0, HEAD_K>, lp_seed,
+             src0->data, static_cast<const float *>(src1->data), rough.get(), peaks.get());
+-        ggml_cuda_kernel_launch(head_screen_prepare_kernel, lp_prep,
++        ggml_cuda_kernel_launch(head_screen_prepare_kernel<HEAD_K>, lp_prep,
+             static_cast<const float *>(src1->data), peaks.get(), cutoff.get());
+-        ggml_cuda_kernel_launch(head_screen_rescore_kernel<GGML_TYPE_Q8_0>, lp_res,
++        ggml_cuda_kernel_launch(head_screen_rescore_kernel<GGML_TYPE_Q8_0, HEAD_K>, lp_res,
+             src0->data, static_cast<const float *>(src1->data), rough.get(), tbl->radius, cutoff.get(),
+             static_cast<float *>(dst->data), margin);
+     } else {
+-        ggml_cuda_kernel_launch(head_screen_seed_kernel<GGML_TYPE_Q6_K>, lp_seed,
++        ggml_cuda_kernel_launch(head_screen_seed_kernel<GGML_TYPE_Q6_K, HEAD_K>, lp_seed,
+             src0->data, static_cast<const float *>(src1->data), rough.get(), peaks.get());
+-        ggml_cuda_kernel_launch(head_screen_prepare_kernel, lp_prep,
++        ggml_cuda_kernel_launch(head_screen_prepare_kernel<HEAD_K>, lp_prep,
+             static_cast<const float *>(src1->data), peaks.get(), cutoff.get());
+-        ggml_cuda_kernel_launch(head_screen_rescore_kernel<GGML_TYPE_Q6_K>, lp_res,
++        ggml_cuda_kernel_launch(head_screen_rescore_kernel<GGML_TYPE_Q6_K, HEAD_K>, lp_res,
+             src0->data, static_cast<const float *>(src1->data), rough.get(), tbl->radius, cutoff.get(),
+             static_cast<float *>(dst->data), margin);
+     }
+     return true;
+ }
+ 
++static inline bool run_head_screen(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    const HeadScreenTable * tbl = ensure_head_screen_table(ctx, src0);
++    if (!tbl) {
++        return false;
++    }
++
++    switch (tbl->head_k) {
++        case HEAD_K_NANO:
++            return run_head_screen_k<HEAD_K_NANO>(ctx, src0, src1, dst, tbl);
++        case HEAD_K_FLASH:
++            return run_head_screen_k<HEAD_K_FLASH>(ctx, src0, src1, dst, tbl);
++        default:
++            return false;
++    }
++}
++
+ } // namespace nemochonk_head_screen
+diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cu b/ggml/src/ggml-cuda/nemochonk_indexer.cu
+index ee4a9e1..aee343d 100644
+--- a/ggml/src/ggml-cuda/nemochonk_indexer.cu
++++ b/ggml/src/ggml-cuda/nemochonk_indexer.cu
+@@ -47,10 +47,10 @@ static __device__ __forceinline__ uint32_t float_to_ordered(float value) {
+ }
+ #endif
+ 
+-// Fast decode / small-batch 4-head (4x128) Lightning Indexer kernel for gfx1151.
+-// Keeps all 4 heads of Q in registers (8 VGPRs as h2), decodes FP8 E4M3 -> FP16 in registers,
+-// computes 4-head dot products via v_dot2_f32_f16 with zero inner-loop barriers.
+-template <ggml_type TYPE_K>
++// Fast decode / small-batch 4/8-head ({4,8}x128) Lightning Indexer kernel for gfx1151.
++// Keeps all N_HEADS of Q in registers (2*N_HEADS VGPRs as h2), decodes FP8 E4M3 -> FP16 in registers,
++// computes N_HEADS dot products via v_dot2_f32_f16 with zero inner-loop barriers.
++template <ggml_type TYPE_K, int N_HEADS>
+ __global__ void __launch_bounds__(256)
+ nemochonk_indexer_decode_kernel(
+         const float * __restrict__ Q,
+@@ -66,6 +66,7 @@ nemochonk_indexer_decode_kernel(
+         const size_t  nbm1, const size_t nbm3,
+         const int64_t nem3) {
+ #if defined(NEMOCHONK_INDEXER_ENABLED)
++    static_assert(N_HEADS == 4 || N_HEADS == 8, "nemochonk_indexer_decode_kernel supports 4 or 8 heads");
+     constexpr int WARPS_PER_BLOCK  = 8;
+     constexpr int K_VECS_PER_WARP  = 4;
+     constexpr int K_VECS_PER_BLOCK = WARPS_PER_BLOCK * K_VECS_PER_WARP; // 32
+@@ -82,11 +83,11 @@ nemochonk_indexer_decode_kernel(
+     const char  * q_base = (const char  *) Q + (size_t) i_batch * nbq2 + (size_t) i_stream * nbq3;
+     const float * w_base = (const float *) ((const char *) W + (size_t) i_batch * nbw1 + (size_t) i_stream * nbw3);
+ 
+-    // Preload all 4 heads of Q (4 elements/lane -> 128 dims/warp) and weights into registers.
+-    h2    q0[4], q1[4];
+-    float w[4];
++    // Preload all N_HEADS of Q (4 elements/lane -> 128 dims/warp) and weights into registers.
++    h2    q0[N_HEADS], q1[N_HEADS];
++    float w[N_HEADS];
+ #pragma unroll
+-    for (int h = 0; h < 4; ++h) {
++    for (int h = 0; h < N_HEADS; ++h) {
+         float4 qv;
+         memcpy(&qv, q_base + (size_t) h * nbq1 + (size_t) i_lane * sizeof(float4), sizeof(float4));
+         q0[h] = h2{(_Float16) qv.x, (_Float16) qv.y};
+@@ -115,7 +116,7 @@ nemochonk_indexer_decode_kernel(
+ 
+             float score = 0.0f;
+ #pragma unroll
+-            for (int h = 0; h < 4; ++h) {
++            for (int h = 0; h < N_HEADS; ++h) {
+                 float d = fdot2_f16(q0[h], k0, 0.0f);
+                 d = fdot2_f16(q1[h], k1, d);
+                 d = warp_reduce_sum<32, true>(d);
+@@ -143,10 +144,11 @@ nemochonk_indexer_decode_kernel(
+ #endif
+ }
+ 
+-// Fast prefill / multi-token 4-head (4x128) Lightning Indexer tile kernel for gfx1151.
+-// Stages 64 keys in FP16 LDS (via fast bitwise FP8 decode) and all 4 heads x 8 tokens of Q in FP16 LDS,
+-// then computes dot products with v_dot2_f32_f16 in a single pass with 1 barrier.
+-template <ggml_type TYPE_K>
++// Fast prefill / multi-token 4/8-head ({4,8}x128) Lightning Indexer tile kernel for gfx1151.
++// Stages 64 keys in FP16 LDS (via fast bitwise FP8 decode) and processes 4 heads per pass in FP16 LDS
++// (1 pass / 1 barrier for N_HEADS=4, 2 passes for N_HEADS=8), keeping LDS <= 25.1 KB (2 WGs/CU)
++// and VGPR usage ~60 with 0 spills.
++template <ggml_type TYPE_K, int N_HEADS>
+ __global__ void __launch_bounds__(256)
+ nemochonk_indexer_tile_kernel(
+         const float * __restrict__ Q,
+@@ -163,12 +165,17 @@ nemochonk_indexer_tile_kernel(
+         const size_t  nbm1, const size_t nbm3,
+         const int64_t nem3) {
+ #if defined(NEMOCHONK_INDEXER_ENABLED)
++    static_assert(N_HEADS == 4 || N_HEADS == 8, "nemochonk_indexer_tile_kernel supports 4 or 8 heads");
+     constexpr int THREADS_PER_BLOCK = 256;
+     constexpr int TOKENS_PER_BLOCK  = 8;
+     constexpr int K_VECS_PER_BLOCK  = 64;
+     constexpr int KEY_LANES         = THREADS_PER_BLOCK / TOKENS_PER_BLOCK; // 32
+     constexpr int KEYS_PER_THREAD   = K_VECS_PER_BLOCK / KEY_LANES;         // 2
+     constexpr int N_EMBD_H2         = 64;
++    constexpr int HEADS_PER_PASS    = 4;
++
++    static_assert(N_HEADS % HEADS_PER_PASS == 0, "HEADS_PER_PASS must divide N_HEADS");
++    static_assert(N_HEADS * TOKENS_PER_BLOCK <= THREADS_PER_BLOCK, "threads must cover weight tile");
+ 
+     const int tid         = threadIdx.y * 32 + threadIdx.x;
+     const int start_kv    = blockIdx.x * K_VECS_PER_BLOCK;
+@@ -176,8 +183,8 @@ nemochonk_indexer_tile_kernel(
+     const int i_stream    = blockIdx.z;
+ 
+     __shared__ h2    k_shared[K_VECS_PER_BLOCK][N_EMBD_H2 + 1];
+-    __shared__ h2    q_shared[4][TOKENS_PER_BLOCK][N_EMBD_H2];
+-    __shared__ float w_shared[4][TOKENS_PER_BLOCK];
++    __shared__ h2    q_shared[HEADS_PER_PASS][TOKENS_PER_BLOCK][N_EMBD_H2];
++    __shared__ float w_shared[N_HEADS][TOKENS_PER_BLOCK];
+ 
+     // Phase 1: stage 64 keys x 128 dims (4 elements per iteration -> 2048 iterations / 256 threads = 8 iters/thread).
+ #pragma unroll
+@@ -203,8 +210,8 @@ nemochonk_indexer_tile_kernel(
+         k_shared[r][2 * c4 + 1] = hi;
+     }
+ 
+-    // Phase 2: stage weights [4, 8].
+-    if (tid < 32) {
++    // Phase 2: stage weights [N_HEADS, 8].
++    if (tid < N_HEADS * TOKENS_PER_BLOCK) {
+         const int h = tid >> 3;
+         const int r = tid & 7;
+         w_shared[h][r] = (start_batch + r < n_batch)
+@@ -212,59 +219,68 @@ nemochonk_indexer_tile_kernel(
+             : 0.0f;
+     }
+ 
+-    // Phase 3: stage all 4 heads x 8 tokens of Q as FP16 (4*8*32 = 1024 float4s / 256 threads = 4 iters/thread).
++    const int kl = tid & (KEY_LANES - 1);
++    const int tl = tid >> 5;
++
++    float score[KEYS_PER_THREAD] = { 0.0f, 0.0f };
++
+ #pragma unroll
+-    for (int i = tid; i < 4 * TOKENS_PER_BLOCK * 32; i += THREADS_PER_BLOCK) {
+-        const int h  = i >> 8;
+-        const int r  = (i >> 5) & 7;
+-        const int c4 = i & 31;
+-        h2 lo = h2{(_Float16) 0.0f, (_Float16) 0.0f};
+-        h2 hi = lo;
+-        if (start_batch + r < n_batch) {
+-            float4 v;
+-            memcpy(&v, (const char *) Q + (size_t) h * nbq1 + (size_t) (start_batch + r) * nbq2 +
+-                       (size_t) i_stream * nbq3 + (size_t) c4 * sizeof(float4), sizeof(float4));
+-            lo = h2{(_Float16) v.x, (_Float16) v.y};
+-            hi = h2{(_Float16) v.z, (_Float16) v.w};
++    for (int h0 = 0; h0 < N_HEADS; h0 += HEADS_PER_PASS) {
++        if (h0 > 0) {
++            __syncthreads();
+         }
+-        q_shared[h][r][2 * c4 + 0] = lo;
+-        q_shared[h][r][2 * c4 + 1] = hi;
+-    }
+ 
+-    __syncthreads();
++        // Phase 3: stage HEADS_PER_PASS heads x 8 tokens of Q as FP16 (4*8*32 = 1024 float4s / 256 threads = 4 iters/thread).
++#pragma unroll
++        for (int i = tid; i < HEADS_PER_PASS * TOKENS_PER_BLOCK * 32; i += THREADS_PER_BLOCK) {
++            const int h  = i >> 8;
++            const int r  = (i >> 5) & 7;
++            const int c4 = i & 31;
++            h2 lo = h2{(_Float16) 0.0f, (_Float16) 0.0f};
++            h2 hi = lo;
++            if (start_batch + r < n_batch) {
++                float4 v;
++                memcpy(&v, (const char *) Q + (size_t) (h0 + h) * nbq1 + (size_t) (start_batch + r) * nbq2 +
++                           (size_t) i_stream * nbq3 + (size_t) c4 * sizeof(float4), sizeof(float4));
++                lo = h2{(_Float16) v.x, (_Float16) v.y};
++                hi = h2{(_Float16) v.z, (_Float16) v.w};
++            }
++            q_shared[h][r][2 * c4 + 0] = lo;
++            q_shared[h][r][2 * c4 + 1] = hi;
++        }
+ 
+-    // Phase 4: FP16 dot2 -> FP32 accumulation for all 4 heads x 2 keys per thread.
+-    const int kl = tid & (KEY_LANES - 1);
+-    const int tl = tid >> 5;
++        __syncthreads();
+ 
+-    float qk[4][KEYS_PER_THREAD] = { { 0.0f } };
++        // Phase 4: FP16 dot2 -> FP32 accumulation for HEADS_PER_PASS heads x 2 keys per thread.
++        float qk[HEADS_PER_PASS][KEYS_PER_THREAD] = { { 0.0f } };
+ 
+ #pragma unroll 8
+-    for (int c = 0; c < N_EMBD_H2; ++c) {
+-        const h2 k0 = k_shared[kl][c];
+-        const h2 k1 = k_shared[kl + KEY_LANES][c];
++        for (int c = 0; c < N_EMBD_H2; ++c) {
++            const h2 k0 = k_shared[kl][c];
++            const h2 k1 = k_shared[kl + KEY_LANES][c];
++#pragma unroll
++            for (int h = 0; h < HEADS_PER_PASS; ++h) {
++                const h2 q_val = q_shared[h][tl][c];
++                qk[h][0] = fdot2_f16(k0, q_val, qk[h][0]);
++                qk[h][1] = fdot2_f16(k1, q_val, qk[h][1]);
++            }
++        }
++
++        // ReLU and weighted accumulation for the heads in this pass.
+ #pragma unroll
+-        for (int h = 0; h < 4; ++h) {
+-            const h2 q_val = q_shared[h][tl][c];
+-            qk[h][0] = fdot2_f16(k0, q_val, qk[h][0]);
+-            qk[h][1] = fdot2_f16(k1, q_val, qk[h][1]);
++        for (int h = 0; h < HEADS_PER_PASS; ++h) {
++            const float wh = w_shared[h0 + h][tl];
++            score[0] += fmaxf(qk[h][0], 0.0f) * wh;
++            score[1] += fmaxf(qk[h][1], 0.0f) * wh;
+         }
+     }
+ 
+-    // Phase 5: ReLU, weight, add mask, and coalesced write.
++    // Phase 5: add mask and coalesced write.
+     const int i_batch = start_batch + tl;
+     if (i_batch >= n_batch) {
+         return;
+     }
+ 
+-    float score[KEYS_PER_THREAD] = { 0.0f, 0.0f };
+-#pragma unroll
+-    for (int h = 0; h < 4; ++h) {
+-        const float wh = w_shared[h][tl];
+-        score[0] += fmaxf(qk[h][0], 0.0f) * wh;
+-        score[1] += fmaxf(qk[h][1], 0.0f) * wh;
+-    }
+-
+     const half * m_base = (const half *) ((const char *) M + (size_t) i_batch * nbm1 + (size_t) (i_stream % nem3) * nbm3);
+     float * dst_base    = (float *) ((char *) dst + (size_t) i_batch * nb1 + (size_t) i_stream * nb3);
+ 
+@@ -447,6 +463,46 @@ nemochonk_top_k_2048_kernel(
+ #endif
+ }
+ 
++template <ggml_type TYPE_K, int N_HEADS>
++static void launch_nemochonk_indexer(
++        const float * q_d, const char * k_d, const float * w_d, const half * m_d, float * dst_d,
++        const int64_t n_batch, const int64_t n_kv, const int64_t n_stream, const int64_t nem3,
++        const ggml_tensor * dst, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * w, const ggml_tensor * m,
++        cudaStream_t stream) {
++    if (n_batch >= 8) {
++        constexpr int K_VECS_PER_BLOCK = 64;
++        constexpr int TOKENS_PER_BLOCK = 8;
++        const dim3 block(32, 8, 1);
++        const dim3 grid((unsigned int) ((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK),
++                        (unsigned int) ((n_batch + TOKENS_PER_BLOCK - 1) / TOKENS_PER_BLOCK),
++                        (unsigned int) n_stream);
++        nemochonk_indexer_tile_kernel<TYPE_K, N_HEADS><<<grid, block, 0, stream>>>(
++            q_d, k_d, w_d, m_d, dst_d,
++            n_batch, n_kv,
++            dst->nb[1], dst->nb[3],
++            q->nb[1], q->nb[2], q->nb[3],
++            k->nb[2], k->nb[3],
++            w->nb[1], w->nb[3],
++            m->nb[1], m->nb[3],
++            nem3);
++    } else {
++        constexpr int K_VECS_PER_BLOCK = 32;
++        const dim3 block(32, 8, 1);
++        const dim3 grid((unsigned int) ((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK),
++                        (unsigned int) n_batch,
++                        (unsigned int) n_stream);
++        nemochonk_indexer_decode_kernel<TYPE_K, N_HEADS><<<grid, block, 0, stream>>>(
++            q_d, k_d, w_d, m_d, dst_d,
++            n_kv,
++            dst->nb[1], dst->nb[3],
++            q->nb[1], q->nb[2], q->nb[3],
++            k->nb[2], k->nb[3],
++            w->nb[1], w->nb[3],
++            m->nb[1], m->nb[3],
++            nem3);
++    }
++}
++
+ } // namespace nemochonk_idx
+ 
+ bool ggml_cuda_nemochonk_indexer_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -460,7 +516,8 @@ bool ggml_cuda_nemochonk_indexer_try(ggml_backend_cuda_context & ctx, ggml_tenso
+     const ggml_tensor * w = dst->src[2];
+     const ggml_tensor * m = dst->src[3];
+ 
+-    if (q->ne[0] != 128 || q->ne[1] != 4) {
++    const int64_t n_head = q->ne[1];
++    if (q->ne[0] != 128 || (n_head != 4 && n_head != 8)) {
+         return false;
+     }
+     if (k->type != GGML_TYPE_F8_E4M3 && k->type != GGML_TYPE_F16) {
+@@ -484,60 +541,21 @@ bool ggml_cuda_nemochonk_indexer_try(ggml_backend_cuda_context & ctx, ggml_tenso
+ 
+     cudaStream_t stream = ctx.stream();
+ 
+-    if (n_batch >= 8) {
+-        constexpr int K_VECS_PER_BLOCK = 64;
+-        constexpr int TOKENS_PER_BLOCK = 8;
+-        const dim3 block(32, 8, 1);
+-        const dim3 grid((unsigned int) ((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK),
+-                        (unsigned int) ((n_batch + TOKENS_PER_BLOCK - 1) / TOKENS_PER_BLOCK),
+-                        (unsigned int) n_stream);
++    if (n_head == 4) {
+         if (k->type == GGML_TYPE_F8_E4M3) {
+-            nemochonk_idx::nemochonk_indexer_tile_kernel<GGML_TYPE_F8_E4M3><<<grid, block, 0, stream>>>(
+-                q_d, k_d, w_d, m_d, dst_d,
+-                n_batch, n_kv,
+-                dst->nb[1], dst->nb[3],
+-                q->nb[1], q->nb[2], q->nb[3],
+-                k->nb[2], k->nb[3],
+-                w->nb[1], w->nb[3],
+-                m->nb[1], m->nb[3],
+-                nem3);
++            nemochonk_idx::launch_nemochonk_indexer<GGML_TYPE_F8_E4M3, 4>(
++                q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, n_stream, nem3, dst, q, k, w, m, stream);
+         } else {
+-            nemochonk_idx::nemochonk_indexer_tile_kernel<GGML_TYPE_F16><<<grid, block, 0, stream>>>(
+-                q_d, k_d, w_d, m_d, dst_d,
+-                n_batch, n_kv,
+-                dst->nb[1], dst->nb[3],
+-                q->nb[1], q->nb[2], q->nb[3],
+-                k->nb[2], k->nb[3],
+-                w->nb[1], w->nb[3],
+-                m->nb[1], m->nb[3],
+-                nem3);
++            nemochonk_idx::launch_nemochonk_indexer<GGML_TYPE_F16, 4>(
++                q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, n_stream, nem3, dst, q, k, w, m, stream);
+         }
+     } else {
+-        constexpr int K_VECS_PER_BLOCK = 32;
+-        const dim3 block(32, 8, 1);
+-        const dim3 grid((unsigned int) ((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK),
+-                        (unsigned int) n_batch,
+-                        (unsigned int) n_stream);
+         if (k->type == GGML_TYPE_F8_E4M3) {
+-            nemochonk_idx::nemochonk_indexer_decode_kernel<GGML_TYPE_F8_E4M3><<<grid, block, 0, stream>>>(
+-                q_d, k_d, w_d, m_d, dst_d,
+-                n_kv,
+-                dst->nb[1], dst->nb[3],
+-                q->nb[1], q->nb[2], q->nb[3],
+-                k->nb[2], k->nb[3],
+-                w->nb[1], w->nb[3],
+-                m->nb[1], m->nb[3],
+-                nem3);
++            nemochonk_idx::launch_nemochonk_indexer<GGML_TYPE_F8_E4M3, 8>(
++                q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, n_stream, nem3, dst, q, k, w, m, stream);
+         } else {
+-            nemochonk_idx::nemochonk_indexer_decode_kernel<GGML_TYPE_F16><<<grid, block, 0, stream>>>(
+-                q_d, k_d, w_d, m_d, dst_d,
+-                n_kv,
+-                dst->nb[1], dst->nb[3],
+-                q->nb[1], q->nb[2], q->nb[3],
+-                k->nb[2], k->nb[3],
+-                w->nb[1], w->nb[3],
+-                m->nb[1], m->nb[3],
+-                nem3);
++            nemochonk_idx::launch_nemochonk_indexer<GGML_TYPE_F16, 8>(
++                q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, n_stream, nem3, dst, q, k, w, m, stream);
+         }
+     }
+     CUDA_CHECK(cudaGetLastError());
+diff --git a/ggml/src/ggml-cuda/nemochonk_indexer.cuh b/ggml/src/ggml-cuda/nemochonk_indexer.cuh
+index 38f4f9c..0c61834 100644
+--- a/ggml/src/ggml-cuda/nemochonk_indexer.cuh
++++ b/ggml/src/ggml-cuda/nemochonk_indexer.cuh
+@@ -4,7 +4,7 @@
+ 
+ #if defined(GGML_USE_HIP)
+ 
+-// Fast gfx1151 (RDNA 3.5) 4-head (4x128) Lightning Indexer for F8_E4M3 and F16 keys.
++// Fast gfx1151 (RDNA 3.5) 4/8-head ({4,8}x128) Lightning Indexer for F8_E4M3 and F16 keys.
+ bool ggml_cuda_nemochonk_indexer_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ // Fast gfx1151 (RDNA 3.5) single-kernel per-query top-2048 selection / gather for n_kv > 2048.
+diff --git a/ggml/src/ggml-cuda/nemochonk_moe.cu b/ggml/src/ggml-cuda/nemochonk_moe.cu
+index a1d5fb1..c00d0ff 100644
+--- a/ggml/src/ggml-cuda/nemochonk_moe.cu
++++ b/ggml/src/ggml-cuda/nemochonk_moe.cu
+@@ -20,7 +20,7 @@ namespace {
+ constexpr int NEMOCHONK_MOE_WARP_SIZE   = 32;
+ constexpr int NEMOCHONK_MOE_NWARPS      = 8;  // 8 wave32s / block = 256 threads
+ constexpr int NEMOCHONK_MOE_MAX_SMEM_BK = 128; // up to K=4096 cached in LDS (4608 bytes)
+-constexpr int NEMOCHONK_MOE_MAX_F_INTER = 4096;
++constexpr int NEMOCHONK_MOE_MAX_F_INTER = 8192;
+ 
+ static __device__ __forceinline__ float nemochonk_warp_reduce_sum_w32(float x) {
+ #if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
+@@ -279,8 +279,10 @@ static __global__ void nemochonk_moe_w1_act_m1_kernel(
+ 
+     const block_mxfp4 * __restrict__ x_row =
+         vx + static_cast<int64_t>(expert_id) * stride_exp_x + static_cast<int64_t>(row) * stride_row_x;
++    const int64_t w1_qs_bytes  = static_cast<int64_t>(n_blocks) * 16 * nrows_x;
++    const int64_t w1_exp_bytes = static_cast<int64_t>(n_blocks) * 17 * nrows_x;
+     const uint8_t * __restrict__ w1_exp =
+-        reinterpret_cast<const uint8_t *>(vx) + static_cast<int64_t>(expert_id) * nemochonk_w1_layout::W1_EXP_BYTES;
++        reinterpret_cast<const uint8_t *>(vx) + static_cast<int64_t>(expert_id) * w1_exp_bytes;
+ 
+     const int kbx0 = lane >> 1;      // 0..15
+     const int iqs  = (lane & 1) * 2; // 0 or 2
+@@ -295,10 +297,10 @@ static __global__ void nemochonk_moe_w1_act_m1_kernel(
+             const int c  = ib >> 2;
+             const int jb = ib & 3;
+             const int * qs = reinterpret_cast<const int *>(
+-                w1_exp + ((static_cast<int64_t>(c) * nemochonk_w1_layout::W1_N + row) * 4 + jb) * 16);
++                w1_exp + ((static_cast<int64_t>(c) * nrows_x + row) * 4 + jb) * 16);
+             aux0   = gfx1151_load_once(qs + iqs + 0);
+             aux1   = gfx1151_load_once(qs + iqs + 1);
+-            e_byte = w1_exp[nemochonk_w1_layout::W1_QS_BYTES + (static_cast<int64_t>(c) * nemochonk_w1_layout::W1_N + row) * 4 + jb];
++            e_byte = w1_exp[w1_qs_bytes + (static_cast<int64_t>(c) * nrows_x + row) * 4 + jb];
+         } else {
+             const block_mxfp4 * bq4 = x_row + ib;
+             aux0   = gfx1151_get_int_b1_nt(bq4->qs, iqs + 0);
+@@ -364,8 +366,10 @@ static __global__ void nemochonk_moe_grouped_mxfp4_q8_1_kernel(
+ 
+     const block_mxfp4 * __restrict__ x_row =
+         vx + static_cast<int64_t>(spec.expert) * stride_exp_x + static_cast<int64_t>(row) * stride_row_x;
++    const int64_t w1_qs_bytes  = static_cast<int64_t>(n_blocks) * 16 * nrows_x;
++    const int64_t w1_exp_bytes = static_cast<int64_t>(n_blocks) * 17 * nrows_x;
+     const uint8_t * __restrict__ w1_exp =
+-        reinterpret_cast<const uint8_t *>(vx) + static_cast<int64_t>(spec.expert) * nemochonk_w1_layout::W1_EXP_BYTES;
++        reinterpret_cast<const uint8_t *>(vx) + static_cast<int64_t>(spec.expert) * w1_exp_bytes;
+ 
+     // Coalesced vdr=2, qi=4: 2 threads per block_mxfp4, 16 blocks per wave32 iteration.
+     const int kbx0 = lane >> 1;      // 0..15
+@@ -376,10 +380,10 @@ static __global__ void nemochonk_moe_grouped_mxfp4_q8_1_kernel(
+             const int c  = ib >> 2;
+             const int jb = ib & 3;
+             const int * qs = reinterpret_cast<const int *>(
+-                w1_exp + ((static_cast<int64_t>(c) * nemochonk_w1_layout::W1_N + row) * 4 + jb) * 16);
++                w1_exp + ((static_cast<int64_t>(c) * nrows_x + row) * 4 + jb) * 16);
+             aux0   = gfx1151_load_once(qs + iqs + 0);
+             aux1   = gfx1151_load_once(qs + iqs + 1);
+-            e_byte = w1_exp[nemochonk_w1_layout::W1_QS_BYTES + (static_cast<int64_t>(c) * nemochonk_w1_layout::W1_N + row) * 4 + jb];
++            e_byte = w1_exp[w1_qs_bytes + (static_cast<int64_t>(c) * nrows_x + row) * 4 + jb];
+         } else {
+             const block_mxfp4 * bq4 = x_row + ib;
+             aux0   = gfx1151_get_int_b1_nt(bq4->qs, iqs + 0);
+@@ -504,8 +508,8 @@ static __device__ __forceinline__ void nemochonk_fp4x4_to_f32(uint32_t word, int
+ }
+ 
+ // ReLU^2-sparse pair-plane W2 kernel (M = 1 fast path, 0 mm_ids_helper overhead).
+-// Grid: (W2_N / 128 = 6, n_expert_used, 1), Block: (32, 4) = 4 wave32s.
+-// Each lane owns 4 consecutive output rows (r = row0 + 4*lane); each wave loops over 8 chunks of 4 blocks.
++// Grid: (w2_n / 128, n_expert_used, 1), Block: (32, 4) = 4 wave32s.
++// Each lane owns 4 consecutive output rows (r = row0 + 4*lane); each wave loops over chunks of 4 blocks.
+ // Pair-planes where both (j, j+16) activations are zero are NEVER loaded from DRAM (~85-91% bandwidth saved!).
+ __launch_bounds__(128, 4)
+ static __global__ void nemochonk_moe_w2_sparse_pairs_m1_kernel(
+@@ -513,10 +517,11 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_m1_kernel(
+         const float   * __restrict__ h_act,
+         const int32_t * __restrict__ ids,
+         float         * __restrict__ dst,
++        const int w2_blocks,
++        const int w2_n,
+         const int64_t h_stride_slot,
+         const int64_t dst_stride_slot) {
+ #if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
+-    using namespace nemochonk_w2_layout;
+     const int lane        = threadIdx.x; // 0..31
+     const int wave        = __builtin_amdgcn_readfirstlane(threadIdx.y); // 0..3
+     const int row0        = static_cast<int>(blockIdx.x) * 128;
+@@ -532,14 +537,17 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_m1_kernel(
+         return;
+     }
+ 
+-    const uint8_t * exp_base = w2_repacked + static_cast<int64_t>(expert_id) * W2_EXP_BYTES;
++    const int w2_chunks        = w2_blocks >> 2;
++    const int64_t w2_qs_bytes  = static_cast<int64_t>(w2_blocks) * 16 * w2_n;
++    const int64_t w2_exp_bytes = static_cast<int64_t>(w2_blocks) * 17 * w2_n;
++    const uint8_t * exp_base = w2_repacked + static_cast<int64_t>(expert_id) * w2_exp_bytes;
+     const uint8_t * qs_base  = exp_base;
+-    const uint8_t * ex_base  = exp_base + W2_QS_BYTES;
++    const uint8_t * ex_base  = exp_base + w2_qs_bytes;
+     const float   * x_slot   = h_act + static_cast<int64_t>(expert_slot) * h_stride_slot;
+ 
+     float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+-    for (int c = wave; c < W2_CHUNKS; c += 4) {
+-        const uint4 sc4 = gfx1151_load_once(reinterpret_cast<const uint4 *>(ex_base + (static_cast<int64_t>(c) * W2_N + r) * 4));
++    for (int c = wave; c < w2_chunks; c += 4) {
++        const uint4 sc4 = gfx1151_load_once(reinterpret_cast<const uint4 *>(ex_base + (static_cast<int64_t>(c) * w2_n + r) * 4));
+         const uint32_t scw[4] = { sc4.x, sc4.y, sc4.z, sc4.w };
+ #pragma unroll
+         for (int jb = 0; jb < 4; ++jb) {
+@@ -550,12 +558,12 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_m1_kernel(
+                 continue;
+             }
+             uint32_t pm = (nz | (nz >> 16)) & 0xFFFFu;
+-            const uint8_t * plane_base = qs_base + static_cast<int64_t>(b) * 16 * W2_N + r;
++            const uint8_t * plane_base = qs_base + static_cast<int64_t>(b) * 16 * w2_n + r;
+             float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+             while (pm != 0u) {
+                 const int j = __builtin_ctz(pm);
+                 pm &= pm - 1u;
+-                const uint32_t word = gfx1151_load_once(reinterpret_cast<const uint32_t *>(plane_base + j * W2_N));
++                const uint32_t word = gfx1151_load_once(reinterpret_cast<const uint32_t *>(plane_base + static_cast<int64_t>(j) * w2_n));
+                 if ((nz >> j) & 1u) {
+                     float wt[4];
+                     nemochonk_fp4x4_to_f32(word, j, wt);
+@@ -602,13 +610,13 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_m1_kernel(
+         *reinterpret_cast<float4 *>(dst_slot + r) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+     }
+ #else
+-    GGML_UNUSED_VARS(w2_repacked, h_act, ids, dst, h_stride_slot, dst_stride_slot);
++    GGML_UNUSED_VARS(w2_repacked, h_act, ids, dst, w2_blocks, w2_n, h_stride_slot, dst_stride_slot);
+     NO_DEVICE_CODE;
+ #endif
+ }
+ 
+ // Grouped ReLU^2-sparse pair-plane W2 kernel (M_TILE = 4 for M=2..64, M_TILE = 8 for M > 64 prefill).
+-// Grid: (W2_N / 128 = 6, ntj, 1), Block: (32, 4) = 4 wave32s.
++// Grid: (w2_n / 128, ntj, 1), Block: (32, 4) = 4 wave32s.
+ template <int M_TILE>
+ __launch_bounds__(128, 2)
+ static __global__ void nemochonk_moe_w2_sparse_pairs_grouped_kernel(
+@@ -618,12 +626,13 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_grouped_kernel(
+         const int32_t                   * __restrict__ ids_dst,
+         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+         float                           * __restrict__ dst,
++        const int w2_blocks,
++        const int w2_n,
+         const int n_expert_used,
+         const int64_t h_stride_row,
+         const int64_t dst_stride_slot,
+         const int64_t dst_stride_tok) {
+ #if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
+-    using namespace nemochonk_w2_layout;
+     const ggml_cuda_mm_id_tile_spec spec = tile_spec[blockIdx.y];
+     const int n_cols = spec.col_high - spec.col_low;
+     if (spec.expert < 0 || n_cols <= 0) {
+@@ -635,9 +644,12 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_grouped_kernel(
+     const int row0 = static_cast<int>(blockIdx.x) * 128;
+     const int r    = row0 + 4 * lane;
+ 
+-    const uint8_t * exp_base = w2_repacked + static_cast<int64_t>(spec.expert) * W2_EXP_BYTES;
++    const int w2_chunks        = w2_blocks >> 2;
++    const int64_t w2_qs_bytes  = static_cast<int64_t>(w2_blocks) * 16 * w2_n;
++    const int64_t w2_exp_bytes = static_cast<int64_t>(w2_blocks) * 17 * w2_n;
++    const uint8_t * exp_base = w2_repacked + static_cast<int64_t>(spec.expert) * w2_exp_bytes;
+     const uint8_t * qs_base  = exp_base;
+-    const uint8_t * ex_base  = exp_base + W2_QS_BYTES;
++    const uint8_t * ex_base  = exp_base + w2_qs_bytes;
+ 
+     const float * x_ptrs[M_TILE];
+ #pragma unroll
+@@ -647,8 +659,8 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_grouped_kernel(
+     }
+ 
+     float acc[M_TILE][4] = {};
+-    for (int c = wave; c < W2_CHUNKS; c += 4) {
+-        const uint4 sc4 = gfx1151_load_once(reinterpret_cast<const uint4 *>(ex_base + (static_cast<int64_t>(c) * W2_N + r) * 4));
++    for (int c = wave; c < w2_chunks; c += 4) {
++        const uint4 sc4 = gfx1151_load_once(reinterpret_cast<const uint4 *>(ex_base + (static_cast<int64_t>(c) * w2_n + r) * 4));
+         const uint32_t scw[4] = { sc4.x, sc4.y, sc4.z, sc4.w };
+ #pragma unroll
+         for (int jb = 0; jb < 4; ++jb) {
+@@ -666,12 +678,12 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_grouped_kernel(
+                 continue;
+             }
+             uint32_t pm = (any | (any >> 16)) & 0xFFFFu;
+-            const uint8_t * plane_base = qs_base + static_cast<int64_t>(b) * 16 * W2_N + r;
++            const uint8_t * plane_base = qs_base + static_cast<int64_t>(b) * 16 * w2_n + r;
+             float sum[M_TILE][4] = {};
+             while (pm != 0u) {
+                 const int j = __builtin_ctz(pm);
+                 pm &= pm - 1u;
+-                const uint32_t word = gfx1151_load_once(reinterpret_cast<const uint32_t *>(plane_base + j * W2_N));
++                const uint32_t word = gfx1151_load_once(reinterpret_cast<const uint32_t *>(plane_base + static_cast<int64_t>(j) * w2_n));
+                 if ((any >> j) & 1u) {
+                     float wt[4];
+                     nemochonk_fp4x4_to_f32(word, j, wt);
+@@ -748,7 +760,7 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_grouped_kernel(
+         __syncthreads();
+     }
+ #else
+-    GGML_UNUSED_VARS(w2_repacked, h_act, ids_src1, ids_dst, tile_spec, dst, n_expert_used,
++    GGML_UNUSED_VARS(w2_repacked, h_act, ids_src1, ids_dst, tile_spec, dst, w2_blocks, w2_n, n_expert_used,
+                      h_stride_row, dst_stride_slot, dst_stride_tok);
+     NO_DEVICE_CODE;
+ #endif
+@@ -770,7 +782,7 @@ static __device__ __forceinline__ uint32_t nemochonk_fp4_n4_to_i8x4(uint32_t n4)
+ #endif
+ 
+ // Prefill double-buffered FP16 WMMA pair-plane W2 kernel (M > 32, J_tile = 32 tokens, N_TILE = 128 rows/block).
+-// Grid: (W2_N / 128 = 6, ntj, 1), Block: (32, 4) = 4 wave32s.
++// Grid: (w2_n / 128, ntj, 1), Block: (32, 4) = 4 wave32s.
+ // Each wave owns 32 output rows (r0, r1 = r0+16) x 32 tokens (t0: 0..15, t1: 16..31) -> 8x FP16 WMMAs/block!
+ // Double-buffered LDS (8.7 KiB): global loads for block b+1 overlap with 8x FP16 WMMAs on block b (1 barrier/block!).
+ // RDNA 3.5 WMMA mapping: wmma(A=h_act[16,16], B=W2[16,16], C) -> lane holds fixed B-col = W2 row (lane & 15),
+@@ -783,12 +795,13 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_wmma_kernel(
+         const int32_t                   * __restrict__ ids_dst,
+         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+         float                           * __restrict__ dst,
++        const int w2_blocks,
++        const int w2_n,
+         const int n_expert_used,
+         const int64_t h_stride_row,
+         const int64_t dst_stride_slot,
+         const int64_t dst_stride_tok) {
+ #if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
+-    using namespace nemochonk_w2_layout;
+     using v16h = __attribute__((ext_vector_type(16))) _Float16;
+     using v8f  = __attribute__((ext_vector_type(8))) float;
+ 
+@@ -808,9 +821,11 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_wmma_kernel(
+     const int r0       = row0 + r0_in;
+     const int r1       = row0 + r1_in;
+ 
+-    const uint8_t * exp_base = w2_repacked + static_cast<int64_t>(spec.expert) * W2_EXP_BYTES;
++    const int64_t w2_qs_bytes  = static_cast<int64_t>(w2_blocks) * 16 * w2_n;
++    const int64_t w2_exp_bytes = static_cast<int64_t>(w2_blocks) * 17 * w2_n;
++    const uint8_t * exp_base = w2_repacked + static_cast<int64_t>(spec.expert) * w2_exp_bytes;
+     const uint8_t * qs_base  = exp_base;
+-    const uint8_t * ex_base  = exp_base + W2_QS_BYTES;
++    const uint8_t * ex_base  = exp_base + w2_qs_bytes;
+ 
+     __shared__ _Float16 smem_x[2][32][36];
+     __shared__ uint8_t  smem_w[2][16][128];
+@@ -848,12 +863,12 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_wmma_kernel(
+         smem_x[buf][load_tok1][load_k4 + 2] = static_cast<_Float16>(v1.z);
+         smem_x[buf][load_tok1][load_k4 + 3] = static_cast<_Float16>(v1.w);
+ 
+-        const uint8_t * plane_blk = qs_base + static_cast<int64_t>(b) * 16 * W2_N + row0 + w_roff;
++        const uint8_t * plane_blk = qs_base + static_cast<int64_t>(b) * 16 * w2_n + row0 + w_roff;
+ #pragma unroll
+         for (int p = 0; p < 4; ++p) {
+             const int jj = w_j0 + p * 4;
+             *reinterpret_cast<uint32_t *>(&smem_w[buf][jj][w_roff]) =
+-                *reinterpret_cast<const uint32_t *>(plane_blk + jj * W2_N);
++                *reinterpret_cast<const uint32_t *>(plane_blk + static_cast<int64_t>(jj) * w2_n);
+         }
+     };
+ 
+@@ -890,18 +905,18 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_wmma_kernel(
+     __syncthreads();
+ 
+     uint32_t sc0 = 0u, sc1 = 0u;
+-    for (int b = 0; b < W2_BLOCKS; ++b) {
++    for (int b = 0; b < w2_blocks; ++b) {
+         const int cur = b & 1;
+         const int nxt = cur ^ 1;
+         const int jb  = b & 3;
+         if (jb == 0) {
+             const int c = b >> 2;
+-            sc0 = *reinterpret_cast<const uint32_t *>(ex_base + (static_cast<int64_t>(c) * W2_N + r0) * 4);
+-            sc1 = *reinterpret_cast<const uint32_t *>(ex_base + (static_cast<int64_t>(c) * W2_N + r1) * 4);
++            sc0 = *reinterpret_cast<const uint32_t *>(ex_base + (static_cast<int64_t>(c) * w2_n + r0) * 4);
++            sc1 = *reinterpret_cast<const uint32_t *>(ex_base + (static_cast<int64_t>(c) * w2_n + r1) * 4);
+         }
+ 
+         // Prefetch block b+1 into smem[nxt] while computing 8x FP16 WMMAs on smem[cur]!
+-        if (b + 1 < W2_BLOCKS) {
++        if (b + 1 < w2_blocks) {
+             load_block_to_smem(b + 1, nxt);
+         }
+ 
+@@ -988,7 +1003,7 @@ static __global__ void nemochonk_moe_w2_sparse_pairs_wmma_kernel(
+         }
+     }
+ #else
+-    GGML_UNUSED_VARS(w2_repacked, h_act, ids_src1, ids_dst, tile_spec, dst, n_expert_used,
++    GGML_UNUSED_VARS(w2_repacked, h_act, ids_src1, ids_dst, tile_spec, dst, w2_blocks, w2_n, n_expert_used,
+                      h_stride_row, dst_stride_slot, dst_stride_tok);
+     NO_DEVICE_CODE;
+ #endif
+@@ -1118,12 +1133,12 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
+     const int64_t dst_stride_tok  = dst->nb[2] / ts_dst;
+     const int64_t ids_stride      = ids->nb[1] / ggml_type_size(ids->type);
+ 
+-    // Fast path for NemoChonk f=4096, n_out=768 with in-place ReLU^2-sparse pair-plane W2:
++    // Fast path for NemoChonk with in-place ReLU^2-sparse pair-plane W2 (Nano-95B & Flash-422B):
+     // Kernel 1: coalesced W1 + fused clamped_relu2 -> FP32 h_act (no clamped_relu2_f32, no quantize_q8_1!)
+     // Kernel 2: ReLU^2-sparse pair-plane W2 skipping ~85-91% zero DRAM reads!
+-    if (n_ff_inter == nemochonk_w2_layout::W2_K && n_out == nemochonk_w2_layout::W2_N &&
+-            nemochonk_w2_layout::ensure_w2_repacked_inplace(ctx, down_exps)) {
++    if (nemochonk_w2_layout::ensure_w2_repacked_inplace(ctx, down_exps)) {
+         const bool w1_repacked = nemochonk_w1_layout::is_w1_repacked(up_exps);
++        const int w2_blocks = n_ff_inter / QK_MXFP4;
+         ggml_cuda_pool_alloc<float> h_act(ctx.pool(), static_cast<size_t>(n_tokens) * n_expert_used * n_ff_inter);
+         const float inv_relu_clamp = 1.0f / relu_clamp;
+ 
+@@ -1153,7 +1168,7 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
+                 }
+             }
+             {
+-                const dim3 grid_w2(nemochonk_w2_layout::W2_N / 128u, static_cast<unsigned int>(n_expert_used), 1u);
++                const dim3 grid_w2(static_cast<unsigned int>(n_out / 128), static_cast<unsigned int>(n_expert_used), 1u);
+                 const dim3 block_w2(32u, 4u, 1u);
+                 const ggml_cuda_kernel_launch_params lp_w2(grid_w2, block_w2, 0, stream);
+                 ggml_cuda_kernel_launch(
+@@ -1162,6 +1177,7 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
+                     h_act.get(),
+                     static_cast<const int32_t *>(ids->data),
+                     static_cast<float *>(dst->data),
++                    w2_blocks, n_out,
+                     static_cast<int64_t>(n_ff_inter), dst_stride_slot);
+             }
+             return;
+@@ -1216,7 +1232,7 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
+         }
+         {
+             // h_act is laid out as [n_ff_inter, n_expert_used, n_tokens], so ids_dst[col] == tok*n_expert_used + slot indexes h_act directly!
+-            const dim3 grid_w2(nemochonk_w2_layout::W2_N / 128u, static_cast<unsigned int>(ntj), 1u);
++            const dim3 grid_w2(static_cast<unsigned int>(n_out / 128), static_cast<unsigned int>(ntj), 1u);
+             const dim3 block_w2(32u, 4u, 1u);
+             const ggml_cuda_kernel_launch_params lp_w2(grid_w2, block_w2, 0, stream);
+             ggml_cuda_kernel_launch(
+@@ -1227,6 +1243,7 @@ void ggml_cuda_nemochonk_moe_fused_up_act_down(
+                 ids_dst.get(),
+                 tile_spec.get(),
+                 static_cast<float *>(dst->data),
++                w2_blocks, n_out,
+                 n_expert_used, static_cast<int64_t>(n_ff_inter), dst_stride_slot, dst_stride_tok);
+         }
+         return;
+@@ -1427,6 +1444,8 @@ bool ggml_cuda_nemochonk_moe_w2_sparse_pairs(
+     const size_t ts_src1 = ggml_type_size(src1->type);
+     const size_t ts_dst  = ggml_type_size(dst->type);
+ 
++    const int w2_blocks         = static_cast<int>(src0->ne[0] / QK_MXFP4);
++    const int w2_n              = static_cast<int>(src0->ne[1]);
+     const int64_t ne02          = src0->ne[2];
+     const int64_t ne11          = src1->ne[1];
+     const int64_t ne12          = src1->ne[2];
+@@ -1436,7 +1455,7 @@ bool ggml_cuda_nemochonk_moe_w2_sparse_pairs(
+     const int64_t dst_stride_tok  = dst->nb[2] / ts_dst;
+ 
+     if (ne12 == 1 && ne11 == n_expert_used) {
+-        const dim3 grid_w2(nemochonk_w2_layout::W2_N / 128u, static_cast<unsigned int>(n_expert_used), 1u);
++        const dim3 grid_w2(static_cast<unsigned int>(w2_n / 128), static_cast<unsigned int>(n_expert_used), 1u);
+         const dim3 block_w2(32u, 4u, 1u);
+         const ggml_cuda_kernel_launch_params lp_w2(grid_w2, block_w2, 0, stream);
+         ggml_cuda_kernel_launch(
+@@ -1445,6 +1464,7 @@ bool ggml_cuda_nemochonk_moe_w2_sparse_pairs(
+             static_cast<const float *>(src1->data),
+             static_cast<const int32_t *>(ids->data),
+             static_cast<float *>(dst->data),
++            w2_blocks, w2_n,
+             h_stride_row, dst_stride_slot);
+         return true;
+     }
+@@ -1464,11 +1484,11 @@ bool ggml_cuda_nemochonk_moe_w2_sparse_pairs(
+         static_cast<const int32_t *>(ids->data), ids_src1.get(), ids_dst.get(), tile_spec.get(),
+         static_cast<int>(ne02), static_cast<int>(ne12), static_cast<int>(n_expert_used), static_cast<int>(ne11),
+         J_tile, si1, sis1, /*write_inverse=*/ false,
+-        dst->data, nemochonk_w2_layout::W2_N, dst_stride_slot, dst_stride_tok, dst->type, stream);
++        dst->data, w2_n, dst_stride_slot, dst_stride_tok, dst->type, stream);
+ 
+     const dim3 block_w2(32u, 4u, 1u);
+     if (!use_wmma) {
+-        const dim3 grid_w2(nemochonk_w2_layout::W2_N / 128u, static_cast<unsigned int>(ntj), 1u);
++        const dim3 grid_w2(static_cast<unsigned int>(w2_n / 128), static_cast<unsigned int>(ntj), 1u);
+         const ggml_cuda_kernel_launch_params lp_w2(grid_w2, block_w2, 0, stream);
+         ggml_cuda_kernel_launch(
+             nemochonk_moe_w2_sparse_pairs_grouped_kernel<4>, lp_w2,
+@@ -1478,9 +1498,10 @@ bool ggml_cuda_nemochonk_moe_w2_sparse_pairs(
+             ids_dst.get(),
+             tile_spec.get(),
+             static_cast<float *>(dst->data),
++            w2_blocks, w2_n,
+             static_cast<int>(n_expert_used), h_stride_row, dst_stride_slot, dst_stride_tok);
+     } else {
+-        const dim3 grid_w2(nemochonk_w2_layout::W2_N / 128u, static_cast<unsigned int>(ntj), 1u);
++        const dim3 grid_w2(static_cast<unsigned int>(w2_n / 128), static_cast<unsigned int>(ntj), 1u);
+         const ggml_cuda_kernel_launch_params lp_w2(grid_w2, block_w2, 0, stream);
+         ggml_cuda_kernel_launch(
+             nemochonk_moe_w2_sparse_pairs_wmma_kernel, lp_w2,
+@@ -1490,6 +1511,7 @@ bool ggml_cuda_nemochonk_moe_w2_sparse_pairs(
+             ids_dst.get(),
+             tile_spec.get(),
+             static_cast<float *>(dst->data),
++            w2_blocks, w2_n,
+             static_cast<int>(n_expert_used), h_stride_row, dst_stride_slot, dst_stride_tok);
+     }
+     return true;
+diff --git a/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu b/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu
+index 1ee2f6b..b6d8d63 100644
+--- a/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu
++++ b/ggml/src/ggml-cuda/nemochonk_moe_prefill_wmma.cu
+@@ -637,7 +637,7 @@ mxfp4_regw_moe_kernel(
+         return;
+     }
+ 
+-    const int n_parts = N / kBN; // W1: 4096/256=16, W2: 768/256=3
++    const int n_parts = N / kBN; // Nano-95B W1: 16, W2: 3; Flash-422B W1: 28, W2: 6
+     const int n_units = n_tiles * n_parts;
+ 
+     const int tid   = threadIdx.x;       // 0..255
+@@ -646,34 +646,39 @@ mxfp4_regw_moe_kernel(
+     const int wave0 = __builtin_amdgcn_readfirstlane(wave);
+     const int ln    = lane & 15;         // 0..15
+     const int hi    = lane >> 4;         // 0 or 1
+-    const int nc    = K / KC;            // W1(KC=128): 6, W2(KC=64): 64
++    const int nc    = K / KC;            // Nano-95B W1: 6, W2: 64; Flash-422B W1: 12, W2: 112
+     const Transpose4Sel tsel = make_transpose4_sel(lane);
+ 
++    // Wave-uniform expert layout byte sizes (identical formula for W1 chunk-major & W2 pair-plane).
++    const size_t w_n         = static_cast<size_t>(N);
++    const size_t w_blocks    = static_cast<size_t>(K / QK_MXFP4);
++    const size_t w_qs_bytes  = w_blocks * 16u * w_n;
++    const size_t w_exp_bytes = w_blocks * 17u * w_n;
++
+     // Precompute lane-constant byte offsets for coalesced global weight loads.
+     unsigned int q_off = Pair
+-        ? static_cast<unsigned int>((lane & 3) * nemochonk_w2_layout::W2_N + wave * 32 + 4 * (lane >> 2))
++        ? static_cast<unsigned int>((lane & 3) * N + wave * 32 + 4 * (lane >> 2))
+         : static_cast<unsigned int>(tid * 64);
+     unsigned int e_off = static_cast<unsigned int>(tid * 4);
+ 
+     auto load_q = [&](int expert, int row0, int c, int bb) -> uint4 {
+         if constexpr (Pair) {
+-            using namespace nemochonk_w2_layout;
+             const int b = c * kCb + bb;
+-            const size_t base_off = static_cast<size_t>(expert) * W2_EXP_BYTES
+-                                  + static_cast<size_t>(b) * 16 * W2_N + row0;
++            const size_t base_off = static_cast<size_t>(expert) * w_exp_bytes
++                                  + static_cast<size_t>(b) * 16u * w_n + static_cast<size_t>(row0);
+             const UniformBase ub(w_base + base_off);
+             unsigned int w[4];
+ #pragma unroll
+             for (int i = 0; i < 4; ++i) {
+-                w[i] = ub.at(static_cast<size_t>(4 * i) * W2_N).template load<unsigned int>(q_off);
++                w[i] = ub.at(static_cast<size_t>(4 * i) * w_n).template load<unsigned int>(q_off);
+             }
+             return make_uint4(w[0], w[1], w[2], w[3]);
+         } else {
+-            using namespace nemochonk_w1_layout;
+             const int c128  = (kCb == 4) ? c : (c >> 1);
+             const int bb128 = (kCb == 4) ? bb : ((c & 1) * 2 + bb);
+-            const size_t base_off = static_cast<size_t>(expert) * W1_EXP_BYTES
+-                                  + (static_cast<size_t>(c128) * W1_N + row0) * 64 + bb128 * 16;
++            const size_t base_off = static_cast<size_t>(expert) * w_exp_bytes
++                                  + (static_cast<size_t>(c128) * w_n + static_cast<size_t>(row0)) * 64u
++                                  + static_cast<size_t>(bb128) * 16u;
+             return UniformBase(w_base + base_off).template load<uint4>(q_off);
+         }
+     };
+@@ -681,24 +686,13 @@ mxfp4_regw_moe_kernel(
+     auto load_ex = [&](int expert, int row0, int c) -> uint32_t {
+         const int c128 = (kCb == 4) ? c : (c >> 1);
+         const int half = (kCb == 4) ? 0 : (c & 1);
+-        if constexpr (Pair) {
+-            using namespace nemochonk_w2_layout;
+-            const size_t base_off = static_cast<size_t>(expert) * W2_EXP_BYTES
+-                                  + W2_QS_BYTES + (static_cast<size_t>(c128) * W2_N + row0) * 4 + half * 2;
+-            if constexpr (kCb == 4) {
+-                return UniformBase(w_base + base_off).template load<uint32_t>(e_off);
+-            } else {
+-                return static_cast<uint32_t>(UniformBase(w_base + base_off).template load<uint16_t>(e_off));
+-            }
++        const size_t base_off = static_cast<size_t>(expert) * w_exp_bytes
++                              + w_qs_bytes + (static_cast<size_t>(c128) * w_n + static_cast<size_t>(row0)) * 4u
++                              + static_cast<size_t>(half) * 2u;
++        if constexpr (kCb == 4) {
++            return UniformBase(w_base + base_off).template load<uint32_t>(e_off);
+         } else {
+-            using namespace nemochonk_w1_layout;
+-            const size_t base_off = static_cast<size_t>(expert) * W1_EXP_BYTES
+-                                  + W1_QS_BYTES + (static_cast<size_t>(c128) * W1_N + row0) * 4 + half * 2;
+-            if constexpr (kCb == 4) {
+-                return UniformBase(w_base + base_off).template load<uint32_t>(e_off);
+-            } else {
+-                return static_cast<uint32_t>(UniformBase(w_base + base_off).template load<uint16_t>(e_off));
+-            }
++            return static_cast<uint32_t>(UniformBase(w_base + base_off).template load<uint16_t>(e_off));
+         }
+     };
+ 
+@@ -1364,6 +1358,9 @@ int ggml_cuda_try_fuse_nemochonk_moe_prefill_wmma(
+         !nemochonk_w2_layout::is_w2_repack_eligible(down_exps)) {
+         return 0;
+     }
++    if (up_exps->ne[2] > kMaxExperts || down_exps->ne[2] != up_exps->ne[2] || down_exps->ne[0] != up_exps->ne[1]) {
++        return 0;
++    }
+     if (latent->type != GGML_TYPE_F32 && latent->type != GGML_TYPE_BF16) {
+         return 0;
+     }
+diff --git a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh b/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh
+index 55c10ea..835a4e2 100644
+--- a/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh
++++ b/ggml/src/ggml-cuda/nemochonk_mxfp4_layout.cuh
+@@ -5,50 +5,85 @@
+ #include "common-launch.cuh"
+ #include "gfx1151_buffer_load.cuh"
+ 
++#include <atomic>
++#include <climits>
+ #include <cstdint>
+ #include <mutex>
+ #include <unordered_set>
+ 
+-// In-place MXFP4 W2 (ffn_down_exps: [K=4096, N=768, E=512]) pair-plane layout for ReLU^2 zero-skipping.
+-// Exact same byte footprint as standard row-major block_mxfp4 (768 * 128 * 17 = 1,671,168 bytes / expert -> 0 B extra RAM):
+-//   - Offset 0 .. 1,572,864: qs[128 blocks][16 pair-planes][768 rows] (uint8_t)
+-//       pair-plane j (0..15) holds element j in low nibble and element j+16 in high nibble for all 768 rows contiguously.
+-//       When both elements j and j+16 are zero (ReLU^2 ~85-91% sparse), the entire 768-byte plane (6 cache lines) is skipped!
+-//   - Offset 1,572,864 .. 1,671,168: ex[32 chunks][768 rows][4 blocks] (uint8_t)
+-//       chunk c = b/4 (0..31), 4 consecutive block exponents per row -> 4 rows x 4 exponents = 16 B coalesced uint4 load!
++// Global monotonic epoch bumped whenever an in-place MXFP4 W1/W2 layout repack or
++// buffer invalidation occurs, so every ggml_backend_cuda_context (target, draft, etc.)
++// drops any stale captured CUDA/HIP graphs that assumed the prior weight layout.
++namespace nemochonk_mxfp4_layout {
+ 
+-namespace nemochonk_w2_layout {
++inline std::atomic<uint64_t> & layout_epoch() {
++    static std::atomic<uint64_t> epoch{0};
++    return epoch;
++}
++
++inline uint64_t get_layout_epoch() {
++    return layout_epoch().load(std::memory_order_acquire);
++}
++
++inline void bump_layout_epoch() {
++    layout_epoch().fetch_add(1, std::memory_order_acq_rel);
++}
++
++} // namespace nemochonk_mxfp4_layout
++
++// In-place MXFP4 W2 (ffn_down_exps: [K, N, E], e.g. Nano-95B [4096, 768, 512] or Flash-422B [7168, 1536, 512])
++// pair-plane layout for ReLU^2 zero-skipping and coalesced WMMA Transpose4 loads.
++// Exact same byte footprint as standard row-major block_mxfp4 (N * (K/32) * 17 bytes / expert -> 0 B extra RAM):
++//   - Offset 0 .. qs_bytes: qs[blocks][16 pair-planes][N rows] (uint8_t)
++//       pair-plane j (0..15) holds element j in low nibble and element j+16 in high nibble for all N rows contiguously.
++//       When both elements j and j+16 are zero (ReLU^2 ~85-91% sparse), the entire N-byte plane is skipped!
++//   - Offset qs_bytes .. exp_bytes: ex[chunks][N rows][4 blocks] (uint8_t)
++//       chunk c = b/4 (0..chunks-1), 4 consecutive block exponents per row -> 4 rows x 4 exponents = 16 B coalesced uint4 load!
+ 
+-constexpr int W2_K        = 4096;
+-constexpr int W2_N        = 768;
+-constexpr int W2_BLOCKS   = W2_K / QK_MXFP4; // 128
+-constexpr int W2_CHUNKS   = W2_BLOCKS / 4;   // 32
+-constexpr int W2_QS_BYTES = W2_BLOCKS * 16 * W2_N; // 1,572,864
+-constexpr int W2_EX_BYTES = W2_CHUNKS * W2_N * 4;  //    98,304
+-constexpr int W2_EXP_BYTES = W2_QS_BYTES + W2_EX_BYTES; // 1,671,168 == 768 * 128 * 17
++namespace nemochonk_w2_layout {
+ 
+-static_assert(W2_EXP_BYTES == W2_N * W2_BLOCKS * (int) sizeof(block_mxfp4), "W2 pair-plane layout must match block_mxfp4 byte size");
++struct Layout {
++    int32_t K;         // ne[0], multiple of 128
++    int32_t N;         // ne[1], multiple of 256
++    int32_t blocks;    // K / QK_MXFP4
++    int32_t chunks;    // blocks / 4
++    int64_t qs_bytes;  // blocks * 16 * N
++    int64_t ex_bytes;  // chunks * N * 4
++    int64_t exp_bytes; // qs_bytes + ex_bytes == N * blocks * sizeof(block_mxfp4)
++};
++
++inline Layout make_layout(int64_t K, int64_t N) {
++    const int32_t blocks    = static_cast<int32_t>(K / QK_MXFP4);
++    const int32_t chunks    = blocks / 4;
++    const int64_t qs_bytes  = static_cast<int64_t>(blocks) * 16 * N;
++    const int64_t ex_bytes  = static_cast<int64_t>(chunks) * N * 4;
++    const int64_t exp_bytes = qs_bytes + ex_bytes;
++    return Layout{ static_cast<int32_t>(K), static_cast<int32_t>(N), blocks, chunks, qs_bytes, ex_bytes, exp_bytes };
++}
+ 
+ // Copy 1 expert from standard row-major block_mxfp4 into scratch in pair-plane layout.
+-// Grid: (W2_BLOCKS, 1, 1), Block: (256, 1, 1).
++// Grid: (w2_blocks, 1, 1), Block: (256, 1, 1).
+ __launch_bounds__(256, 2)
+ static __global__ void w2_repack_to_pair_planes_kernel(
+         const block_mxfp4 * __restrict__ src_exp,
+-        uint8_t           * __restrict__ dst_exp) {
+-    const int b   = static_cast<int>(blockIdx.x); // 0..127
++        uint8_t           * __restrict__ dst_exp,
++        const int32_t w2_n,
++        const int32_t w2_blocks,
++        const int64_t w2_qs_bytes) {
++    const int b   = static_cast<int>(blockIdx.x); // 0..w2_blocks-1
+     const int c   = b >> 2;
+     const int jb  = b & 3;
+     const int tid = static_cast<int>(threadIdx.x);
+ 
+-    uint8_t * dst_qs = dst_exp + static_cast<int64_t>(b) * 16 * W2_N;
+-    uint8_t * dst_ex = dst_exp + W2_QS_BYTES + static_cast<int64_t>(c) * W2_N * 4;
++    uint8_t * dst_qs = dst_exp + static_cast<int64_t>(b) * 16 * w2_n;
++    uint8_t * dst_ex = dst_exp + w2_qs_bytes + static_cast<int64_t>(c) * w2_n * 4;
+ 
+-    for (int r = tid; r < W2_N; r += 256) {
+-        const block_mxfp4 blk = src_exp[static_cast<int64_t>(r) * W2_BLOCKS + b];
++    for (int r = tid; r < w2_n; r += 256) {
++        const block_mxfp4 blk = src_exp[static_cast<int64_t>(r) * w2_blocks + b];
+         dst_ex[r * 4 + jb] = blk.e;
+ #pragma unroll
+         for (int j = 0; j < 16; ++j) {
+-            dst_qs[j * W2_N + r] = blk.qs[j];
++            dst_qs[static_cast<int64_t>(j) * w2_n + r] = blk.qs[j];
+         }
+     }
+ }
+@@ -78,7 +113,11 @@ inline bool is_w2_repack_eligible(const ggml_tensor * w2) {
+     if (!w2 || w2->type != GGML_TYPE_MXFP4) {
+         return false;
+     }
+-    if (w2->ne[0] != W2_K || w2->ne[1] != W2_N || w2->ne[2] < 64 || w2->ne[3] != 1) {
++    const int64_t K = w2->ne[0];
++    const int64_t N = w2->ne[1];
++    // Down-projection W2: K > N (strictly disjoint from W1 where K < N),
++    // K multiple of 128 (4 MXFP4 blocks / chunk), N multiple of 256 (kBN = 256, also multiple of 128).
++    if (K < 128 || K > INT32_MAX || (K % 128) != 0 || N < 256 || N > INT32_MAX || (N % 256) != 0 || K <= N || w2->ne[2] < 64 || w2->ne[2] > INT32_MAX || w2->ne[3] != 1) {
+         return false;
+     }
+     if (!ggml_is_contiguous(w2)) {
+@@ -95,6 +134,31 @@ inline bool is_w2_repack_eligible(const ggml_tensor * w2) {
+     return true;
+ }
+ 
++inline void forget_w2_range(const void * base, size_t size) {
++    if (!base || size == 0) {
++        return;
++    }
++    const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
++    const uintptr_t hi = lo + size;
++    bool erased = false;
++    {
++        std::lock_guard<std::mutex> lock(repacked_w2_mutex());
++        auto & s = repacked_w2_set();
++        for (auto it = s.begin(); it != s.end(); ) {
++            const uintptr_t addr = reinterpret_cast<uintptr_t>(*it);
++            if (addr >= lo && addr < hi) {
++                it = s.erase(it);
++                erased = true;
++            } else {
++                ++it;
++            }
++        }
++    }
++    if (erased) {
++        nemochonk_mxfp4_layout::bump_layout_epoch();
++    }
++}
++
+ inline bool is_w2_repacked(const ggml_tensor * w2) {
+     if (!w2 || !w2->data) {
+         return false;
+@@ -122,23 +186,27 @@ inline bool ensure_w2_repacked_inplace(ggml_backend_cuda_context & ctx, const gg
+     }
+ #endif
+ 
++    const Layout lay = make_layout(w2->ne[0], w2->ne[1]);
++    GGML_ASSERT(lay.exp_bytes == static_cast<int64_t>(lay.N) * lay.blocks * static_cast<int64_t>(sizeof(block_mxfp4)));
++
+     const int n_experts = static_cast<int>(w2->ne[2]);
+     cudaStream_t stream = ctx.stream();
+-    // Temporary 1-expert staging buffer from pool (1.67 MB, immediately returned -> 0 B persistent extra RAM).
+-    ggml_cuda_pool_alloc<uint8_t> tmp(ctx.pool(), static_cast<size_t>(W2_EXP_BYTES));
++    // Temporary 1-expert staging buffer from pool (immediately returned -> 0 B persistent extra RAM).
++    ggml_cuda_pool_alloc<uint8_t> tmp(ctx.pool(), static_cast<size_t>(lay.exp_bytes));
+     uint8_t * base = reinterpret_cast<uint8_t *>(w2->data);
+ 
+-    const dim3 grid_dims(W2_BLOCKS, 1u, 1u);
++    const dim3 grid_dims(static_cast<unsigned int>(lay.blocks), 1u, 1u);
+     const dim3 block_dims(256u, 1u, 1u);
+     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, stream);
+ 
+     for (int e = 0; e < n_experts; ++e) {
+-        uint8_t * exp_ptr = base + static_cast<int64_t>(e) * W2_EXP_BYTES;
++        uint8_t * exp_ptr = base + static_cast<int64_t>(e) * lay.exp_bytes;
+         ggml_cuda_kernel_launch(
+             w2_repack_to_pair_planes_kernel, launch_params,
+             reinterpret_cast<const block_mxfp4 *>(exp_ptr),
+-            tmp.get());
+-        CUDA_CHECK(cudaMemcpyAsync(exp_ptr, tmp.get(), W2_EXP_BYTES, cudaMemcpyDeviceToDevice, stream));
++            tmp.get(),
++            lay.N, lay.blocks, lay.qs_bytes);
++        CUDA_CHECK(cudaMemcpyAsync(exp_ptr, tmp.get(), static_cast<size_t>(lay.exp_bytes), cudaMemcpyDeviceToDevice, stream));
+     }
+     CUDA_CHECK(cudaStreamSynchronize(stream));
+ 
+@@ -146,42 +214,56 @@ inline bool ensure_w2_repacked_inplace(ggml_backend_cuda_context & ctx, const gg
+         std::lock_guard<std::mutex> lock(repacked_w2_mutex());
+         repacked_w2_set().insert(w2->data);
+     }
++    nemochonk_mxfp4_layout::bump_layout_epoch();
+     return true;
+ }
+ 
+ } // namespace nemochonk_w2_layout
+ 
+-// In-place MXFP4 W1 (ffn_up_exps: [K=768, N=4096, E=512]) 16B-aligned chunk-major layout.
+-// Exact same byte footprint as standard row-major block_mxfp4 (4096 * 24 * 17 = 1,671,168 bytes / expert -> 0 B extra RAM):
+-//   - Offset 0 .. 1,572,864: qs[6 chunks][4096 rows][4 blocks][16 bytes] (16B-aligned uint4 loads per block!)
+-//   - Offset 1,572,864 .. 1,671,168: ex[6 chunks][4096 rows][4 bytes] (1 coalesced uint32_t per row per chunk!)
++// In-place MXFP4 W1 (ffn_up_exps: [K, N, E], e.g. Nano-95B [768, 4096, 512] or Flash-422B [1536, 7168, 512])
++// 16B-aligned chunk-major layout.
++// Exact same byte footprint as standard row-major block_mxfp4 (N * (K/32) * 17 bytes / expert -> 0 B extra RAM):
++//   - Offset 0 .. qs_bytes: qs[chunks][N rows][4 blocks][16 bytes] (16B-aligned uint4 loads per block!)
++//   - Offset qs_bytes .. exp_bytes: ex[chunks][N rows][4 bytes] (1 coalesced uint32_t per row per chunk!)
+ namespace nemochonk_w1_layout {
+ 
+-constexpr int W1_K         = 768;
+-constexpr int W1_N         = 4096;
+-constexpr int W1_BLOCKS    = W1_K / QK_MXFP4; // 24
+-constexpr int W1_CHUNKS    = W1_BLOCKS / 4;   // 6
+-constexpr int W1_QS_BYTES  = W1_CHUNKS * W1_N * 4 * 16; // 1,572,864
+-constexpr int W1_EX_BYTES  = W1_CHUNKS * W1_N * 4;      //    98,304
+-constexpr int W1_EXP_BYTES = W1_QS_BYTES + W1_EX_BYTES; // 1,671,168 == 4096 * 24 * 17
+-
+-static_assert(W1_EXP_BYTES == W1_N * W1_BLOCKS * (int) sizeof(block_mxfp4), "W1 chunk-major layout must match block_mxfp4 byte size");
++struct Layout {
++    int32_t K;         // ne[0], multiple of 128
++    int32_t N;         // ne[1], multiple of 256
++    int32_t blocks;    // K / QK_MXFP4
++    int32_t chunks;    // blocks / 4
++    int64_t qs_bytes;  // chunks * N * 64
++    int64_t ex_bytes;  // chunks * N * 4
++    int64_t exp_bytes; // qs_bytes + ex_bytes == N * blocks * sizeof(block_mxfp4)
++};
++
++inline Layout make_layout(int64_t K, int64_t N) {
++    const int32_t blocks    = static_cast<int32_t>(K / QK_MXFP4);
++    const int32_t chunks    = blocks / 4;
++    const int64_t qs_bytes  = static_cast<int64_t>(chunks) * N * 64;
++    const int64_t ex_bytes  = static_cast<int64_t>(chunks) * N * 4;
++    const int64_t exp_bytes = qs_bytes + ex_bytes;
++    return Layout{ static_cast<int32_t>(K), static_cast<int32_t>(N), blocks, chunks, qs_bytes, ex_bytes, exp_bytes };
++}
+ 
+ // Copy 1 expert from standard row-major block_mxfp4 into scratch in 16B-aligned chunk-major layout.
+ // Also canonicalizes -0 nibbles (0x8) to +0 (0x0).
+-// Grid: (W1_CHUNKS, 1, 1), Block: (256, 1, 1).
++// Grid: (w1_chunks, 1, 1), Block: (256, 1, 1).
+ __launch_bounds__(256, 2)
+ static __global__ void w1_repack_to_chunk_major_kernel(
+         const block_mxfp4 * __restrict__ src_exp,
+-        uint8_t           * __restrict__ dst_exp) {
+-    const int c   = static_cast<int>(blockIdx.x); // 0..5
++        uint8_t           * __restrict__ dst_exp,
++        const int32_t w1_n,
++        const int32_t w1_blocks,
++        const int64_t w1_qs_bytes) {
++    const int c   = static_cast<int>(blockIdx.x); // 0..w1_chunks-1
+     const int tid = static_cast<int>(threadIdx.x);
+ 
+-    uint8_t * dst_qs = dst_exp + static_cast<int64_t>(c) * W1_N * 64;
+-    uint8_t * dst_ex = dst_exp + W1_QS_BYTES + static_cast<int64_t>(c) * W1_N * 4;
++    uint8_t * dst_qs = dst_exp + static_cast<int64_t>(c) * w1_n * 64;
++    uint8_t * dst_ex = dst_exp + w1_qs_bytes + static_cast<int64_t>(c) * w1_n * 4;
+ 
+-    for (int r = tid; r < W1_N; r += 256) {
+-        const block_mxfp4 * src_row = src_exp + static_cast<int64_t>(r) * W1_BLOCKS + c * 4;
++    for (int r = tid; r < w1_n; r += 256) {
++        const block_mxfp4 * src_row = src_exp + static_cast<int64_t>(r) * w1_blocks + c * 4;
+         uint8_t * row_qs = dst_qs + static_cast<int64_t>(r) * 64;
+         uint8_t * row_ex = dst_ex + static_cast<int64_t>(r) * 4;
+ #pragma unroll
+@@ -224,7 +306,11 @@ inline bool is_w1_repack_eligible(const ggml_tensor * w1) {
+     if (!w1 || w1->type != GGML_TYPE_MXFP4) {
+         return false;
+     }
+-    if (w1->ne[0] != W1_K || w1->ne[1] != W1_N || w1->ne[2] < 64 || w1->ne[3] != 1) {
++    const int64_t K = w1->ne[0];
++    const int64_t N = w1->ne[1];
++    // Up-projection W1: K < N (strictly disjoint from W2 where K > N),
++    // K multiple of 128 (4 MXFP4 blocks / chunk, KC = 128), N multiple of 256 (kBN = 256).
++    if (K < 128 || K > INT32_MAX || (K % 128) != 0 || N < 256 || N > INT32_MAX || (N % 256) != 0 || K >= N || w1->ne[2] < 64 || w1->ne[2] > INT32_MAX || w1->ne[3] != 1) {
+         return false;
+     }
+     if (!ggml_is_contiguous(w1)) {
+@@ -241,6 +327,31 @@ inline bool is_w1_repack_eligible(const ggml_tensor * w1) {
+     return true;
+ }
+ 
++inline void forget_w1_range(const void * base, size_t size) {
++    if (!base || size == 0) {
++        return;
++    }
++    const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
++    const uintptr_t hi = lo + size;
++    bool erased = false;
++    {
++        std::lock_guard<std::mutex> lock(repacked_w1_mutex());
++        auto & s = repacked_w1_set();
++        for (auto it = s.begin(); it != s.end(); ) {
++            const uintptr_t addr = reinterpret_cast<uintptr_t>(*it);
++            if (addr >= lo && addr < hi) {
++                it = s.erase(it);
++                erased = true;
++            } else {
++                ++it;
++            }
++        }
++    }
++    if (erased) {
++        nemochonk_mxfp4_layout::bump_layout_epoch();
++    }
++}
++
+ inline bool is_w1_repacked(const ggml_tensor * w1) {
+     if (!w1 || !w1->data) {
+         return false;
+@@ -267,22 +378,26 @@ inline bool ensure_w1_repacked_inplace(ggml_backend_cuda_context & ctx, const gg
+     }
+ #endif
+ 
++    const Layout lay = make_layout(w1->ne[0], w1->ne[1]);
++    GGML_ASSERT(lay.exp_bytes == static_cast<int64_t>(lay.N) * lay.blocks * static_cast<int64_t>(sizeof(block_mxfp4)));
++
+     const int n_experts = static_cast<int>(w1->ne[2]);
+     cudaStream_t stream = ctx.stream();
+-    ggml_cuda_pool_alloc<uint8_t> tmp(ctx.pool(), static_cast<size_t>(W1_EXP_BYTES));
++    ggml_cuda_pool_alloc<uint8_t> tmp(ctx.pool(), static_cast<size_t>(lay.exp_bytes));
+     uint8_t * base = reinterpret_cast<uint8_t *>(w1->data);
+ 
+-    const dim3 grid_dims(W1_CHUNKS, 1u, 1u);
++    const dim3 grid_dims(static_cast<unsigned int>(lay.chunks), 1u, 1u);
+     const dim3 block_dims(256u, 1u, 1u);
+     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, stream);
+ 
+     for (int e = 0; e < n_experts; ++e) {
+-        uint8_t * exp_ptr = base + static_cast<int64_t>(e) * W1_EXP_BYTES;
++        uint8_t * exp_ptr = base + static_cast<int64_t>(e) * lay.exp_bytes;
+         ggml_cuda_kernel_launch(
+             w1_repack_to_chunk_major_kernel, launch_params,
+             reinterpret_cast<const block_mxfp4 *>(exp_ptr),
+-            tmp.get());
+-        CUDA_CHECK(cudaMemcpyAsync(exp_ptr, tmp.get(), W1_EXP_BYTES, cudaMemcpyDeviceToDevice, stream));
++            tmp.get(),
++            lay.N, lay.blocks, lay.qs_bytes);
++        CUDA_CHECK(cudaMemcpyAsync(exp_ptr, tmp.get(), static_cast<size_t>(lay.exp_bytes), cudaMemcpyDeviceToDevice, stream));
+     }
+     CUDA_CHECK(cudaStreamSynchronize(stream));
+ 
+@@ -290,6 +405,7 @@ inline bool ensure_w1_repacked_inplace(ggml_backend_cuda_context & ctx, const gg
+         std::lock_guard<std::mutex> lock(repacked_w1_mutex());
+         repacked_w1_set().insert(w1->data);
+     }
++    nemochonk_mxfp4_layout::bump_layout_epoch();
+     return true;
+ }
+ 
+-- 
+2.98.0
+

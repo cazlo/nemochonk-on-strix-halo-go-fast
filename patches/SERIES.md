@@ -7,10 +7,11 @@
 - **v3-final (PR #1)**: `bdede3001` (tag `nemochonk-v3-final`)
 - **Wave 2E Integrated (PR #2)**: `d8f7472e6` (tag `nemochonk-w2e-integrated`)
 - **Wave 3 Integrated (PR #3)**: `4bbc6a2cf` (tag `nemochonk-w3-integrated`)
-- **Wave 4 Integrated (Latest, PR #4)**: `w4-integrated` @ `576ca14da` (tag `nemochonk-w4-integrated`)
+- **Wave 4 Integrated (PR #4)**: `w4-integrated` @ `576ca14da` (tag `nemochonk-w4-integrated`)
+- **Flash-422B RPC & Kernel Unlocks (Latest, PR #5)**: `patches/0030-*` (on top of `w4-integrated`)
 - **Target Architecture**: AMD RDNA 3.5 (`-DGGML_HIP=ON -DGPU_TARGETS=gfx1151`)
 
-## Patch Manifest (29 Patches)
+## Patch Manifest (30 Patches)
 
 | # | Milestone | Tag | Commit | Diffstat | Patch File | Summary |
 |---|---|---|---|---|---|---|
@@ -43,10 +44,11 @@
 | 0027 | Wave 3 | `nemochonk-w3-integrated` | `4bbc6a2cf` | 1 file, +29/-8 | `0027-ggml-hip-wire-hc_residual-fused-x_panel-registration.patch` | Wire `hc_residual` fused `x_panel` registration into `nemochonk_dense_prefill` + fix host-pass `RDNA3_5` guard (`101/101` HC calls emitting fused F16 `x_panel`, `-68.4%` `pack_x` time) |
 | 0028 | Wave 4 | — | `c467c89f0` | 1 file, +547/-190 | `0028-ggml-hip-Wave-4-Track-2-NA-7-KC-64-DoubleBuf-W2-para.patch` | `W2 NA=7 KC=64 DoubleBuf` (`213 VGPRs, 0 spills, 7 w/SIMD`, `-19.5 ms/pass`), 3-class `W1` SGPR `UniformBase` `load_a` + 3-inst hw `tanh`, dead `s_wave_nz` removal, parallel 256-thread longest-expert-first grouping |
 | 0029 | Wave 4 | `nemochonk-w4-integrated` | `576ca14da` | 2 files, +134/-30 | `0029-ggml-hip-vec4-moe_weighted_reduction-opt-in-unsigned.patch` | Vectorized `float4` `moe_weighted_reduction` + opt-in unsigned `E4M4` 1-byte `h_bucket` (`GGML_ENABLE_MOE_E4M4=1`, `-168 MB` scratch VRAM; default stays 100% lossless F16) |
+| 0030 | Flash-422B | `nemochonk-w4-422b-opt` | `9024c51` | 13 files, +999/-528 | `0030-hip-gfx1151-Flash-422B-HC-5632-GQA32-Indexer-8H-HeadSc.patch` | Generalize Wave 1–4 `gfx1151` kernels for Flash-422B (`d_model=5632` HC residual + BF16 `HC_WRITE`/`HC_WRITE_READ`, `GQA=32:1` FlashAttn, 8-head Lightning Indexer + upstream `neq1==8` CPU-fallback fix, `HEAD_K=5632` Head Screen + `forget_head_screen_range`, runtime `(K,N)` MXFP4 W1/W2 in-place repack + ReLU²-sparse W2 decode, un-shadowed `grouped_mxfp4` for `M=2..16`, persistent-RPC `forget_w1/w2_range`, & `layout_epoch` HIP-graph invalidation; 0 VGPR spills) |
 
 ## Applying the Series
 
-Verified with sequential `git am` on a clean `4a1463166` checkout (`PATCH_SERIES_29_GIT_AM_CHECK=OK`, `TREE_IDENTICAL_TO_576CA14DA=OK`).
+Verified with sequential `git am` on a clean `4a1463166` checkout (`PATCH_SERIES_30_GIT_AM_CHECK=OK`, `0030` `GIT_AM_TREE_IDENTICAL_OK` on top of `576ca14da`).
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp.git llama.cpp
@@ -65,4 +67,5 @@ To apply up to a specific milestone:
 - **`v3-final` (PR #1, `bdede3001`)**: `git am patches/000[1-9]-*.patch patches/001[0-9]-*.patch`
 - **Wave 2E Integrated (PR #2, `d8f7472e6`)**: `git am patches/000[1-9]-*.patch patches/001[0-9]-*.patch patches/002[0-3]-*.patch`
 - **Wave 3 Integrated (PR #3, `4bbc6a2cf`)**: `git am patches/000[1-9]-*.patch patches/001[0-9]-*.patch patches/002[0-7]-*.patch`
-- **Full Wave 4 Integrated Stack (PR #4, `576ca14da`)**: `git am patches/*.patch`
+- **Wave 4 Integrated Stack (PR #4, `576ca14da`)**: `git am patches/000[1-9]-*.patch patches/001[0-9]-*.patch patches/002[0-9]-*.patch`
+- **Full Stack + Flash-422B Unlocks (PR #5, `nemochonk-w4-422b-opt`)**: `git am patches/*.patch`
