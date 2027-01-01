@@ -151,4 +151,43 @@ Standardized 3-prompt suite (`-dev RPC0,ROCm0 -devd ROCm0 -ts 36,64 -lm none -fa
 ### Key Takeaways & Next Steps
 1. **`--requant-trunk-q4k` is the single largest pure-AR win (+37.6% decode, +11.0% prefill)** on Flash-422B (`10.55 -> 14.52 tok/s` AR, `142.5 -> 158.2 tok/s` prefill).
 2. **`C2_mtp2_d2t48k_q4k` (`--spec-draft-n-max 2` + `d2t-48k`) is the best overall serving config**: beats `n-max 3` (`C1`) on both reasoning (`16.83` vs `15.23`) and code (`15.39` vs `13.13`), and beats `d2t-32k` (`C3`) by preserving ~5% higher acceptance (`50.0%` vs `44.5%`).
-3. **Next levers**: Direct firewall-scoped 2.5GbE TCP vs SSH tunnel benchmark, `rocprofv3` kernel-family breakdown on Flash-422B (`pp2048`/`pp4096` + `M=3` verify step), and Thunderbolt 4 cutover (`-ub 512 -> 2048`).
+
+---
+
+## 6. `rocprofv3 --kernel-trace` Profile (`w4-422b-opt`, `--requant-trunk-q4k 1`, `-b 2048 -ub 512`)
+
+Measured via `llama-bench -p 512,2048 -n 64 -r 1 -dev RPC0/ROCm0 -ts 36/64 -sm layer -ngl 999 -lm none -fa 1 -ctk q8_0 -ctv q8_0 --requant-trunk-q4k 1 -b 2048 -ub 512` under `rocprofv3 --kernel-trace` (2.5GbE SSH tunnel):
+
+- **`pp512`**: **`283.32 tok/s`**
+- **`pp2048`**: **`450.86 tok/s`**
+- **`tg64`**: **`13.31 tok/s`** (`14.52 tok/s` without `rocprofv3` tracing overhead)
+
+### 6.1 Gorgon Halo (`ROCm0`) Kernel-Family Breakdown
+
+#### Prefill (`pp2048` — `5,305.0 ms` GPU kernel sum across overlapping streams, `3,738.9 ms` wall)
+
+| Kernel | GPU Time (ms) | Share | Calls | Avg (µs/call) | Status / Finding |
+|---|---:|---:|---:|---:|---|
+| `void mul_mat_q<` (generic MMQ) | **2,470.59** | **46.6%** | 184 | 13,427.1 | **#1 bottleneck**: `mxfp4_regw_moe_kernel` had **0 calls**! |
+| `f16_tile_product_256x128_kernel` | 1,113.76 | 21.0% | 924 | 1,205.4 | Firing cleanly |
+| `dequant_q4_K_to_f16_panel_kernel` | 406.67 | 7.7% | 668 | 608.8 | Eliminated by `--cache-prefill-panels` |
+| `k_bin_bcast` / `quantize_mmq_q8_1` / `Cijk` | 423.02 | 8.0% | 1,080 | — | Supporting ops / rocBLAS |
+| `flash_attn_ext_f16<256,256>` | 83.34 | 1.6% | 28 | 2,976.4 | `gqa16_d256` had `0` calls (`-ctk q8_0 -ctv q8_0` KV) |
+| `gated_delta_net_gdp3_prefill_v2` | 74.23 | 1.4% | 100 | 742.3 | Firing cleanly |
+| `ssm_conv_state_f4_qkv_l2norm` | 58.61 | 1.1% | 100 | 586.1 | Firing cleanly |
+
+#### Decode (`tg64` — `4,978.5 ms` wall = `76.6 ms/tok`; Gorgon Halo GPU `4,105.7 ms` = `63.2 ms/tok` [82.5%], Strix Halo + 2.5GbE SSH wait `872.8 ms` = `13.4 ms/tok` [17.5%])
+
+| Kernel | GPU Time (ms) | Share | Calls | Avg (µs/call) | Status / Finding |
+|---|---:|---:|---:|---:|---|
+| `ggml_cuda_mmvq_kernel` | 1,495.27 | 36.4% | 15,015 | 99.6 | `23.0 ms/tok` |
+| `nemochonk_moe` (`MXFP4` decode) | 1,259.06 | 30.7% | 8,255 | 152.5 | `19.4 ms/tok` |
+| `head_screen_rescore_kernel<5632>` | **432.89** | **10.5%** | 65 | **6,659.9** | **#2 bottleneck**: rescoring too many survivors! |
+| `mul_mat_vec_f<bf16>` | 370.90 | 9.0% | 1,495 | 248.1 | `5.7 ms/tok` |
+| `head_screen_coarse_m1_to_4<1,5632>` | **210.32** | **5.1%** | 65 | **3,235.7** | Combined head screen = **`9.90 ms/tok`** (> raw `Q8_0` `~5.75 ms`!) |
+
+### 6.2 Three Root-Cause Discoveries Targeted for Wave 4.6
+
+1. **`mxfp4_regw_moe_kernel` had `0` calls (46.6% of prefill)**: `nemochonk_mxfp4_layout.cuh` hardcodes `w2->ne[0] != W2_K || w2->ne[1] != W2_N` (Nano-95B's `768/512/4096`), rejecting Flash-422B's `K=1536, d_ff=7168`. This blocked both Wave 4 `mxfp4_regw_moe_kernel` prefill and `nemochonk_moe_w2_sparse_pairs` decode.
+2. **`nemochonk_head_screen<5632>` regressed decode (`9.90 ms/tok` vs `~5.75 ms/tok` raw `Q8_0`)**: `rescore_kernel` alone took `6.66 ms/tok`, indicating nearly the full `262,144` vocab survived coarse screening.
+3. **`hc_write_read_rms_norm` had `0` calls** while `hc_read_rms_norm` fired `6,075` times (`397.2 ms` total) — needs diagnosis of why `fusion.cu` failed to match the 422B HC write+read graph pattern.
