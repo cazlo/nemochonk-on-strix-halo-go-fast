@@ -1,0 +1,138 @@
+From 2c1f22aa3b321ea5e8e6b0e24d9a1fb2a2354da9 Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 11:58:51 -0800
+Subject: [PATCH 27/27] ggml-hip: wire hc_residual fused x_panel registration +
+ fix host-pass RDNA3_5 guard
+
+---
+ ggml/src/ggml-cuda/hc_residual.cu | 37 ++++++++++++++++++++++++-------
+ 1 file changed, 29 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/hc_residual.cu b/ggml/src/ggml-cuda/hc_residual.cu
+index 7f318a3e7..95d483c96 100644
+--- a/ggml/src/ggml-cuda/hc_residual.cu
++++ b/ggml/src/ggml-cuda/hc_residual.cu
+@@ -12,12 +12,18 @@
+ #include <mutex>
+ #include <unordered_map>
+ 
++#if defined(GGML_USE_HIP)
++namespace nemochonk_dense_prefill {
++void register_prepacked_x_panel(cudaStream_t stream, const void * src1_data, int M, int K, const void * panel_ptr, int device = -1);
++}
++#endif
++
+ namespace {
+ 
+ constexpr int HC_READ_BLOCK_SIZE = 256;
+ constexpr int HC_READ_MAX_REG    = 16; // 256 * 16 = 4096 elements single-pass in registers
+ 
+-#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++#if defined(GGML_USE_HIP)
+ struct hc_xpanel_slot {
+     void *       panel_ptr = nullptr;
+     size_t       cap_bytes = 0;
+@@ -75,7 +81,12 @@ static uint4 * hc_acquire_xpanel_slot(cudaStream_t stream, const void * src1_dat
+ 
+     auto & s = ring.slots[idx];
+     if (s.cap_bytes < bytes) {
++        hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
++        if (hipStreamIsCapturing(stream, &cap_status) != hipSuccess || cap_status != hipStreamCaptureStatusNone) {
++            return nullptr;
++        }
+         if (s.panel_ptr != nullptr) {
++            (void) cudaStreamSynchronize(stream);
+             (void) cudaFree(s.panel_ptr);
+             s.panel_ptr = nullptr;
+             s.cap_bytes = 0;
+@@ -92,7 +103,9 @@ static uint4 * hc_acquire_xpanel_slot(cudaStream_t stream, const void * src1_dat
+     s.valid     = true;
+     return static_cast<uint4 *>(s.panel_ptr);
+ }
++#endif // defined(GGML_USE_HIP)
+ 
++#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
+ static __device__ __forceinline__ void hc_store_xpanel_f4(
+         uint4 * __restrict__ xpanel,
+         const int tok,
+@@ -683,8 +696,10 @@ void ggml_cuda_op_hc_read_rms_norm(
+             ctx.convert_scratch_set(scratch, n_tokens, GGML_TYPE_Q8_1);
+             return;
+         }
+-#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
+-        if (hc_prepack_xpanel_enabled() && n_tokens >= 256 && (n_embd % 128 == 0) && ggml_is_contiguous(dst)) {
++#if defined(GGML_USE_HIP)
++        const int cc = ggml_cuda_info().devices[ctx.device].cc;
++        if (GGML_CUDA_CC_IS_RDNA3_5(cc) && hc_prepack_xpanel_enabled() &&
++                n_tokens >= 256 && (n_embd % 128 == 0) && ggml_is_contiguous(dst)) {
+             uint4 * xp = hc_acquire_xpanel_slot(ctx.stream(), dst->data, n_tokens, n_embd);
+             if (xp != nullptr) {
+                 const int n_tokens_pad = (n_tokens + 127) & ~127;
+@@ -699,6 +714,7 @@ void ggml_cuda_op_hc_read_rms_norm(
+                     static_cast<block_q8_1 *>(nullptr),
+                     xp,
+                     n_embd, n_tokens, dst_stride, int64_t(0), eps);
++                nemochonk_dense_prefill::register_prepacked_x_panel(ctx.stream(), dst->data, n_tokens, n_embd, xp, ctx.device);
+                 return;
+             }
+         }
+@@ -787,8 +803,10 @@ void ggml_cuda_op_hc_write_read_rms_norm(
+     const dim3 block_dims(HC_READ_BLOCK_SIZE, 1, 1);
+     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+ 
+-#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
+-    const bool try_xpanel = hc_prepack_xpanel_enabled() && n_tokens >= 256 && (n_embd % 128 == 0) &&
++#if defined(GGML_USE_HIP)
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    const bool try_xpanel = GGML_CUDA_CC_IS_RDNA3_5(cc) && hc_prepack_xpanel_enabled() &&
++                            n_tokens >= 256 && (n_embd % 128 == 0) &&
+                             ggml_is_contiguous(dst1) && (dst2 == nullptr || ggml_is_contiguous(dst2));
+     if (try_xpanel) {
+         uint4 * xp1 = hc_acquire_xpanel_slot(ctx.stream(), dst1->data, n_tokens, n_embd);
+@@ -814,6 +832,8 @@ void ggml_cuda_op_hc_write_read_rms_norm(
+                     static_cast<float *>(dst2->data),
+                     xp2,
+                     n_embd, n_tokens, dst1_stride, dst2_stride, eps1, eps2);
++                nemochonk_dense_prefill::register_prepacked_x_panel(ctx.stream(), dst1->data, n_tokens, n_embd, xp1, ctx.device);
++                nemochonk_dense_prefill::register_prepacked_x_panel(ctx.stream(), dst2->data, n_tokens, n_embd, xp2, ctx.device);
+             } else {
+                 ggml_cuda_kernel_launch(
+                     hc_write_read_rms_norm_f32_kernel<false, true>, lp_pad,
+@@ -831,6 +851,7 @@ void ggml_cuda_op_hc_write_read_rms_norm(
+                     static_cast<float *>(nullptr),
+                     static_cast<uint4 *>(nullptr),
+                     n_embd, n_tokens, dst1_stride, int64_t(0), eps1, 0.0f);
++                nemochonk_dense_prefill::register_prepacked_x_panel(ctx.stream(), dst1->data, n_tokens, n_embd, xp1, ctx.device);
+             }
+             return;
+         }
+@@ -875,7 +896,7 @@ void ggml_cuda_op_hc_write_read_rms_norm(
+ }
+ 
+ const void * ggml_cuda_hc_get_prepacked_x_panel(cudaStream_t stream, const void * src1_data, int M, int K) {
+-#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++#if defined(GGML_USE_HIP)
+     if (!hc_prepack_xpanel_enabled() || src1_data == nullptr || M < 256 || (K % 128) != 0) {
+         return nullptr;
+     }
+@@ -897,7 +918,7 @@ const void * ggml_cuda_hc_get_prepacked_x_panel(cudaStream_t stream, const void
+ }
+ 
+ void ggml_cuda_hc_invalidate_prepacked_x_panel(cudaStream_t stream, const void * data) {
+-#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++#if defined(GGML_USE_HIP)
+     if (data == nullptr) {
+         return;
+     }
+@@ -917,7 +938,7 @@ void ggml_cuda_hc_invalidate_prepacked_x_panel(cudaStream_t stream, const void *
+ }
+ 
+ void ggml_cuda_hc_clear_prepacked_x_panels(cudaStream_t stream) {
+-#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA3_5) || defined(__gfx1151__))
++#if defined(GGML_USE_HIP)
+     std::lock_guard<std::mutex> lock(g_hc_xpanel_mu);
+     auto it = g_hc_xpanel_rings.find((uintptr_t) stream);
+     if (it != g_hc_xpanel_rings.end()) {
+-- 
+2.98.0
+

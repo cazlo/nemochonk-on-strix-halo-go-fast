@@ -1,0 +1,872 @@
+From 84910cfd784c40d882aaab10a74b81af66498c5b Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 11:58:51 -0800
+Subject: [PATCH 26/27] ggml-hip: Wave 3 SSM_CONV_QKV_L2NORM 32/32 fusion +
+ dual-issue RDNA3.5 GDP-3 prefill v2 (+185 t/s)
+
+---
+ ggml/src/ggml-cuda/fusion.cu          | 264 +++++++++++++-------
+ ggml/src/ggml-cuda/gated_delta_net.cu | 333 +++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/ssm-conv.cu        | 114 ++++++---
+ 3 files changed, 583 insertions(+), 128 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index a0cdcca21..06d9ce760 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1571,6 +1571,136 @@ static bool ggml_cuda_is_cast(const ggml_tensor * t) {
+ 
+ // conv history of a recurrent layer (build_conv_state_replay):
+ // GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
++// Shared tail matcher for SSM_CONV_HIST and SSM_CONV_STATE:
++// matches VIEW(q)->L2_NORM(q)->[optional RESHAPE(q)], VIEW(k)->L2_NORM(k)->[optional RESHAPE(k)], VIEW(v)->CONT(v)
++// directly after `silu` at `silu_idx`, eliminating the intermediate mixed buffer + 64 L2_NORM + 32 CONT launches!
++// Returns total extra nodes past `silu_idx` consumed (6..8), or 0 if not matched.
++static int ggml_cuda_try_fuse_ssm_conv_qkv_l2norm_tail(
++        ggml_backend_cuda_context * cuda_ctx,
++        ggml_cgraph * cgraph,
++        int silu_idx,
++        const ggml_cuda_ssm_conv_state<float> & args,
++        const ggml_tensor * state_src,
++        const ggml_tensor * cols_src,
++        const ggml_tensor * x_src,
++        const ggml_tensor * w,
++        ggml_tensor * silu,
++        int64_t C,
++        int64_t n_t,
++        int64_t S) {
++    static const bool disable_qkv_l2 = []() {
++        const char * env = getenv("GGML_CUDA_DISABLE_SSM_QKV_L2_FUSE");
++        return env != nullptr && atoi(env) != 0;
++    }();
++    if (disable_qkv_l2 || silu_idx + 6 >= cgraph->n_nodes ||
++        ggml_cuda_info().devices[cuda_ctx->device].warp_size != 32 ||
++        (C % 512 != 0) ||
++        ((args.x_st & 3) != 0) || ((args.x_ss & 3) != 0) ||
++        (((uintptr_t) args.x & 15u) != 0u)) {
++        return 0;
++    }
++    if (args.state_sc == 1 && (((args.state_sj & 3) != 0) || ((args.state_ss & 3) != 0) || (((uintptr_t) args.state & 15u) != 0u))) {
++        return 0;
++    }
++    if (args.store_sc == 1 && (((args.store_sj & 3) != 0) || ((args.store_ss & 3) != 0) || (((uintptr_t) args.store & 15u) != 0u))) {
++        return 0;
++    }
++    if (ggml_node_get_use_count(cgraph, silu_idx) != 3 || (silu->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
++        return 0;
++    }
++
++    auto view_single_use = [&](int idx) -> bool {
++        return ggml_node_get_use_count(cgraph, idx) == 1 && (cgraph->nodes[idx]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
++    };
++
++    int p = silu_idx + 1;
++    const int vq_idx = p;
++    const ggml_tensor * vq = cgraph->nodes[p++];
++    if (p >= cgraph->n_nodes) { return 0; }
++    ggml_tensor * q = cgraph->nodes[p++];
++    if (vq->op != GGML_OP_VIEW || q->op != GGML_OP_L2_NORM || vq->view_src != silu || q->src[0] != vq ||
++        !view_single_use(vq_idx)) {
++        return 0;
++    }
++    // DFS post-order emits ggml_reshape_4d(q) between q and view_k.
++    if (p < cgraph->n_nodes && cgraph->nodes[p]->op == GGML_OP_RESHAPE && cgraph->nodes[p]->src[0] == q) {
++        ++p;
++    }
++    if (p + 1 >= cgraph->n_nodes) { return 0; }
++    const int vk_idx = p;
++    const ggml_tensor * vk = cgraph->nodes[p++];
++    ggml_tensor * k = cgraph->nodes[p++];
++    if (vk->op != GGML_OP_VIEW || k->op != GGML_OP_L2_NORM || vk->view_src != silu || k->src[0] != vk ||
++        !view_single_use(vk_idx)) {
++        return 0;
++    }
++    // DFS post-order emits ggml_reshape_4d(k) between k and view_v.
++    if (p < cgraph->n_nodes && cgraph->nodes[p]->op == GGML_OP_RESHAPE && cgraph->nodes[p]->src[0] == k) {
++        ++p;
++    }
++    if (p + 1 >= cgraph->n_nodes) { return 0; }
++    const int vv_idx = p;
++    const ggml_tensor * vv = cgraph->nodes[p++];
++    ggml_tensor * v = cgraph->nodes[p++];
++    if (vv->op != GGML_OP_VIEW || v->op != GGML_OP_CONT || vv->view_src != silu || v->src[0] != vv ||
++        !view_single_use(vv_idx)) {
++        return 0;
++    }
++
++    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32 ||
++        !ggml_is_contiguous(q) || !ggml_is_contiguous(k) || !ggml_is_contiguous(v) ||
++        vq->ne[0] != 128 || vk->ne[0] != 128 ||
++        vq->ne[3] != n_t * S || vk->ne[3] != n_t * S || vv->ne[3] != n_t * S) {
++        return 0;
++    }
++
++    const int64_t q_w = vq->ne[0] * vq->ne[1] * vq->ne[2];
++    const int64_t k_w = vk->ne[0] * vk->ne[1] * vk->ne[2];
++    const int64_t v_w = vv->ne[0] * vv->ne[1] * vv->ne[2];
++    const int64_t q_end = q_w;
++    const int64_t k_end = q_w + k_w;
++    const bool layout_ok =
++        (q_w % 128 == 0) && (k_w % 128 == 0) && (v_w % 4 == 0) && (q_w + k_w + v_w == C) &&
++        vq->view_offs == 0 &&
++        vk->view_offs == (size_t) q_end * sizeof(float) &&
++        vv->view_offs == (size_t) k_end * sizeof(float) &&
++        vq->nb[1] == (size_t) vq->ne[0] * sizeof(float) &&
++        vq->nb[2] == (size_t) (vq->ne[0] * vq->ne[1]) * sizeof(float) &&
++        vq->nb[3] == silu->nb[1] &&
++        vk->nb[1] == (size_t) vk->ne[0] * sizeof(float) &&
++        vk->nb[2] == (size_t) (vk->ne[0] * vk->ne[1]) * sizeof(float) &&
++        vk->nb[3] == silu->nb[1] &&
++        vv->nb[1] == (size_t) vv->ne[0] * sizeof(float) &&
++        vv->nb[2] == (size_t) (vv->ne[0] * vv->ne[1]) * sizeof(float) &&
++        vv->nb[3] == silu->nb[1] &&
++        ggml_nelements(q) == q_w * n_t * S &&
++        ggml_nelements(k) == k_w * n_t * S &&
++        ggml_nelements(v) == v_w * n_t * S &&
++        (((uintptr_t) q->data & 15u) == 0u) &&
++        (((uintptr_t) k->data & 15u) == 0u) &&
++        (((uintptr_t) v->data & 15u) == 0u);
++    if (!layout_ok) {
++        return 0;
++    }
++
++    bool overlap = ggml_cuda_tensors_overlap(q, k) || ggml_cuda_tensors_overlap(q, v) || ggml_cuda_tensors_overlap(k, v);
++    for (const ggml_tensor * src : { state_src, cols_src, x_src, w }) {
++        if (src && (ggml_cuda_tensors_overlap(q, src) || ggml_cuda_tensors_overlap(k, src) || ggml_cuda_tensors_overlap(v, src))) {
++            overlap = true;
++        }
++    }
++    if (overlap) {
++        return 0;
++    }
++
++    float eps_q = 0.0f, eps_k = 0.0f;
++    memcpy(&eps_q, q->op_params, sizeof(float));
++    memcpy(&eps_k, k->op_params, sizeof(float));
++    ggml_cuda_fusion_count(cuda_ctx->device, "SSM_CONV_QKV_L2NORM");
++    ggml_cuda_op_ssm_conv_state_qkv_l2norm(*cuda_ctx, args, w, C, n_t, S, q_end, k_end, eps_q, eps_k, q, k, v);
++    return (p - 1) - silu_idx;
++}
++
+ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     static constexpr ggml_op ops[] = {
+         GGML_OP_GET_ROWS, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_CPY,
+@@ -1665,83 +1795,8 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
+     args.store_ss = store->nb[2]/sizeof(float);
+     args.n_dst    = n_dst;
+ 
+-    // Optional Wave 2E fusion: fuse trailing VIEW+L2_NORM(q), VIEW+L2_NORM(k), VIEW+CONT(v)
+-    // directly into ssm_conv_state_f4_qkv_l2norm, completely skipping the intermediate mixed buffer!
+-    static const bool disable_qkv_l2 = []() {
+-        const char * env = getenv("GGML_CUDA_DISABLE_SSM_QKV_L2_FUSE");
+-        return env != nullptr && atoi(env) != 0;
+-    }();
+-    if (!disable_qkv_l2 && i + 15 < cgraph->n_nodes &&
+-        ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 &&
+-        (C % 512 == 0) &&
+-        ((args.x_st & 3) == 0) && ((args.x_ss & 3) == 0) &&
+-        ((args.state_sj & 3) == 0) && ((args.state_ss & 3) == 0) &&
+-        ((args.store_sj & 3) == 0) && ((args.store_ss & 3) == 0) &&
+-        (((uintptr_t) args.x & 15u) == 0u) &&
+-        (((uintptr_t) args.state & 15u) == 0u) &&
+-        (((uintptr_t) args.store & 15u) == 0u)) {
+-        const ggml_tensor * vq = cgraph->nodes[i + 10];
+-        ggml_tensor *       q  = cgraph->nodes[i + 11];
+-        const ggml_tensor * vk = cgraph->nodes[i + 12];
+-        ggml_tensor *       k  = cgraph->nodes[i + 13];
+-        const ggml_tensor * vv = cgraph->nodes[i + 14];
+-        ggml_tensor *       v  = cgraph->nodes[i + 15];
+-
+-        if (vq->op == GGML_OP_VIEW && q->op == GGML_OP_L2_NORM &&
+-            vk->op == GGML_OP_VIEW && k->op == GGML_OP_L2_NORM &&
+-            vv->op == GGML_OP_VIEW && v->op == GGML_OP_CONT &&
+-            vq->view_src == silu && vk->view_src == silu && vv->view_src == silu &&
+-            q->src[0] == vq && k->src[0] == vk && v->src[0] == vv &&
+-            ggml_node_get_use_count(cgraph, i + 9) == 3 && (silu->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+-            ggml_node_has_n_uses(cgraph, i + 10, 1) &&
+-            ggml_node_has_n_uses(cgraph, i + 12, 1) &&
+-            ggml_node_has_n_uses(cgraph, i + 14, 1) &&
+-            q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
+-            ggml_is_contiguous(q) && ggml_is_contiguous(k) && ggml_is_contiguous(v) &&
+-            vq->ne[0] == 128 && vk->ne[0] == 128 &&
+-            vq->ne[3] == n_t * S && vk->ne[3] == n_t * S && vv->ne[3] == n_t * S) {
+-            const int64_t q_w = vq->ne[0] * vq->ne[1] * vq->ne[2];
+-            const int64_t k_w = vk->ne[0] * vk->ne[1] * vk->ne[2];
+-            const int64_t v_w = vv->ne[0] * vv->ne[1] * vv->ne[2];
+-            const int64_t q_end = q_w;
+-            const int64_t k_end = q_w + k_w;
+-            const bool layout_ok =
+-                (q_w % 128 == 0) && (k_w % 128 == 0) && (v_w % 4 == 0) && (q_w + k_w + v_w == C) &&
+-                vq->view_offs == 0 &&
+-                vk->view_offs == (size_t) q_end * sizeof(float) &&
+-                vv->view_offs == (size_t) k_end * sizeof(float) &&
+-                vq->nb[1] == (size_t) vq->ne[0] * sizeof(float) &&
+-                vq->nb[2] == (size_t) (vq->ne[0] * vq->ne[1]) * sizeof(float) &&
+-                vq->nb[3] == silu->nb[1] &&
+-                vk->nb[1] == (size_t) vk->ne[0] * sizeof(float) &&
+-                vk->nb[2] == (size_t) (vk->ne[0] * vk->ne[1]) * sizeof(float) &&
+-                vk->nb[3] == silu->nb[1] &&
+-                vv->nb[1] == (size_t) vv->ne[0] * sizeof(float) &&
+-                vv->nb[2] == (size_t) (vv->ne[0] * vv->ne[1]) * sizeof(float) &&
+-                vv->nb[3] == silu->nb[1] &&
+-                ggml_nelements(q) == q_w * n_t * S &&
+-                ggml_nelements(k) == k_w * n_t * S &&
+-                ggml_nelements(v) == v_w * n_t * S &&
+-                (((uintptr_t) q->data & 15u) == 0u) &&
+-                (((uintptr_t) k->data & 15u) == 0u) &&
+-                (((uintptr_t) v->data & 15u) == 0u);
+-            if (layout_ok) {
+-                bool overlap = ggml_cuda_tensors_overlap(q, k) || ggml_cuda_tensors_overlap(q, v) || ggml_cuda_tensors_overlap(k, v);
+-                for (const ggml_tensor * src : { hist, cols, x, w }) {
+-                    if (ggml_cuda_tensors_overlap(q, src) || ggml_cuda_tensors_overlap(k, src) || ggml_cuda_tensors_overlap(v, src)) {
+-                        overlap = true;
+-                    }
+-                }
+-                if (!overlap) {
+-                    float eps_q = 0.0f, eps_k = 0.0f;
+-                    memcpy(&eps_q, q->op_params, sizeof(float));
+-                    memcpy(&eps_k, k->op_params, sizeof(float));
+-                    ggml_cuda_fusion_count(cuda_ctx->device, "SSM_CONV_HIST_QKV_L2NORM");
+-                    ggml_cuda_op_ssm_conv_state_qkv_l2norm(*cuda_ctx, args, w, C, n_t, S, q_end, k_end, eps_q, eps_k, q, k, v);
+-                    return 15;
+-                }
+-            }
+-        }
++    if (int extra = ggml_cuda_try_fuse_ssm_conv_qkv_l2norm_tail(cuda_ctx, cgraph, i + 9, args, hist, cols, x, w, silu, C, n_t, S)) {
++        return (n - 1) + extra;
+     }
+ 
+     ggml_cuda_fusion_count(cuda_ctx->device, "SSM_CONV_HIST");
+@@ -1849,6 +1904,28 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
+         }
+     }
+ 
++    if (type_x == GGML_TYPE_F32) {
++        ggml_cuda_ssm_conv_state<float> args = {};
++        args.state    = (const float *) state->data;
++        args.state_sc = n_conv;
++        args.state_sj = 1;
++        args.state_ss = state->nb[2]/sizeof(float);
++        args.x        = (const float *) x->data;
++        args.x_st     = x->nb[1]/sizeof(float);
++        args.x_ss     = x->nb[2]/sizeof(float);
++        args.store    = (float *) store->data;
++        args.store_sc = n_conv;
++        args.store_sj = 1;
++        args.store_ss = store->nb[1]/sizeof(float);
++        args.n_dst    = n_conv;
++        if (int extra = ggml_cuda_try_fuse_ssm_conv_qkv_l2norm_tail(cuda_ctx, cgraph, j + 5, args, state, nullptr, x, w, silu, C, n_t, S)) {
++            return n_cast + n - 1 + extra;
++        }
++        ggml_cuda_fusion_count(cuda_ctx->device, n_cast ? "SSM_CONV_STATE_CAST" : "SSM_CONV_STATE");
++        ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
++        return n_cast + n - 1;
++    }
++
+     const auto launch = [&](auto type_tag) {
+         using T = decltype(type_tag);
+         ggml_cuda_ssm_conv_state<T> args = {};
+@@ -1868,7 +1945,6 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
+     };
+     ggml_cuda_fusion_count(cuda_ctx->device, n_cast ? "SSM_CONV_STATE_CAST" : "SSM_CONV_STATE");
+     switch (type_x) {
+-        case GGML_TYPE_F32:  launch(float{});       break;
+         case GGML_TYPE_BF16: launch(nv_bfloat16{}); break;
+         default: GGML_ABORT("unsupported type %s", ggml_type_name(type_x));
+     }
+@@ -2008,23 +2084,35 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx,
+ 
+     if (ggml_cuda_gather_nodes(cgraph, moved, end, state)) {
+         params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x), silu);
+-        if (hist && silu_idx + 6 < cgraph->n_nodes) {
+-            const ggml_tensor * vq = cgraph->nodes[silu_idx + 1];
+-            ggml_tensor *       q  = cgraph->nodes[silu_idx + 2];
+-            const ggml_tensor * vk = cgraph->nodes[silu_idx + 3];
+-            ggml_tensor *       k  = cgraph->nodes[silu_idx + 4];
+-            const ggml_tensor * vv = cgraph->nodes[silu_idx + 5];
+-            ggml_tensor *       v  = cgraph->nodes[silu_idx + 6];
+-            if (vq->op == GGML_OP_VIEW && q->op == GGML_OP_L2_NORM &&
++        if (silu_idx + 6 < cgraph->n_nodes) {
++            int p = silu_idx + 1;
++            const ggml_tensor * vq = cgraph->nodes[p++];
++            ggml_tensor *       q  = (p < cgraph->n_nodes) ? cgraph->nodes[p++] : nullptr;
++            if (q && p < cgraph->n_nodes && cgraph->nodes[p]->op == GGML_OP_RESHAPE && cgraph->nodes[p]->src[0] == q) {
++                ++p;
++            }
++            const ggml_tensor * vk = (p < cgraph->n_nodes) ? cgraph->nodes[p++] : nullptr;
++            ggml_tensor *       k  = (p < cgraph->n_nodes) ? cgraph->nodes[p++] : nullptr;
++            if (k && p < cgraph->n_nodes && cgraph->nodes[p]->op == GGML_OP_RESHAPE && cgraph->nodes[p]->src[0] == k) {
++                ++p;
++            }
++            const ggml_tensor * vv = (p < cgraph->n_nodes) ? cgraph->nodes[p++] : nullptr;
++            ggml_tensor *       v  = (p < cgraph->n_nodes) ? cgraph->nodes[p++] : nullptr;
++            if (vq && q && vk && k && vv && v &&
++                vq->op == GGML_OP_VIEW && q->op == GGML_OP_L2_NORM &&
+                 vk->op == GGML_OP_VIEW && k->op == GGML_OP_L2_NORM &&
+                 vv->op == GGML_OP_VIEW && v->op == GGML_OP_CONT &&
+                 vq->view_src == silu && vk->view_src == silu && vv->view_src == silu &&
+                 q->src[0] == vq && k->src[0] == vk && v->src[0] == vv) {
+                 for (ggml_tensor * dst_t : { q, k, v }) {
+                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x), dst_t);
+-                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(win->src[0]), dst_t);
+-                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(win->src[1]), dst_t);
+                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(conv->src[1]), dst_t);
++                    if (hist) {
++                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(win->src[0]), dst_t);
++                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(win->src[1]), dst_t);
++                    } else {
++                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(state), dst_t);
++                    }
+                 }
+             }
+         }
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index db0ef44b5..6342c76db 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -804,6 +804,315 @@ gated_delta_net_gdp3_prefill_hip_kernel(
+ #endif
+ }
+ 
++#if defined(RDNA3_5)
++// Dual-issue RDNA 3.5 GDP-3 prefill kernel (Gufo-inspired bank-conflict-free VGPR pairing):
++// Half a head per WG (32 V-rows = 4 waves = 128 threads -> 48 WGs for H=24 -> 2x fewer K/Q reads!),
++// kStage=8 double-buffered bank-conflict-free LDS (39 KB -> 3 WG/WGP = 3 waves/SIMD),
++// v_dual_fmac_f32 / v_dual_mul_f32 with odd-distance VGPR pairing + s_delay_alu + overlapped global prefetch.
++namespace gdp3_v2 {
++using f4   = float __attribute__((ext_vector_type(4)));
++using v16f = float __attribute__((ext_vector_type(16)));
++using v32f = float __attribute__((ext_vector_type(32)));
++
++constexpr int kStage       = 8;
++constexpr int kSteps       = 3;
++constexpr int kVecs        = kSteps + 1;
++constexpr int kKey         = 128;
++constexpr int kValue       = 64;
++constexpr int kBlockValues = 32;
++constexpr int kLaneRows    = 2;
++constexpr int kSubs        = 8;
++constexpr int kSubKeys     = kKey / kSubs;
++constexpr int kThreads     = kBlockValues / kLaneRows * kSubs; // 128
++constexpr int kWaves       = kThreads / 32;                    // 4
++constexpr int kOwn         = kStage / kWaves;                  // 2
++
++struct Stage {
++    f4    kq[kStage][kSubKeys / 4][kVecs * kSubs]; // 8 * 4 * 32 * 16 = 16,384 B
++    float v[kStage][kSteps][kBlockValues];         // 8 * 3 * 32 * 4  =  3,072 B
++    float coef[kStage][4];                         // 8 * 4 * 4       =    128 B
++};
++
++static __device__ __forceinline__ void lds_barrier() {
++    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
++}
++
++static __device__ __forceinline__ unsigned lds_addr(const void * p) {
++    return static_cast<unsigned>(reinterpret_cast<uintptr_t>(
++        (const __attribute__((address_space(3))) void *) p));
++}
++
++#define GDP3_PAIRS ".irp i,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n"
++#define GDP3_LOAD_KEYS(a, token) \
++    ".irp i,0,1,2,3\n" \
++    "ds_load_b128 v[98+16*" #a "+4*\\i:101+16*" #a "+4*\\i], %[keys] " \
++    "offset:" token "*2048+512*\\i+128*" #a "\n" \
++    ".endr\n"
++#define GDP3_LOAD_V(a, token) \
++    "ds_load_b64 v[48+2*" #a ":49+2*" #a "], %[v] " \
++    "offset:" token "*384+128*" #a "\n"
++#define GDP3_LOAD_COEF(token) \
++    "ds_load_b128 v[44:47], %[coef] offset:" token "*16\n"
++#define GDP3_ZERO(x) \
++    "v_dual_mov_b32 v[" #x "], 0 :: v_dual_mov_b32 v[" #x "+1], 0\n"
++#define GDP3_DOT_FIRST(a, x) \
++    "s_delay_alu instid0(VALU_DEP_2)\n" \
++    "v_fmac_f32_e32 v[" #x "], v[64], v[98+16*" #a "]\n"
++#define GDP3_DOT(i, a, x) \
++    "v_dual_fmac_f32 v[" #x "], v[64+" i "], v[98+16*" #a "+" i "] :: " \
++    "v_dual_fmac_f32 v[" #x "+1], v[79+" i "], v[97+16*" #a "+" i "]\n"
++#define GDP3_DOT_LAST(a, x) \
++    "s_delay_alu instid0(VALU_DEP_1)\n" GDP3_DOT("15", a, x) \
++    "s_delay_alu instid0(VALU_DEP_1)\n" \
++    "v_fmac_f32_e32 v[" #x "+1], v[95], v[113+16*" #a "]\n"
++#define GDP3_SUM(x) \
++    ".irp n,4,2,1\n" \
++    "s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_2)\n" \
++    "v_add_f32_dpp v[" #x "], v[" #x "], v[" #x "] row_xmask:\\n\n" \
++    "v_add_f32_dpp v[" #x "+1], v[" #x "+1], v[" #x "+1] row_xmask:\\n\n" \
++    ".endr\n"
++#define GDP3_FACTOR(a, x, t) \
++    "s_delay_alu instid0(VALU_DEP_1)\n" \
++    "v_dual_sub_f32 v[" #t "], v[48+2*" #a "], v[" #x "] :: " \
++    "v_dual_sub_f32 v[" #t "+1], v[49+2*" #a "], v[" #x "+1]\n" \
++    "s_delay_alu instid0(VALU_DEP_1)\n" \
++    "v_dual_mul_f32 v[" #t "], v[44+" #a "], v[" #t "] :: " \
++    "v_dual_mul_f32 v[" #t "+1], v[" #t "+1], v[44+" #a "]\n"
++#define GDP3_DECAY(i) \
++    ".if (" i "&2)\n" \
++    "v_dual_mul_f32 v[64+" i "], v40, v[64+" i "] :: " \
++    "v_dual_mul_f32 v[80+(" i "^1)], v[80+(" i "^1)], v40\n" \
++    ".else\n" \
++    "v_dual_mul_f32 v[64+" i "], v47, v[64+" i "] :: " \
++    "v_dual_mul_f32 v[80+(" i "^1)], v[80+(" i "^1)], v47\n" \
++    ".endif\n"
++#define GDP3_DECAY_DOT(x) \
++    "v_mov_b32_e32 v40, v47\n" GDP3_ZERO(x) \
++    GDP3_DECAY("0") GDP3_DECAY("1") GDP3_DOT_FIRST(0, x) \
++    GDP3_PAIRS GDP3_DECAY("\\i") \
++    "s_delay_alu instid0(VALU_DEP_2)\n" GDP3_DOT("(\\i-1)", 0, x) ".endr\n" \
++    GDP3_DOT_LAST(0, x) GDP3_SUM(x)
++#define GDP3_UPDATE(i, a, t) \
++    "v_dual_fmac_f32 v[64+" i "], v[98+16*" #a "+" i "], v[" #t "] :: " \
++    "v_dual_fmac_f32 v[80+(" i "^1)], v[98+16*" #a "+(" i "^1)], v[" #t "+1]\n"
++#define GDP3_UPDATE_DOT(a, t, b, x) \
++    GDP3_ZERO(x) GDP3_UPDATE("0", a, t) GDP3_UPDATE("1", a, t) GDP3_DOT_FIRST(b, x) \
++    GDP3_PAIRS GDP3_UPDATE("\\i", a, t) \
++    "s_delay_alu instid0(VALU_DEP_2)\n" GDP3_DOT("(\\i-1)", b, x) ".endr\n" \
++    GDP3_DOT_LAST(b, x)
++#define GDP3_TOKEN(wait0, wait2, wait3, next0, next1, next2, next3) \
++    "s_waitcnt lgkmcnt(" wait0 ")\n" \
++    GDP3_DECAY_DOT(42) GDP3_FACTOR(0, 42, 42) next0 \
++    GDP3_UPDATE_DOT(0, 42, 1, 40) GDP3_SUM(40) GDP3_FACTOR(1, 40, 42) next1 \
++    "s_waitcnt lgkmcnt(" wait2 ")\n" \
++    GDP3_UPDATE_DOT(1, 42, 2, 40) GDP3_SUM(40) GDP3_FACTOR(2, 40, 40) next2 \
++    "s_waitcnt lgkmcnt(" wait3 ")\n" \
++    GDP3_UPDATE_DOT(2, 40, 3, 42) next3 GDP3_SUM(42) \
++    "s_delay_alu instid0(VALU_DEP_1)\n" \
++    "v_dual_mul_f32 v42, %[scale], v42 :: v_dual_mul_f32 v43, %[scale], v43\n" \
++    "s_mov_b32 exec_lo, %[writers]\n" \
++    "global_store_b64 %[column], v[42:43], s[40:41]\n" \
++    "s_mov_b32 exec_lo, -1\n" \
++    "s_add_u32 s40, s40, %[stride]\n" \
++    "s_addc_u32 s41, s41, 0\n"
++
++static __device__ __forceinline__ void recur_stage(
++        v32f & s, int n, const Stage & in, int sub, int row,
++        float * out, unsigned column, int ldo, float scale) {
++    static_assert(sizeof(in.kq[0]) == 2048 && sizeof(in.kq[0][0]) == 512 &&
++                  sizeof(in.v[0]) == 384 && sizeof(in.v[0][0]) == 128 &&
++                  sizeof(in.coef[0]) == 16, "gdp3_v2 LDS layout mismatch");
++    unsigned keys = lds_addr(&in.kq[0][0][sub]);
++    unsigned v    = lds_addr(&in.v[0][0][row]);
++    unsigned coef = lds_addr(&in.coef[0][0]);
++    v16f small;
++    v32f k01, k23;
++    asm volatile(
++        GDP3_LOAD_V(0, "0") GDP3_LOAD_KEYS(0, "0")
++        GDP3_LOAD_V(1, "0") GDP3_LOAD_KEYS(1, "0")
++        GDP3_LOAD_V(2, "0") GDP3_LOAD_COEF("0")
++        GDP3_LOAD_KEYS(2, "0") GDP3_LOAD_KEYS(3, "0")
++        "s_cmp_eq_u32 %[n], 1\n"
++        "s_cbranch_scc1 .Lgdp3_last%=\n"
++        ".Lgdp3_token%=:\n"
++        GDP3_TOKEN("8", "10", "12",
++                   GDP3_LOAD_V(0, "1"),
++                   GDP3_LOAD_KEYS(0, "1") GDP3_LOAD_V(1, "1"),
++                   GDP3_LOAD_KEYS(1, "1") GDP3_LOAD_V(2, "1") GDP3_LOAD_COEF("1"),
++                   GDP3_LOAD_KEYS(2, "1") GDP3_LOAD_KEYS(3, "1"))
++        "v_add_nc_u32_e32 %[keys], 2048, %[keys]\n"
++        "v_add_nc_u32_e32 %[v], 384, %[v]\n"
++        "v_add_nc_u32_e32 %[coef], 16, %[coef]\n"
++        "s_add_i32 %[n], %[n], -1\n"
++        "s_cmp_gt_i32 %[n], 1\n"
++        "s_cbranch_scc1 .Lgdp3_token%=\n"
++        ".Lgdp3_last%=:\n"
++        GDP3_TOKEN("8", "4", "0", "", "", "", "")
++        : "+{v[64:95]}"(s), "=&{v[40:55]}"(small), "=&{v[98:129]}"(k01),
++          "=&{v[130:161]}"(k23), "+{s[40:41]}"(out), [n] "+s"(n),
++          [keys] "+v"(keys), [v] "+v"(v), [coef] "+v"(coef)
++        : [column] "v"(column),
++          [stride] "s"(static_cast<unsigned>(ldo * sizeof(float))),
++          [writers] "s"(0x01010101u),
++          [scale] "s"(scale)
++        : "memory", "scc");
++}
++} // namespace gdp3_v2
++#endif // defined(RDNA3_5)
++
++__global__ void __launch_bounds__(128)
++gated_delta_net_gdp3_prefill_v2_hip_kernel(
++        const float * __restrict__ q,
++        const float * __restrict__ k,
++        const float * __restrict__ v,
++        const float * __restrict__ g,
++        const float * __restrict__ beta,
++        const float * __restrict__ curr_state,
++        float *       __restrict__ dst,
++        float *       __restrict__ state,
++        int64_t       H,
++        int64_t       n_tokens_q,
++        int64_t       sq1,
++        int64_t       sq2,
++        int64_t       sq3,
++        int64_t       sk1,
++        int64_t       sk2,
++        int64_t       sk3,
++        int64_t       sv1,
++        int64_t       sv2,
++        int64_t       sv3,
++        int64_t       sg1,
++        int64_t       sg2,
++        int64_t       sg3,
++        int64_t       sb1,
++        int64_t       sb2,
++        int64_t       sb3,
++        const uint3   neqk1_magic,
++        const uint3   rq3_magic,
++        float         scale) {
++#if defined(RDNA3_5)
++    using namespace gdp3_v2;
++    __shared__ __align__(16) Stage lds[2];
++
++    const int h_idx    = static_cast<int>(blockIdx.y);
++    const int sequence = static_cast<int>(blockIdx.z);
++    const int j0       = static_cast<int>(blockIdx.x) * kBlockValues;
++
++    const int tid  = static_cast<int>(threadIdx.x);
++    const int lane = tid & 31;
++    const int wave = tid >> 5;
++    const int sub  = lane & 7;
++    const int jb   = (wave * 4 + (lane >> 3)) * kLaneRows;
++
++    const uint32_t iq1 = fastmodulo(static_cast<uint32_t>(h_idx), neqk1_magic);
++    const uint32_t iq3 = fastdiv(static_cast<uint32_t>(sequence), rq3_magic);
++
++    const float * q_base   = q    + iq3 * sq3 + iq1 * sq1;
++    const float * k_base   = k    + iq3 * sk3 + iq1 * sk1;
++    const float * v_base_p = v    + sequence * sv3 + h_idx * sv1 + j0;
++    const float * g_base   = g    + sequence * sg3 + h_idx * sg1;
++    const float * b_base   = beta + sequence * sb3 + h_idx * sb1;
++
++    constexpr int kV4 = kStage * kSteps * kBlockValues / 4; // 192
++    constexpr int kPv = (kV4 + kThreads - 1) / kThreads;    // 2
++    f4 lk[kOwn][kVecs], lv[kPv];
++    float lc[4] = {};
++
++    const auto load = [&](int64_t t0) __attribute__((always_inline)) {
++#pragma unroll
++        for (int d = 0; d < kOwn; ++d) {
++            const int64_t t = min(t0 + wave * kOwn + d, n_tokens_q - 1);
++            lk[d][0] = *reinterpret_cast<const f4 *>(k_base + (t * kSteps + 0) * sk2 + lane * 4);
++            lk[d][1] = *reinterpret_cast<const f4 *>(k_base + (t * kSteps + 1) * sk2 + lane * 4);
++            lk[d][2] = *reinterpret_cast<const f4 *>(k_base + (t * kSteps + 2) * sk2 + lane * 4);
++            lk[d][3] = *reinterpret_cast<const f4 *>(q_base + t * sq2 + lane * 4);
++        }
++#pragma unroll
++        for (int p = 0; p < kPv; ++p) {
++            const int idx = min(tid + p * kThreads, kV4 - 1);
++            const int d   = idx / (kSteps * 8);
++            const int a   = (idx / 8) % kSteps;
++            const int f   = idx & 7;
++            const int64_t t = min(t0 + d, n_tokens_q - 1);
++            lv[p] = *reinterpret_cast<const f4 *>(v_base_p + (t * kSteps + a) * sv2 + f * 4);
++        }
++        if (tid < kStage) {
++            const int64_t t = min(t0 + tid, n_tokens_q - 1);
++            lc[0] = b_base[(t * kSteps + 0) * sb2];
++            lc[1] = b_base[(t * kSteps + 1) * sb2];
++            lc[2] = b_base[(t * kSteps + 2) * sb2];
++            lc[3] = g_base[t * sg2];
++        }
++    };
++
++    const auto stage = [&](Stage & to) __attribute__((always_inline)) {
++#pragma unroll
++        for (int d = 0; d < kOwn; ++d) {
++#pragma unroll
++            for (int a = 0; a < kVecs; ++a) {
++                to.kq[wave * kOwn + d][lane & 3][a * 8 + (lane >> 2)] = lk[d][a];
++            }
++        }
++#pragma unroll
++        for (int p = 0; p < kPv; ++p) {
++            const int idx = tid + p * kThreads;
++            if (idx < kV4) {
++                *reinterpret_cast<f4 *>(&to.v[idx / (kSteps * 8)][(idx / 8) % kSteps][(idx & 7) * 4]) = lv[p];
++            }
++        }
++        if (tid < kStage) {
++            *reinterpret_cast<f4 *>(to.coef[tid]) = f4{lc[0], lc[1], lc[2], expf(lc[3])};
++        }
++    };
++
++    const int64_t state_off = ((int64_t) sequence * H + h_idx) * kKey * kValue + (j0 + jb) * kKey + sub * kSubKeys;
++    const float * st_in  = curr_state + state_off;
++    float *       st_out = state + state_off;
++
++    v32f s;
++#pragma unroll
++    for (int r = 0; r < kLaneRows; ++r) {
++#pragma unroll
++        for (int i = 0; i < kSubKeys; ++i) {
++            s[r * kSubKeys + i] = st_in[r * kKey + i];
++        }
++    }
++
++    if (n_tokens_q > 0) {
++        load(0);
++        stage(lds[0]);
++        load(kStage);
++        lds_barrier();
++
++        const int ldo = static_cast<int>(H * kValue);
++        const unsigned column = static_cast<unsigned>((h_idx * kValue + j0 + jb) * sizeof(float));
++        float * out_seq = dst + (static_cast<int64_t>(sequence) * n_tokens_q) * ldo;
++
++#pragma unroll 1
++        for (int64_t t0 = 0, buf = 0; t0 < n_tokens_q; t0 += kStage, buf ^= 1) {
++            stage(lds[buf ^ 1]);
++            load(t0 + 2 * kStage);
++            recur_stage(s, static_cast<int>(min(n_tokens_q - t0, static_cast<int64_t>(kStage))),
++                        lds[buf], sub, jb, out_seq + t0 * ldo, column, ldo, scale);
++            lds_barrier();
++        }
++    }
++
++#pragma unroll
++    for (int r = 0; r < kLaneRows; ++r) {
++#pragma unroll
++        for (int i = 0; i < kSubKeys; ++i) {
++            st_out[r * kKey + i] = s[r * kSubKeys + i];
++        }
++    }
++#else
++    GGML_UNUSED_VARS(q, k, v, g, beta, curr_state, dst, state, H, n_tokens_q,
++                     sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
++                     neqk1_magic, rq3_magic, scale);
++    NO_DEVICE_CODE;
++#endif
++}
++
+ template <typename T>
+ static void launch_gated_delta_net_gdp3_prefill_hip(
+         const T *     q_d, const T *     k_d, const T *     v_d,
+@@ -817,11 +1126,8 @@ static void launch_gated_delta_net_gdp3_prefill_hip(
+         int64_t sb1, int64_t sb2, int64_t sb3,
+         int64_t neqk1, int64_t rq3,
+         float scale, cudaStream_t stream) {
+-    const dim3 grid_dims((unsigned int) (H * 4), (unsigned int) n_seqs, 1u);
+-    const dim3 block_dims(64u, 1u, 1u);
+     const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+     const uint3 rq3_magic   = init_fastdiv_values(rq3);
+-    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, stream);
+     if constexpr (std::is_same_v<T, float>) {
+         const bool is_aligned_f4 =
+             (((uintptr_t) q_d & 15u) == 0u) && (((uintptr_t) k_d & 15u) == 0u) && (((uintptr_t) v_d & 15u) == 0u) &&
+@@ -829,6 +1135,24 @@ static void launch_gated_delta_net_gdp3_prefill_hip(
+             ((sk1 & 3) == 0) && ((sk2 & 3) == 0) && ((sk3 & 3) == 0) &&
+             ((sv1 & 3) == 0) && ((sv2 & 3) == 0) && ((sv3 & 3) == 0);
+         if (is_aligned_f4) {
++            static const bool disable_v2 = []() {
++                const char * env = getenv("GGML_CUDA_DISABLE_GDP3_V2");
++                return env != nullptr && atoi(env) != 0;
++            }();
++            if (!disable_v2 && n_tokens_q >= 8) {
++                const dim3 grid_v2(2u, (unsigned int) H, (unsigned int) n_seqs);
++                const dim3 block_v2(128u, 1u, 1u);
++                const ggml_cuda_kernel_launch_params lp_v2(grid_v2, block_v2, 0, stream);
++                ggml_cuda_kernel_launch(gated_delta_net_gdp3_prefill_v2_hip_kernel, lp_v2,
++                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
++                    H, n_tokens_q,
++                    sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
++                    neqk1_magic, rq3_magic, scale);
++                return;
++            }
++            const dim3 grid_dims((unsigned int) (H * 4), (unsigned int) n_seqs, 1u);
++            const dim3 block_dims(64u, 1u, 1u);
++            const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, stream);
+             ggml_cuda_kernel_launch(gated_delta_net_gdp3_prefill_hip_kernel<float, true>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                 H, n_tokens_q,
+@@ -837,6 +1161,9 @@ static void launch_gated_delta_net_gdp3_prefill_hip(
+             return;
+         }
+     }
++    const dim3 grid_dims((unsigned int) (H * 4), (unsigned int) n_seqs, 1u);
++    const dim3 block_dims(64u, 1u, 1u);
++    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, stream);
+     ggml_cuda_kernel_launch(gated_delta_net_gdp3_prefill_hip_kernel<T, false>, launch_params,
+         q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+         H, n_tokens_q,
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cu b/ggml/src/ggml-cuda/ssm-conv.cu
+index bbb4a7c2c..098934e1b 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cu
++++ b/ggml/src/ggml-cuda/ssm-conv.cu
+@@ -230,12 +230,9 @@ static __global__ void __launch_bounds__(threads) ssm_conv_state_f4(
+     const int stride_w  = src1_nb1 / (int) sizeof(float);
+     const int stride_y4 = (dst_nb1 / (int) sizeof(float)) >> 2;
+     const int x_st4     = (int) (args.x_st >> 2);
+-    const int s_sj4     = (int) (args.state_sj >> 2);
+-    const int st_sj4    = (int) (args.store_sj >> 2);
+ 
+     const float *  w_base  = w_ptr + c4 * stride_w;
+     float4 *       y_base4 = reinterpret_cast<float4 *>((char *) dst + bidx * dst_nb2) + (c4 >> 2);
+-    const float4 * s_seq4  = reinterpret_cast<const float4 *>(args.state + bidx * args.state_ss + c4);
+     const float4 * x_seq4  = reinterpret_cast<const float4 *>(args.x + bidx * args.x_ss + c4);
+ 
+     ggml_cuda_pdl_sync();
+@@ -251,9 +248,21 @@ static __global__ void __launch_bounds__(threads) ssm_conv_state_f4(
+         const int64_t jc0 = args.cols ? args.cols[bidx * args.cols_ss + 0] : 0;
+         const int64_t jc1 = args.cols ? args.cols[bidx * args.cols_ss + 1] : 1;
+         const int64_t jc2 = args.cols ? args.cols[bidx * args.cols_ss + 2] : 2;
+-        win0 = s_seq4[jc0 * s_sj4];
+-        win1 = s_seq4[jc1 * s_sj4];
+-        win2 = s_seq4[jc2 * s_sj4];
++        if (args.state_sc == 1) {
++            const int s_sj4 = (int) (args.state_sj >> 2);
++            const float4 * s_seq4 = reinterpret_cast<const float4 *>(args.state + bidx * args.state_ss + c4);
++            win0 = s_seq4[jc0 * s_sj4];
++            win1 = s_seq4[jc1 * s_sj4];
++            win2 = s_seq4[jc2 * s_sj4];
++        } else {
++            const float * s_base = args.state + bidx * args.state_ss + c4 * args.state_sc;
++            win0 = make_float4(s_base[0 * args.state_sc + jc0 * args.state_sj], s_base[1 * args.state_sc + jc0 * args.state_sj],
++                               s_base[2 * args.state_sc + jc0 * args.state_sj], s_base[3 * args.state_sc + jc0 * args.state_sj]);
++            win1 = make_float4(s_base[0 * args.state_sc + jc1 * args.state_sj], s_base[1 * args.state_sc + jc1 * args.state_sj],
++                               s_base[2 * args.state_sc + jc1 * args.state_sj], s_base[3 * args.state_sc + jc1 * args.state_sj]);
++            win2 = make_float4(s_base[0 * args.state_sc + jc2 * args.state_sj], s_base[1 * args.state_sc + jc2 * args.state_sj],
++                               s_base[2 * args.state_sc + jc2 * args.state_sj], s_base[3 * args.state_sc + jc2 * args.state_sj]);
++        }
+     }
+ 
+     const auto col4 = [&](const int64_t k) -> float4 {
+@@ -263,11 +272,31 @@ static __global__ void __launch_bounds__(threads) ssm_conv_state_f4(
+         return x_seq4[(k - 3) * x_st4];
+     };
+ 
+-    float4 x0 = col4(t_begin + 0);
+-    float4 x1 = col4(t_begin + 1);
+-    float4 x2 = col4(t_begin + 2);
++    if (t_begin == 0) {
++        const int64_t first = (int64_t) d_conv - 1 + n_t - args.n_dst;
++        if (args.store_sc == 1) {
++            const int st_sj4 = (int) (args.store_sj >> 2);
++            float4 * store4 = reinterpret_cast<float4 *>(args.store + bidx * args.store_ss + c4);
++            for (int64_t k = 0; k < args.n_dst; k++) {
++                store4[k * st_sj4] = col4(first + k);
++            }
++        } else {
++            float * st_base = args.store + bidx * args.store_ss + c4 * args.store_sc;
++            for (int64_t k = 0; k < args.n_dst; k++) {
++                const float4 v = col4(first + k);
++                st_base[0 * args.store_sc + k * args.store_sj] = v.x;
++                st_base[1 * args.store_sc + k * args.store_sj] = v.y;
++                st_base[2 * args.store_sc + k * args.store_sj] = v.z;
++                st_base[3 * args.store_sc + k * args.store_sj] = v.w;
++            }
++        }
++    }
++
++    float4 x0 = (t_begin == 0) ? win0 : x_seq4[(t_begin - 3) * x_st4];
++    float4 x1 = (t_begin == 0) ? win1 : x_seq4[(t_begin - 2) * x_st4];
++    float4 x2 = (t_begin == 0) ? win2 : x_seq4[(t_begin - 1) * x_st4];
+     for (int64_t i = t_begin; i < t_end; i++) {
+-        const float4 x3 = col4(i + 3);
++        const float4 x3 = x_seq4[i * x_st4];
+ 
+         const float sx = fmaf(x3.x, w3.x, fmaf(x2.x, w2.x, fmaf(x1.x, w1.x, x0.x * w0.x)));
+         const float sy = fmaf(x3.y, w3.y, fmaf(x2.y, w2.y, fmaf(x1.y, w1.y, x0.y * w0.y)));
+@@ -282,15 +311,6 @@ static __global__ void __launch_bounds__(threads) ssm_conv_state_f4(
+         x1 = x2;
+         x2 = x3;
+     }
+-
+-    if (t_begin > 0) {
+-        return;
+-    }
+-    float4 * store4 = reinterpret_cast<float4 *>(args.store + bidx * args.store_ss + c4);
+-    const int64_t first = (int64_t) d_conv - 1 + n_t - args.n_dst;
+-    for (int64_t k = 0; k < args.n_dst; k++) {
+-        store4[k * st_sj4] = col4(first + k);
+-    }
+ }
+ 
+ // Fused vectorized float4 ssm_conv_state + SiLU + in-wave L2-norm(q, k) + direct contiguous split(v).
+@@ -325,11 +345,8 @@ static __global__ void __launch_bounds__(threads) ssm_conv_state_f4_qkv_l2norm(
+ 
+     const int stride_w = src1_nb1 / (int) sizeof(float);
+     const int x_st4    = (int) (args.x_st >> 2);
+-    const int s_sj4    = (int) (args.state_sj >> 2);
+-    const int st_sj4   = (int) (args.store_sj >> 2);
+ 
+     const float *  w_base = w_ptr + c4 * stride_w;
+-    const float4 * s_seq4 = reinterpret_cast<const float4 *>(args.state + bidx * args.state_ss + c4);
+     const float4 * x_seq4 = reinterpret_cast<const float4 *>(args.x + bidx * args.x_ss + c4);
+ 
+     const bool is_q = (c4 < q_end);
+@@ -353,18 +370,41 @@ static __global__ void __launch_bounds__(threads) ssm_conv_state_f4_qkv_l2norm(
+         const int64_t jc0 = args.cols ? args.cols[bidx * args.cols_ss + 0] : 0;
+         const int64_t jc1 = args.cols ? args.cols[bidx * args.cols_ss + 1] : 1;
+         const int64_t jc2 = args.cols ? args.cols[bidx * args.cols_ss + 2] : 2;
+-        win0 = s_seq4[jc0 * s_sj4];
+-        win1 = s_seq4[jc1 * s_sj4];
+-        win2 = s_seq4[jc2 * s_sj4];
+-    }
++        if (args.state_sc == 1) {
++            const int s_sj4 = (int) (args.state_sj >> 2);
++            const float4 * s_seq4 = reinterpret_cast<const float4 *>(args.state + bidx * args.state_ss + c4);
++            win0 = s_seq4[jc0 * s_sj4];
++            win1 = s_seq4[jc1 * s_sj4];
++            win2 = s_seq4[jc2 * s_sj4];
++        } else {
++            const float * s_base = args.state + bidx * args.state_ss + c4 * args.state_sc;
++            win0 = make_float4(s_base[0 * args.state_sc + jc0 * args.state_sj], s_base[1 * args.state_sc + jc0 * args.state_sj],
++                               s_base[2 * args.state_sc + jc0 * args.state_sj], s_base[3 * args.state_sc + jc0 * args.state_sj]);
++            win1 = make_float4(s_base[0 * args.state_sc + jc1 * args.state_sj], s_base[1 * args.state_sc + jc1 * args.state_sj],
++                               s_base[2 * args.state_sc + jc1 * args.state_sj], s_base[3 * args.state_sc + jc1 * args.state_sj]);
++            win2 = make_float4(s_base[0 * args.state_sc + jc2 * args.state_sj], s_base[1 * args.state_sc + jc2 * args.state_sj],
++                               s_base[2 * args.state_sc + jc2 * args.state_sj], s_base[3 * args.state_sc + jc2 * args.state_sj]);
++        }
+ 
+-    // Write final state window immediately for tile 0 so win0..win2 do not stay live across the entire token loop!
+-    if (t_begin == 0) {
+-        float4 * store4 = reinterpret_cast<float4 *>(args.store + bidx * args.store_ss + c4);
++        // Write final state window immediately for tile 0 so win0..win2 do not stay live across the token loop!
+         const int64_t first = (int64_t) d_conv - 1 + n_t - args.n_dst;
+-        for (int64_t k = 0; k < args.n_dst; k++) {
+-            const int64_t kk = first + k;
+-            store4[k * st_sj4] = (kk < 3) ? (kk == 0 ? win0 : (kk == 1 ? win1 : win2)) : x_seq4[(kk - 3) * x_st4];
++        if (args.store_sc == 1) {
++            const int st_sj4 = (int) (args.store_sj >> 2);
++            float4 * store4 = reinterpret_cast<float4 *>(args.store + bidx * args.store_ss + c4);
++            for (int64_t k = 0; k < args.n_dst; k++) {
++                const int64_t kk = first + k;
++                store4[k * st_sj4] = (kk < 3) ? (kk == 0 ? win0 : (kk == 1 ? win1 : win2)) : x_seq4[(kk - 3) * x_st4];
++            }
++        } else {
++            float * st_base = args.store + bidx * args.store_ss + c4 * args.store_sc;
++            for (int64_t k = 0; k < args.n_dst; k++) {
++                const int64_t kk = first + k;
++                const float4 v = (kk < 3) ? (kk == 0 ? win0 : (kk == 1 ? win1 : win2)) : x_seq4[(kk - 3) * x_st4];
++                st_base[0 * args.store_sc + k * args.store_sj] = v.x;
++                st_base[1 * args.store_sc + k * args.store_sj] = v.y;
++                st_base[2 * args.store_sc + k * args.store_sj] = v.z;
++                st_base[3 * args.store_sc + k * args.store_sj] = v.w;
++            }
+         }
+     }
+ 
+@@ -418,16 +458,16 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
+     GGML_ASSERT(silu_dst->nb[0] == sizeof(T));
+ 
+     if constexpr (std::is_same_v<T, float>) {
++        const bool state_f4_ok = (args.state_sc != 1) ||
++            (((args.state_sj & 3) == 0) && ((args.state_ss & 3) == 0) && (((uintptr_t) args.state & 15u) == 0u));
++        const bool store_f4_ok = (args.store_sc != 1) ||
++            (((args.store_sj & 3) == 0) && ((args.store_ss & 3) == 0) && (((uintptr_t) args.store & 15u) == 0u));
+         const bool aligned_f4 =
+             (nr % (threads * 4) == 0) &&
+-            (args.state_sc == 1) && (args.store_sc == 1) &&
++            state_f4_ok && store_f4_ok &&
+             ((args.x_st & 3) == 0) && ((args.x_ss & 3) == 0) &&
+-            ((args.state_sj & 3) == 0) && ((args.state_ss & 3) == 0) &&
+-            ((args.store_sj & 3) == 0) && ((args.store_ss & 3) == 0) &&
+             ((silu_dst->nb[1] & 15) == 0) && ((silu_dst->nb[2] & 15) == 0) &&
+             (((uintptr_t) args.x & 15u) == 0u) &&
+-            (((uintptr_t) args.state & 15u) == 0u) &&
+-            (((uintptr_t) args.store & 15u) == 0u) &&
+             (((uintptr_t) silu_dst->data & 15u) == 0u);
+         if (aligned_f4) {
+             const dim3 blocks(n_s, nr / (threads * 4), (n_t + conv_state_seg - 1) / conv_state_seg);
+-- 
+2.98.0
+

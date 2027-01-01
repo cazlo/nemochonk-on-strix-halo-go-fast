@@ -1,0 +1,681 @@
+From 16ea86e50ee1729c1556c50e95af9f7ac388c41d Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 11:58:51 -0800
+Subject: [PATCH 24/27] ggml-hip: Wave 3 persistent F16 w_panel cache + sibling
+ x_panel dedup & prepack hook
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu               |  35 ++
+ ggml/src/ggml-cuda/mmq.cu                     |  26 +
+ .../nemochonk_dense_prefill_wmma.cuh          | 477 +++++++++++++++++-
+ 3 files changed, 515 insertions(+), 23 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index bdd2d3555..6fa12e980 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -75,6 +75,12 @@
+ #include "ggml-cuda/top-k-mask.cuh"
+ #include "ggml.h"
+ 
++void     ggml_cuda_dense_prefill_forget_w_panel_range(const void * base, size_t size);
++void     ggml_cuda_dense_prefill_clear_x_panels(int device);
++void     ggml_cuda_dense_prefill_invalidate_x_panel_range(int device, const void * dst_data, size_t dst_bytes, uint64_t max_gen);
++uint64_t ggml_cuda_dense_prefill_x_panel_gen();
++void     ggml_cuda_dense_prefill_free_x_panel_stream(cudaStream_t stream);
++
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -1191,6 +1197,7 @@ struct ggml_backend_cuda_buffer_context {
+ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+     ggml_cuda_mmq_iu4_forget_range(ctx->dev_ptr, buffer->size);
++    ggml_cuda_dense_prefill_forget_w_panel_range(ctx->dev_ptr, buffer->size);
+     delete ctx;
+ }
+ 
+@@ -1244,12 +1251,14 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+                 (char *) tensor->data + offset, size,
+                 (const char *) data, size, size, 1, cudaStreamPerThread)) {
+         ggml_cuda_mmq_iu4_on_tensor_upload(ctx->device, tensor, offset, size, cudaStreamPerThread);
++        ggml_cuda_dense_prefill_forget_w_panel_range((const char *) tensor->data + offset, size);
+         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+         return;
+     }
+ #endif // GGML_USE_HIP
+     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+     ggml_cuda_mmq_iu4_on_tensor_upload(ctx->device, tensor, offset, size, cudaStreamPerThread);
++    ggml_cuda_dense_prefill_forget_w_panel_range((const char *) tensor->data + offset, size);
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+ 
+@@ -2396,6 +2405,13 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
+ 
+ static void ggml_backend_cuda_free(ggml_backend_t backend) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
++        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
++            if (cuda_ctx->streams[d][s] != nullptr) {
++                ggml_cuda_dense_prefill_free_x_panel_stream(cuda_ctx->streams[d][s]);
++            }
++        }
++    }
+ 
+     delete cuda_ctx;
+     delete backend;
+@@ -2409,6 +2425,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+ 
+     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+     ggml_cuda_mmq_iu4_on_tensor_upload(cuda_ctx->device, tensor, offset, size, cuda_ctx->stream());
++    ggml_cuda_dense_prefill_forget_w_panel_range((const char *) tensor->data + offset, size);
+ }
+ 
+ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+@@ -2824,6 +2841,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 stream_ctx.concurrent_events.clear();
+             }
+ 
++            ggml_cuda_dense_prefill_clear_x_panels(cuda_ctx->device);
++
+             for (int i = 0; i < cgraph->n_nodes; i++) {
+                 ggml_tensor * node = cgraph->nodes[i];
+ #ifdef USE_CUDA_GRAPH
+@@ -2899,6 +2918,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     }
+                 }
+ 
++                const uint64_t x_panel_gen_before = ggml_cuda_dense_prefill_x_panel_gen();
+                 int nodes_to_skip = 0;
+                 if (!block_fusion) {
+                     if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID) {
+@@ -2915,6 +2935,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 }
+ 
+                 if (nodes_to_skip != 0) {
++                    for (int j = i; j <= i + nodes_to_skip; ++j) {
++                        const ggml_tensor * fn = cgraph->nodes[j];
++                        if (!ggml_cuda_is_view_or_noop(fn)) {
++                            ggml_cuda_dense_prefill_invalidate_x_panel_range(cuda_ctx->device, fn->data, ggml_nbytes(fn), x_panel_gen_before);
++                            if (fn->op == GGML_OP_CPY && fn->src[1] != nullptr) {
++                                ggml_cuda_dense_prefill_invalidate_x_panel_range(cuda_ctx->device, fn->src[1]->data, ggml_nbytes(fn->src[1]), x_panel_gen_before);
++                            }
++                        }
++                    }
+ #ifdef GGML_CUDA_DEBUG
+                     const int last_fused = i + nodes_to_skip;
+                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
+@@ -2941,6 +2970,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 GGML_UNUSED(integrated);
+ #endif  // NDEBUG
+ 
++                ggml_cuda_dense_prefill_invalidate_x_panel_range(cuda_ctx->device, node->data, ggml_nbytes(node), UINT64_MAX);
++                if (node->op == GGML_OP_CPY && node->src[1] != nullptr) {
++                    ggml_cuda_dense_prefill_invalidate_x_panel_range(cuda_ctx->device, node->src[1]->data, ggml_nbytes(node->src[1]), UINT64_MAX);
++                }
++
+                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                 if (!ok) {
+                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+@@ -2952,6 +2986,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                }
+             }
+ 
++            ggml_cuda_dense_prefill_clear_x_panels(cuda_ctx->device);
+             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+         }
+ 
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index a92988509..a74540a1e 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -642,3 +642,29 @@ bool ggml_cuda_mmq_fusion_is_efficient(
+     const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm*tiles_nwaves);
+     return tiles_efficiency_percent >= 90;
+ }
++
++namespace nemochonk_dense_prefill {
++void register_prepacked_x_panel(cudaStream_t stream, const void * src1_data, int M, int K, const void * panel_ptr, int device) {
++    register_prepacked_x_panel_impl(stream, src1_data, M, K, panel_ptr, device);
++}
++} // namespace nemochonk_dense_prefill
++
++void ggml_cuda_dense_prefill_forget_w_panel_range(const void * base, size_t size) {
++    nemochonk_dense_prefill::forget_w_panel_range_impl(base, size);
++}
++
++void ggml_cuda_dense_prefill_clear_x_panels(int device) {
++    nemochonk_dense_prefill::clear_x_panels_impl(device);
++}
++
++void ggml_cuda_dense_prefill_invalidate_x_panel_range(int device, const void * dst_data, size_t dst_bytes, uint64_t max_gen) {
++    nemochonk_dense_prefill::invalidate_x_panel_range_impl(device, dst_data, dst_bytes, max_gen);
++}
++
++uint64_t ggml_cuda_dense_prefill_x_panel_gen() {
++    return nemochonk_dense_prefill::x_panel_generation_impl();
++}
++
++void ggml_cuda_dense_prefill_free_x_panel_stream(cudaStream_t stream) {
++    nemochonk_dense_prefill::free_x_panel_stream_impl(stream);
++}
+diff --git a/ggml/src/ggml-cuda/nemochonk_dense_prefill_wmma.cuh b/ggml/src/ggml-cuda/nemochonk_dense_prefill_wmma.cuh
+index 765d604b3..4083c4e5c 100644
+--- a/ggml/src/ggml-cuda/nemochonk_dense_prefill_wmma.cuh
++++ b/ggml/src/ggml-cuda/nemochonk_dense_prefill_wmma.cuh
+@@ -7,6 +7,8 @@
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
++#include <mutex>
++#include <unordered_map>
+ 
+ // Wave 2E: Coalesced LDS-Transpose Pack/Dequant + Bank-Aware 47 TFLOPS F16 WMMA TileProduct (gfx1151, RDNA 3.5).
+ // Inspired by Apache-2.0 crucible-strix-halo native_tile.h & g32.h:
+@@ -412,6 +414,356 @@ static inline bool is_dense_prefill_wmma_disabled() {
+     return disabled;
+ }
+ 
++static inline bool is_x_panel_cache_disabled() {
++    const char * env = getenv("GGML_DISABLE_X_PANEL_CACHE");
++    return env != nullptr && atoi(env) != 0;
++}
++
++static inline bool is_w_panel_cache_enabled() {
++    const char * env = getenv("LLAMA_CACHE_PREFILL_PANELS");
++    return env != nullptr && atoi(env) != 0;
++}
++
++static inline size_t w_panel_cache_reserve_bytes() {
++    const char * env = getenv("LLAMA_CACHE_PREFILL_PANELS_RESERVE_GB");
++    if (env != nullptr && atoi(env) > 0) {
++        return static_cast<size_t>(atoi(env)) << 30;
++    }
++    return 16ULL << 30; // Keep >= 16 GiB free GPU memory headroom
++}
++
++// ============================================================================
++// Wave 3A: Persistent Pre-Swizzled F16 w_panel Cache (LLAMA_CACHE_PREFILL_PANELS=1)
++// ============================================================================
++struct WPanelKey {
++    const void * data;
++    int64_t      ne00;
++    int64_t      ne01;
++    int          type;
++    int          device;
++
++    bool operator==(const WPanelKey & o) const {
++        return data == o.data && ne00 == o.ne00 && ne01 == o.ne01 && type == o.type && device == o.device;
++    }
++};
++
++struct WPanelKeyHash {
++    size_t operator()(const WPanelKey & k) const noexcept {
++        size_t h = std::hash<const void *>{}(k.data);
++        h ^= std::hash<int64_t>{}(k.ne00) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
++        h ^= std::hash<int64_t>{}(k.ne01) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
++        h ^= std::hash<int>{}(k.type)     + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
++        h ^= std::hash<int>{}(k.device)   + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
++        return h;
++    }
++};
++
++struct WPanelEntry {
++    u4v  * dev_ptr = nullptr;
++    size_t bytes   = 0;
++};
++
++struct WPanelCacheState {
++    std::mutex mu;
++    std::unordered_map<WPanelKey, WPanelEntry, WPanelKeyHash> map;
++    size_t total_bytes = 0;
++};
++
++inline WPanelCacheState & w_panel_cache() {
++    static WPanelCacheState state;
++    return state;
++}
++
++static inline void forget_w_panel_range_impl(const void * base, size_t size) {
++#if defined(GGML_USE_HIP)
++    if (base == nullptr || size == 0) {
++        return;
++    }
++    const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
++    const uintptr_t hi = lo + size;
++    auto & cache = w_panel_cache();
++    std::lock_guard<std::mutex> lock(cache.mu);
++    for (auto it = cache.map.begin(); it != cache.map.end(); ) {
++        const uintptr_t p = reinterpret_cast<uintptr_t>(it->first.data);
++        if (p >= lo && p < hi) {
++            if (it->second.dev_ptr != nullptr) {
++                (void) cudaFree(it->second.dev_ptr);
++                cache.total_bytes -= it->second.bytes;
++            }
++            it = cache.map.erase(it);
++        } else {
++            ++it;
++        }
++    }
++#else
++    GGML_UNUSED_VARS(base, size);
++#endif
++}
++
++// ============================================================================
++// Wave 3B: Sibling pack_x Deduplication + External Pre-Packed x_panel Cache Hook
++// ============================================================================
++struct XPanelEntry {
++    int          device       = -1;
++    cudaStream_t stream       = nullptr;
++    const void * src1_data    = nullptr;
++    size_t       src1_bytes   = 0;
++    int          n_rows_m     = 0;
++    int          k_dim        = 0;
++    int64_t      x_stride_row = 0;
++    const u4v  * panel_ptr    = nullptr;
++    uint64_t     gen          = 0;
++    bool         valid        = false;
++};
++
++struct XPanelStreamBuf {
++    int    device  = -1;
++    u4v  * dev_ptr = nullptr;
++    size_t cap_u4  = 0;
++};
++
++struct XPanelCacheState {
++    static constexpr int MAX_SLOTS = 8;
++    std::mutex mu;
++    XPanelEntry slots[MAX_SLOTS];
++    uint64_t gen_counter = 0;
++    std::unordered_map<cudaStream_t, XPanelStreamBuf> stream_bufs;
++};
++
++inline XPanelCacheState & x_panel_cache() {
++    static XPanelCacheState state;
++    return state;
++}
++
++static inline uint64_t x_panel_generation_impl() {
++    auto & cache = x_panel_cache();
++    std::lock_guard<std::mutex> lock(cache.mu);
++    return cache.gen_counter;
++}
++
++static inline void register_prepacked_x_panel_impl(
++        cudaStream_t stream, const void * src1_data, int M, int K, const void * panel_ptr, int device = -1) {
++#if defined(GGML_USE_HIP)
++    if (src1_data == nullptr || panel_ptr == nullptr || M <= 0 || K <= 0) {
++        return;
++    }
++    if (device < 0) {
++        device = ggml_cuda_get_device();
++    }
++    const u4v * p = static_cast<const u4v *>(panel_ptr);
++    const size_t src1_bytes = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(float);
++
++    auto & cache = x_panel_cache();
++    std::lock_guard<std::mutex> lock(cache.mu);
++    const uint64_t gen = ++cache.gen_counter;
++
++    int target = -1;
++    uint64_t oldest_gen = UINT64_MAX;
++    int oldest_idx = 0;
++    for (int i = 0; i < XPanelCacheState::MAX_SLOTS; ++i) {
++        auto & s = cache.slots[i];
++        // Invalidate any stale entry aliasing the same backing panel_ptr or same (device, stream, src1_data)
++        if (s.valid && (s.panel_ptr == p || (s.device == device && s.stream == stream && s.src1_data == src1_data))) {
++            s.valid = false;
++            if (target < 0) {
++                target = i;
++            }
++        }
++        if (!s.valid && target < 0) {
++            target = i;
++        }
++        if (s.valid && s.gen < oldest_gen) {
++            oldest_gen = s.gen;
++            oldest_idx = i;
++        }
++    }
++    if (target < 0) {
++        target = oldest_idx;
++    }
++
++    XPanelEntry & dst = cache.slots[target];
++    dst.device       = device;
++    dst.stream       = stream;
++    dst.src1_data    = src1_data;
++    dst.src1_bytes   = src1_bytes;
++    dst.n_rows_m     = M;
++    dst.k_dim        = K;
++    dst.x_stride_row = K;
++    dst.panel_ptr    = p;
++    dst.gen          = gen;
++    dst.valid        = true;
++#else
++    GGML_UNUSED_VARS(stream, src1_data, M, K, panel_ptr, device);
++#endif
++}
++
++static inline const u4v * lookup_x_panel_impl(
++        int device, cudaStream_t stream, const void * src1_data, int M, int K, int64_t x_stride_row) {
++    auto & cache = x_panel_cache();
++    std::lock_guard<std::mutex> lock(cache.mu);
++    for (int i = 0; i < XPanelCacheState::MAX_SLOTS; ++i) {
++        const auto & s = cache.slots[i];
++        if (s.valid && s.device == device && s.stream == stream && s.src1_data == src1_data &&
++                s.n_rows_m == M && s.k_dim == K && s.x_stride_row == x_stride_row) {
++            return s.panel_ptr;
++        }
++    }
++    return nullptr;
++}
++
++static inline u4v * acquire_internal_x_panel_buf(int device, cudaStream_t stream, size_t need_u4) {
++#if defined(GGML_USE_HIP)
++    const size_t need_bytes = need_u4 * sizeof(u4v);
++    // Cap per-stream internal x_panel buffer at 128 MiB (covers M=4096, K=12288 = 96 MiB)
++    if (need_bytes == 0 || need_bytes > (128ULL << 20)) {
++        return nullptr;
++    }
++    auto & cache = x_panel_cache();
++    u4v * old_ptr = nullptr;
++    {
++        std::lock_guard<std::mutex> lock(cache.mu);
++        auto it = cache.stream_bufs.find(stream);
++        if (it != cache.stream_bufs.end() && it->second.device == device && it->second.cap_u4 >= need_u4) {
++            return it->second.dev_ptr;
++        }
++    }
++
++    hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
++    if (hipStreamIsCapturing(stream, &cap_status) != hipSuccess || cap_status != hipStreamCaptureStatusNone) {
++        return nullptr;
++    }
++
++    u4v * new_ptr = nullptr;
++    if (cudaMalloc(&new_ptr, need_bytes) != cudaSuccess || new_ptr == nullptr) {
++        return nullptr;
++    }
++
++    {
++        std::lock_guard<std::mutex> lock(cache.mu);
++        auto & sb = cache.stream_bufs[stream];
++        old_ptr    = sb.dev_ptr;
++        sb.device  = device;
++        sb.dev_ptr = new_ptr;
++        sb.cap_u4  = need_u4;
++        if (old_ptr != nullptr) {
++            for (int i = 0; i < XPanelCacheState::MAX_SLOTS; ++i) {
++                if (cache.slots[i].valid && cache.slots[i].panel_ptr == old_ptr) {
++                    cache.slots[i].valid = false;
++                }
++            }
++        }
++    }
++    if (old_ptr != nullptr) {
++        (void) cudaStreamSynchronize(stream);
++        (void) cudaFree(old_ptr);
++    }
++    return new_ptr;
++#else
++    GGML_UNUSED_VARS(device, stream, need_u4);
++    return nullptr;
++#endif
++}
++
++static inline void record_internal_x_panel_impl(
++        int device, cudaStream_t stream, const void * src1_data, size_t src1_bytes,
++        int M, int K, int64_t x_stride_row, const u4v * panel_ptr) {
++    auto & cache = x_panel_cache();
++    std::lock_guard<std::mutex> lock(cache.mu);
++    const uint64_t gen = ++cache.gen_counter;
++    int target = -1;
++    uint64_t oldest_gen = UINT64_MAX;
++    int oldest_idx = 0;
++    for (int i = 0; i < XPanelCacheState::MAX_SLOTS; ++i) {
++        auto & s = cache.slots[i];
++        if (s.valid && (s.panel_ptr == panel_ptr || (s.device == device && s.stream == stream && s.src1_data == src1_data))) {
++            s.valid = false;
++            if (target < 0) {
++                target = i;
++            }
++        }
++        if (!s.valid && target < 0) {
++            target = i;
++        }
++        if (s.valid && s.gen < oldest_gen) {
++            oldest_gen = s.gen;
++            oldest_idx = i;
++        }
++    }
++    if (target < 0) {
++        target = oldest_idx;
++    }
++    XPanelEntry & dst = cache.slots[target];
++    dst.device       = device;
++    dst.stream       = stream;
++    dst.src1_data    = src1_data;
++    dst.src1_bytes   = src1_bytes;
++    dst.n_rows_m     = M;
++    dst.k_dim        = K;
++    dst.x_stride_row = x_stride_row;
++    dst.panel_ptr    = panel_ptr;
++    dst.gen          = gen;
++    dst.valid        = true;
++}
++
++static inline void invalidate_x_panel_range_impl(int device, const void * dst_data, size_t dst_bytes, uint64_t max_gen) {
++    if (dst_data == nullptr || dst_bytes == 0) {
++        return;
++    }
++    const uintptr_t d_lo = reinterpret_cast<uintptr_t>(dst_data);
++    const uintptr_t d_hi = d_lo + dst_bytes;
++    auto & cache = x_panel_cache();
++    std::lock_guard<std::mutex> lock(cache.mu);
++    for (int i = 0; i < XPanelCacheState::MAX_SLOTS; ++i) {
++        auto & s = cache.slots[i];
++        if (!s.valid || s.device != device || s.gen > max_gen) {
++            continue;
++        }
++        const uintptr_t s_lo = reinterpret_cast<uintptr_t>(s.src1_data);
++        const uintptr_t s_hi = s_lo + s.src1_bytes;
++        if (s_lo < d_hi && d_lo < s_hi) {
++            s.valid = false;
++        }
++    }
++}
++
++static inline void clear_x_panels_impl(int device) {
++    auto & cache = x_panel_cache();
++    std::lock_guard<std::mutex> lock(cache.mu);
++    for (int i = 0; i < XPanelCacheState::MAX_SLOTS; ++i) {
++        if (cache.slots[i].valid && cache.slots[i].device == device) {
++            cache.slots[i].valid = false;
++        }
++    }
++}
++
++static inline void free_x_panel_stream_impl(cudaStream_t stream) {
++#if defined(GGML_USE_HIP)
++    if (stream == nullptr) {
++        return;
++    }
++    u4v * to_free = nullptr;
++    {
++        auto & cache = x_panel_cache();
++        std::lock_guard<std::mutex> lock(cache.mu);
++        for (int i = 0; i < XPanelCacheState::MAX_SLOTS; ++i) {
++            if (cache.slots[i].valid && cache.slots[i].stream == stream) {
++                cache.slots[i].valid = false;
++            }
++        }
++        auto it = cache.stream_bufs.find(stream);
++        if (it != cache.stream_bufs.end()) {
++            to_free = it->second.dev_ptr;
++            cache.stream_bufs.erase(it);
++        }
++    }
++    if (to_free != nullptr) {
++        (void) cudaFree(to_free);
++    }
++#else
++    GGML_UNUSED(stream);
++#endif
++}
++
+ static inline bool should_use_dense_prefill_wmma(
+         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion, int cc) {
+@@ -471,36 +823,115 @@ static inline void launch_dense_prefill_wmma(
+ 
+     const size_t x_panel_u4 = static_cast<size_t>(n_x_panels) * k_g8 * 128;
+     const size_t w_panel_u4 = static_cast<size_t>(n_w_panels) * k_g8 * 128;
+-
+-    ggml_cuda_pool_alloc<u4v> x_panel(ctx.pool(), x_panel_u4);
+-    ggml_cuda_pool_alloc<u4v> w_panel(ctx.pool(), w_panel_u4);
+-
+-    // 1. 100%-coalesced LDS-transpose pack of FP32 activations (+ optional clamped_relu2) into F16 128-row panels
+-    {
++    const int    device     = ctx.device;
++
++    // 1. x_panel: check external pre-packed (e.g. hc_write_read_rms_norm) or sibling dedup cache first!
++    ggml_cuda_pool_alloc<u4v> x_panel_scratch;
++    const u4v * x_panel_ptr = nullptr;
++    const bool allow_x_cache = (relu_clamp == 0.0f) && !is_x_panel_cache_disabled();
++    if (allow_x_cache) {
++        x_panel_ptr = lookup_x_panel_impl(device, stream, src1->data, n_rows_m, k_dim, x_stride_row);
++    }
++    if (x_panel_ptr == nullptr) {
++        u4v * x_dst = nullptr;
++        bool using_internal = false;
++        if (allow_x_cache) {
++            x_dst = acquire_internal_x_panel_buf(device, stream, x_panel_u4);
++            using_internal = (x_dst != nullptr);
++        }
++        if (x_dst == nullptr) {
++            x_panel_scratch.alloc(ctx.pool(), x_panel_u4);
++            x_dst = x_panel_scratch.get();
++        }
+         const int n_row_blocks = n_x_panels * 4; // 32 rows per block, padded to full 128-row panels
+         const dim3 grid_x(static_cast<unsigned int>(k_dim / 128), static_cast<unsigned int>(n_row_blocks), 1u);
+         const dim3 block_x(256u, 1u, 1u);
+         const ggml_cuda_kernel_launch_params lp_x(grid_x, block_x, 0, stream);
+         ggml_cuda_kernel_launch(pack_x_f32_to_f16_panel_kernel, lp_x,
+-            static_cast<const float *>(src1->data), x_panel.get(),
++            static_cast<const float *>(src1->data), x_dst,
+             n_rows_m, k_dim, x_stride_row, relu_clamp, inv_relu_clamp);
++        x_panel_ptr = x_dst;
++        if (using_internal) {
++            const size_t src1_bytes = static_cast<size_t>(n_rows_m) * static_cast<size_t>(x_stride_row) * sizeof(float);
++            record_internal_x_panel_impl(device, stream, src1->data, src1_bytes, n_rows_m, k_dim, x_stride_row, x_dst);
++        }
+     }
+ 
+-    // 2. Dequant Q4_K / Q8_0 weights into F16 128-col panels
+-    if (src0->type == GGML_TYPE_Q4_K) {
+-        const dim3 grid_w(static_cast<unsigned int>(n_w_panels), static_cast<unsigned int>(k_dim / QK_K), 1u);
+-        const dim3 block_w(128u, 1u, 1u);
+-        const ggml_cuda_kernel_launch_params lp_w(grid_w, block_w, 0, stream);
+-        ggml_cuda_kernel_launch(dequant_q4_K_to_f16_panel_kernel, lp_w,
+-            static_cast<const block_q4_K *>(src0->data), w_panel.get(),
+-            n_cols_n, k_dim, w_stride_row);
+-    } else {
+-        const dim3 grid_w(static_cast<unsigned int>(n_w_panels), static_cast<unsigned int>(k_dim / QK8_0), 1u);
+-        const dim3 block_w(128u, 1u, 1u);
+-        const ggml_cuda_kernel_launch_params lp_w(grid_w, block_w, 0, stream);
+-        ggml_cuda_kernel_launch(dequant_q8_0_to_f16_panel_kernel, lp_w,
+-            static_cast<const block_q8_0 *>(src0->data), w_panel.get(),
+-            n_cols_n, k_dim, w_stride_row);
++    // 2. w_panel: check persistent F16 pre-swizzled cache (LLAMA_CACHE_PREFILL_PANELS=1) before dequanting!
++    ggml_cuda_pool_alloc<u4v> w_panel_scratch;
++    const u4v * w_panel_ptr = nullptr;
++    const bool w_cache_eligible = is_w_panel_cache_enabled() &&
++        src0->buffer != nullptr &&
++        ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
++    const WPanelKey w_key{ src0->data, src0->ne[0], src0->ne[1], static_cast<int>(src0->type), device };
++
++    if (w_cache_eligible) {
++        auto & cache = w_panel_cache();
++        std::lock_guard<std::mutex> lock(cache.mu);
++        auto it = cache.map.find(w_key);
++        if (it != cache.map.end()) {
++            w_panel_ptr = it->second.dev_ptr;
++        }
++    }
++
++    if (w_panel_ptr == nullptr) {
++        u4v * w_dst = nullptr;
++        bool cache_insert = false;
++        const size_t w_panel_bytes = w_panel_u4 * sizeof(u4v);
++
++        if (w_cache_eligible) {
++            hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
++            if (hipStreamIsCapturing(stream, &cap_status) == hipSuccess && cap_status == hipStreamCaptureStatusNone) {
++                size_t free_bytes = 0, total_bytes = 0;
++                const size_t reserve = w_panel_cache_reserve_bytes();
++                if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess &&
++                        free_bytes > reserve && (free_bytes - reserve) > w_panel_bytes) {
++                    if (cudaMalloc(&w_dst, w_panel_bytes) == cudaSuccess && w_dst != nullptr) {
++                        cache_insert = true;
++                    } else {
++                        w_dst = nullptr;
++                    }
++                }
++            }
++        }
++
++        if (w_dst == nullptr) {
++            w_panel_scratch.alloc(ctx.pool(), w_panel_u4);
++            w_dst = w_panel_scratch.get();
++        }
++
++        if (src0->type == GGML_TYPE_Q4_K) {
++            const dim3 grid_w(static_cast<unsigned int>(n_w_panels), static_cast<unsigned int>(k_dim / QK_K), 1u);
++            const dim3 block_w(128u, 1u, 1u);
++            const ggml_cuda_kernel_launch_params lp_w(grid_w, block_w, 0, stream);
++            ggml_cuda_kernel_launch(dequant_q4_K_to_f16_panel_kernel, lp_w,
++                static_cast<const block_q4_K *>(src0->data), w_dst,
++                n_cols_n, k_dim, w_stride_row);
++        } else {
++            const dim3 grid_w(static_cast<unsigned int>(n_w_panels), static_cast<unsigned int>(k_dim / QK8_0), 1u);
++            const dim3 block_w(128u, 1u, 1u);
++            const ggml_cuda_kernel_launch_params lp_w(grid_w, block_w, 0, stream);
++            ggml_cuda_kernel_launch(dequant_q8_0_to_f16_panel_kernel, lp_w,
++                static_cast<const block_q8_0 *>(src0->data), w_dst,
++                n_cols_n, k_dim, w_stride_row);
++        }
++
++        if (cache_insert) {
++            auto & cache = w_panel_cache();
++            std::lock_guard<std::mutex> lock(cache.mu);
++            auto res = cache.map.emplace(w_key, WPanelEntry{ w_dst, w_panel_bytes });
++            if (res.second) {
++                cache.total_bytes += w_panel_bytes;
++                w_panel_ptr = w_dst;
++            } else {
++                // Another thread inserted concurrently; use existing and free duplicate after sync
++                w_panel_ptr = res.first->second.dev_ptr;
++                (void) cudaStreamSynchronize(stream);
++                (void) cudaFree(w_dst);
++            }
++        } else {
++            w_panel_ptr = w_dst;
++        }
+     }
+ 
+     // 3. Bank-aware 47 TFLOPS F16 WMMA TileProduct (256x128x32) with local-only panel_sync()
+@@ -511,7 +942,7 @@ static inline void launch_dense_prefill_wmma(
+         const dim3 block_t(256u, 1u, 1u);
+         const ggml_cuda_kernel_launch_params lp_t(grid_t, block_t, 0, stream);
+         ggml_cuda_kernel_launch(f16_tile_product_256x128_kernel, lp_t,
+-            x_panel.get(), w_panel.get(), static_cast<float *>(dst->data),
++            x_panel_ptr, w_panel_ptr, static_cast<float *>(dst->data),
+             n_rows_m, n_cols_n, k_dim, y_stride_row, n_tiles_n, n_tiles_m, n_x_panels);
+     }
+ #else
+-- 
+2.98.0
+
