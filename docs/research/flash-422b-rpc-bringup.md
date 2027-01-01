@@ -232,3 +232,25 @@ Op-level gate (`test-backend-ops -b ROCm0 -o MUL_MAT_ID,HC_READ_RMS_NORM,HC_WRIT
 | **Wave 4.6 `C2_mtp2_d2t48k_q4k` (`head_screen` OFF)** ⭐ | 23.03 | **19.99** | **18.22** | 81.8% / 52.3% / 43.8% | **+99.1%** (`P2`), **+81.5%** (`P3`), **`-749 MiB` GTT** |
 
 *(Note: `P1` prefill wall time in fresh-server runs includes the one-time lazy in-place W1 repack on chunk 1; steady-state `pp2048` runs at **488.0 tok/s** even under `rocprofv3` tracing. Disabling `head_screen` via `GGML_CUDA_DISABLE_HEAD_SCREEN=1` is recommended on Flash-422B: it saves `749 MiB` of proxy GTT and trims total `P2+P3` wall time from `49.5s -> 46.5s`.)*
+
+---
+
+## 8. Prefill Roofline, `-ub 512` vs `2048`, Pipeline Parallelism, & `f16` KV Sweeps
+
+Clean `llama-bench` sweeps (no `rocprofv3` tracing overhead, `LLAMA_CACHE_PREFILL_PANELS=1 RESERVE_GB=2` on both nodes, `GGML_CUDA_DISABLE_HEAD_SCREEN=1`, `--requant-trunk-q4k 1`, `-dev RPC0/ROCm0 -ts 36/64 -sm layer -lm none -fa 1 -b 2048 -r 2`):
+
+| Configuration | `pp2048` (`t/s`) | `pp4096` (`t/s`) | `tg64` (`t/s`) | Key Takeaway |
+|---|---:|---:|---:|---|
+| `-ub 512`, `q8_0` KV, Strix Halo DPM `auto` | 499.87 ± 0.74 | — | 14.68 ± 0.03 | Panel cache + no tracing lifts `pp2048` to `500 t/s` |
+| `-ub 2048`, `q8_0` KV, Strix Halo DPM `auto` | 451.06 ± 1.52 | — | 14.59 ± 0.01 | **-9.8% regression** — 4× larger prefill scratch crowds out panel cache & `32 MB` MALL |
+| `-ub 512`, `q8_0` KV, Strix Halo DPM `high` (`2900 MHz`) | 504.09 ± 1.02 | 388.11 ± 0.27 | 14.81 ± 0.03 | Confirms inter-chunk gap is synchronous 2.5GbE SSH copy, not Strix Halo compute |
+| **`-ub 512`, `f16` KV, Strix Halo DPM `high`** ⭐ | **504.88 ± 1.40** | **390.47 ± 1.13** | **14.87 ± 0.01** | Strictly faster + lossless KV for only `+192 MiB` at 32K context (`32:1` GQA, 12 layers) |
+
+### Key Architectural Findings
+1. **Compute-normalized prefill roofline**: Flash-422B (`24.1B` active params) requires **`3.44×` more FLOPs/token** than Nano-95B (`7B` active params), placing Nano-95B's `2,376 t/s` efficiency at a `~690–750 t/s` single-GPU-equivalent ceiling on Flash-422B. `504.9 t/s` over 2.5GbE SSH already reaches **~70–73%** of that ceiling.
+2. **Micro-batch pipeline parallelism (`cparams.pipeline_parallel`) is already active over `ggml-rpc`**: `ggml-rpc` in `b13844` advertises `.async = true` and `.events = true`, and `rocprofv3` inter-chunk timestamps confirm Strix Halo's chunk `k+1` compute overlaps behind Gorgon Halo's `~705 ms` chunk `k`. The remaining **`~161 ms` inter-chunk gap** (`149.5–175.8 ms` in trace) is the synchronous `34.6 MB` FP32 3-stream activation transfer (`3 × 5,632 × 512 × 4 B`) over 2.5GbE SSH (`~215 MB/s`) because `ggml_backend_rpc_interface.cpy_tensor_async` is `NULL`.
+3. **Recommended production serving flags (2.5GbE LAN)**:
+   - `-dev RPC0,ROCm0 -devd ROCm0 -ts 36,64 -sm layer -ngl 999 -ngld 99 -fit off -lm none`
+   - `-fa on -ctk f16 -ctv f16 -c 32768 -b 2048 -ub 512 -np 1 -ctxcp 4 --kv-unified --requant-trunk-q4k`
+   - `-md mtp-422b-d2t-48k.gguf --spec-type draft-mtp --spec-draft-sampling probabilistic --spec-draft-n-max 2 --spec-draft-p-min 0.0`
+   - Environment (both nodes): `LLAMA_CACHE_PREFILL_PANELS=1 LLAMA_CACHE_PREFILL_PANELS_RESERVE_GB=2 GGML_CUDA_DISABLE_HEAD_SCREEN=1` + `power_dpm_force_performance_level=high`.
