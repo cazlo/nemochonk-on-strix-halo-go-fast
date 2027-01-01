@@ -162,11 +162,15 @@ def stream_chat_completion(
 
     comp_toks = int(usage.get("completion_tokens") or timings.get("predicted_n") or (think_chunks + content_chunks + tool_chunks))
     prompt_toks = int(usage.get("prompt_tokens") or timings.get("prompt_n") or 0)
+    cache_n = int(timings.get("cache_n") or (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+    prompt_n = int(timings.get("prompt_n") or max(0, prompt_toks - cache_n))
 
     return {
         "wall_s": t_end - t0,
         "ttft_ms": ttft_ms,
         "prompt_tokens": prompt_toks,
+        "prompt_n": prompt_n,
+        "cache_n": cache_n,
         "completion_tokens": comp_toks,
         "think_chunks": think_chunks,
         "content_chunks": content_chunks,
@@ -184,28 +188,41 @@ def stream_chat_completion(
 
 
 def run_single_session(port: int, cat: str, sess: Dict[str, Any], seed_base: int) -> List[Dict[str, Any]]:
-    if cat != "agentic_multiturn":
+    if "turns" not in sess:
         res = stream_chat_completion(
             port=port,
             messages=sess["messages"],
             max_tokens=sess["max_tokens"],
             seed=seed_base,
+            tools=sess.get("tools"),
         )
         res["session_id"] = sess["id"]
         res["turn"] = 0
         return [res]
 
-    # Multi-turn agentic session with tool definitions and prefix reuse
-    messages: List[Dict[str, Any]] = [
-        {
-            "role": "system",
-            "content": "You are an autonomous software engineering agent. Use tools when asked, then provide concise explanations and clean fixes.",
-        }
-    ]
+    # Multi-turn agentic session with persistent system prompt, persistent tool schemas
+    # (passed on EVERY turn so token-0 KV prefix caching stays intact), and proper
+    # assistant(tool_calls) + tool(tool_call_id) message replay.
+    system_prompt = sess.get(
+        "system",
+        "You are an autonomous software engineering agent. Use tools when asked, then provide concise explanations and clean fixes.",
+    )
+    tools = sess.get("tools")
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     results: List[Dict[str, Any]] = []
     for ti, turn in enumerate(sess["turns"]):
         if ti > 0 and turn.get("tool_result"):
-            messages.append({"role": "user", "content": f"Tool output:\n{turn['tool_result']}\n\n{turn['user']}"})
+            if turn.get("tool_call_id"):
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": turn["tool_call_id"],
+                    "name": turn.get("tool_name", "read"),
+                    "content": turn["tool_result"],
+                })
+                if turn.get("user"):
+                    messages.append({"role": "user", "content": turn["user"]})
+            else:
+                messages.append({"role": "user", "content": f"Tool output:\n{turn['tool_result']}\n\n{turn['user']}"})
         else:
             messages.append({"role": "user", "content": turn["user"]})
 
@@ -214,15 +231,34 @@ def run_single_session(port: int, cat: str, sess: Dict[str, Any], seed_base: int
             messages=messages,
             max_tokens=turn["max_tokens"],
             seed=seed_base + ti * 17,
-            tools=sess.get("tools") if ti == 0 else None,
+            tools=tools,
+            timeout_s=300,
         )
         res["session_id"] = sess["id"]
         res["turn"] = ti
         results.append(res)
-        messages.append({
-            "role": "assistant",
-            "content": res["assistant_content"] or "Called read_file.",
-        })
+
+        scripted_tc = turn.get("assistant_tool_call")
+        if scripted_tc:
+            messages.append({
+                "role": "assistant",
+                "content": res["assistant_content"] or None,
+                "tool_calls": [
+                    {
+                        "id": scripted_tc["id"],
+                        "type": "function",
+                        "function": {
+                            "name": scripted_tc["name"],
+                            "arguments": scripted_tc["arguments"],
+                        },
+                    }
+                ],
+            })
+        else:
+            messages.append({
+                "role": "assistant",
+                "content": res["assistant_content"] or "Called read_file.",
+            })
     return results
 
 
@@ -298,6 +334,7 @@ def run_config(
     label: str,
     continuous_queue: bool = False,
     queue_seconds: float = 35.0,
+    ctx_per_slot: int = 2048,
 ) -> Dict[str, Any]:
     log_path = os.path.join(log_dir, f"server_{label}_np{np_slots}.log")
     cmd = [
@@ -309,7 +346,7 @@ def run_config(
         "-fa", "on",
         "--kv-unified",
         "--requant-trunk-q4k",
-        "-c", str(max(16384, 2048 * np_slots)),
+        "-c", str(max(16384, ctx_per_slot * np_slots)),
         "-b", "2048",
         "-ub", "2048",
         "-np", str(np_slots),
@@ -386,6 +423,8 @@ def run_config(
             p50_ttft = statistics.median(ttfts_sorted) if ttfts_sorted else 0.0
             p95_ttft = ttfts_sorted[min(len(ttfts_sorted) - 1, int(0.95 * len(ttfts_sorted)))] if ttfts_sorted else 0.0
             total_comp = sum(x["completion_tokens"] for x in all_turns)
+            total_prompt_fresh = sum(x.get("prompt_n", 0) for x in all_turns)
+            total_prompt_cached = sum(x.get("cache_n", 0) for x in all_turns)
             total_think_chunks = sum(x["think_chunks"] for x in all_turns)
             total_content_chunks = sum(x["content_chunks"] for x in all_turns)
             total_tool_chunks = sum(x["tool_chunks"] for x in all_turns)
@@ -396,6 +435,8 @@ def run_config(
                 "sessions": len(active),
                 "turns": len(all_turns),
                 "wall_s": round(t_cat_wall, 3),
+                "total_prompt_fresh_tokens": total_prompt_fresh,
+                "total_prompt_cached_tokens": total_prompt_cached,
                 "total_completion_tokens": total_comp,
                 "agg_wall_tok_s": round(total_comp / t_cat_wall, 2) if t_cat_wall > 0 else 0.0,
                 "p50_ttft_ms": round(p50_ttft, 1),
@@ -470,6 +511,7 @@ def main() -> int:
     ap.add_argument("--skip-ar", action="store_true", help="Skip AR baseline")
     ap.add_argument("--continuous-queue", action="store_true", help="Refill finished slots continuously for --queue-seconds (eliminates fixed-batch tail drain)")
     ap.add_argument("--queue-seconds", type=float, default=35.0, help="Duration for --continuous-queue mode (default: 35s)")
+    ap.add_argument("--ctx-per-slot", type=int, default=2048, help="KV context tokens per slot (e.g. 32768 for opencode_long; default: 2048)")
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -506,6 +548,7 @@ def main() -> int:
                 label=label,
                 continuous_queue=args.continuous_queue,
                 queue_seconds=args.queue_seconds,
+                ctx_per_slot=args.ctx_per_slot,
             )
             runs.append(res)
             for cat, c in res["categories"].items():
