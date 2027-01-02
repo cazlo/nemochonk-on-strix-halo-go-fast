@@ -365,3 +365,48 @@ All four runs produced single-file HTML + Three.js implementations with zero ext
 | **#4** | **Glimmer 1.5 30B Take 1** | **4.0 / 5.2** | Visually ambitious (starfield, glass walls, 3D Next/Hold previews, lerped motion, `lockedMeshes` map), but shipped with a **fatal line-clear gravity bug** (`finishClear()` deletes cleared rows without shifting upper rows downward, leaving blocks floating) and inverted CW/CCW rotation polarity. |
 
 **Takeaway**: **Nano-95B** (`6m17s`, `71.3 t/s` avg / `88.9 t/s` peak, `36.9K` ctx) hits the daily-driver sweet spot for fast, working single-shot builds, while **Flash-422B** (`22m21s`, `25.8 t/s`, `44.5K` ctx) delivers noticeably stronger engineering rigor, modern Three.js `r170` APIs, accurate SRS mechanics, and polish.
+
+### 11.3 Discrete GPU Context: RTX 5090 (32 GiB) + Ryzen 9 9950X3D (64 GiB DDR5) via Basalt `v0.11.0`
+
+For cross-architecture context against the unified-memory Gorgon/Strix Halo results above, the same verbatim OpenCode Tetris prompt (plus a detailed Guideline-Tetris specification prompt) was benchmarked on a discrete **NVIDIA GeForce RTX 5090 (`sm_120`, 32 GiB GDDR7, 450 W power cap) + Ryzen 9 9950X3D (16c, 64 GiB DDR5 @ 73.6 GB/s read, PCIe 5.0 x16)** running an offline-built **Basalt `v0.11.0`** (`14a54d7` + PR `#4180` `mistral5` `sdsa_sampled` `__syncthreads` fix; CUDA 13.5, `max-context=262144`):
+
+- **`muse-glimmer-1.5`**: `meta-models/Muse-Glimmer-1.5-30B-NVFP4` + `Muse-Glimmer-1.5-30B-NVFP4-assistant` (DFlash2 `spec=16`, `kv=nvfp4`, 17.98 GiB pack, 100% resident in VRAM, ~400 W wall draw).
+- **`nemochonk-nano-95b`**: `mistralai/NemoChonk-Nano-95B-A7B-Preview` (MXFP4 + 3-tok MTP `spec=4`, `kv=int8`, 55.15 GiB pack, ~198–206/512 experts/layer in VRAM + CPU DDR5 expert pool, ~700 W wall draw).
+
+#### Live OpenCode Tetris Runs & 5-Agent Review (Shitty vs. Detailed Guideline Prompt)
+
+| Run | Prompt | Active Wall | Turns / Tools | Peak Ctx | Think / Code Tok | Think / Code TPS | Server TG TPS | Spec `acc%` / `dl` | 5-Agent Score *(Blind / Comp)* | Est. Energy *(400W / 700W @ \$0.11/kWh)* |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|---|
+| **`glimmer-shitty`** | Verbatim | `31.5 s` | 9 / 8 | `24,145` | `2.1K / 10.0K` | `216.1 / 585.5` | **`459.2 t/s`** | `39.6%` / `6.85` | `4.2 / 5.5` *(4.85)* | `3.5 Wh` (\$0.0004) |
+| **`nemochonk-shitty`** | Verbatim | `2m 17s` | 20 / 21 | `54,396` | `17.4K / 12.3K` | `247.1 / 370.2` | **`287.4 t/s`** | `68.0%` / `2.16` | `6.4 / 6.2` *(6.30)* | `26.7 Wh` (\$0.0029) |
+| **`glimmer-good`** | Guideline spec | `2m 02s` | 23 / 23 | `41,041` | `6.5K / 16.7K` | `228.0 / 495.0` | **`410.5 t/s`** | `36.8%` / `6.40` | `7.4 / 7.2` *(7.30)* | `13.6 Wh` (\$0.0015) |
+| **`nemochonk-good`** ⭐ | Guideline spec | `5m 40s`* | 50 / 59 | `126,864` | `46.0K / 35.2K` | `243.4 / 329.6` | **`276.7 t/s`** | `64.8%` / `2.12` | **`8.6 / 8.6`** *(8.60)* | `66.2 Wh` (\$0.0073) |
+
+*\*`nemochonk-good` autonomously launched headless Chrome to visually inspect 3 rendered screenshots via vision (all 4 runs achieved `95–99.9%` KV prefix cache reuse with `0.05–0.2s` turn TTFT even at `125K` ctx).*
+
+- **Quality alignment with Halo tests**: The exact same qualitative pattern holds — under the underspecified prompt, Glimmer 30B shipped critical breakage (`z=16.5` cropped camera, vanished locked pieces, GPU geometry leak; `4.85/10`), while Nano-95B shipped a clean runnable baseline (`6.30/10`, minor ghost-piece off-by-one). With a full Guideline spec, Nano-95B jumped to **`8.60/10`** (textbook SRS JLSTZ/I kicks, Proper + Mini T-Spin with `(±1,±2)` promotion, beveled `ExtrudeGeometry` blocks, flash + particle clear) vs. Glimmer's `7.30/10`.
+
+#### Cold Prompt Processing Sweep (`0%` KV Cache, `1K → 128K`)
+
+| Target Context | `muse-glimmer-1.5` (NVFP4) | `nemochonk-nano-95b` (MXFP4) |
+|---|---:|---:|
+| **`1K`** (~1.3–1.4K tok) | **`14,810 t/s`** (`0.1 s`) | `2,533 t/s` (`0.5 s`) |
+| **`4K`** (~5.0–5.2K tok) | **`13,459 t/s`** (`0.4 s`) | `8,206 t/s` (`0.6 s`) |
+| **`16K`** (~19.6–20.5K tok) | `11,512 t/s` (`1.7 s`) | **`13,301 t/s`** (`1.5 s`) |
+| **`32K`** (~39.1–41.0K tok) | `10,124 t/s` (`3.9 s`) | **`15,951 t/s`** (`2.6 s`) |
+| **`64K`** (~78.0–82.0K tok) | `8,230 t/s` (`9.5 s`) | **`15,782 t/s`** (`5.2 s`) |
+| **`128K`** (~155.8–163.9K tok) | `5,955 t/s` (`26.2 s`) | **`14,624 t/s`** (`11.2 s`) |
+
+#### Nano-95B Multi-Slot Concurrency (`c=1, 4, 8`) & Tuning on RTX 5090 + 64 GiB DDR5
+
+To measure aggregate throughput and diagnose the off-card MoE bottleneck on a 32 GiB VRAM / 64 GiB DDR5 host, Nano-95B was swept across `c=1, 4, 8` unique Tetris prompts (`max_tokens=1536`, zero prefix collapse) and a full unthrottled 8× Tetris batch (`max_tokens=8192`, `65,536` total output tokens):
+
+| Config / Workload | `c=1` | `c=4` *(agg / slot)* | `c=8` *(agg / slot)* | Experts in VRAM | VRAM `hit%` | GPU W (avg) | Host RSS / Free |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Baseline** (`kv=int8`, `ctx=262K`, `spec=4`, `vram-res=1024`, vision on) — `1536` tok | **`232.0 t/s`** | `334.9` / `89.8` | `382.7` / `49.0` (`1.65×`) | `~198 / 512` | `82.9%` | `257 W` | `38.0 / 18.0 GiB` |
+| **Tuned-Max** (`kv=fp8`, `ctx=64K`, `spec=0`, `vram-res=256`, no vision) — `1536` tok | `206.5 t/s` | **`372.1`** / `93.0` | **`506.2`** / `63.3` (`2.45×`, **+32.3%**) | **`231 / 512`** | **`89.0%`** | `308 W` | `30.6 / 25.6 GiB` |
+| **Full 8× Tetris (`8192` tok × 8) — Baseline** | — | — | `421.5 t/s` (`55.3/slot`, `155.5 s`) | `~198 / 512` | `81.9%` | `270 W` | `38.0 / 18.0 GiB` |
+| **Full 8× Tetris (`8192` tok × 8) — Tuned-Max** ⭐ | — | — | **`543.5 t/s`** (**+29.0%**, `67.95/slot`, `120.6 s`) | **`231 / 512`** | **`89.5%`** | `328 W` | `30.6 / 25.6 GiB` |
+
+- **Bottleneck & tuning lessons**: Under baseline `c=8`, the RTX 5090 is under-utilized (`257–270 W`, `26.8%` VRAM mem util, `pcie=0.0%`) because throughput is gated by **host DDR5 read bandwidth (`73.6 GB/s`)** servicing the ~17–18% off-card MoE misses. Reclaiming VRAM for additional resident experts (`spec=0` alone `+15.6%` at `c=8` since the 16-row decode window caps MTP to ~1 draft/slot while MTP occupies ~1.3 GiB VRAM; `no-vision + vram-res=256` `+13.8%` at `c=8` and fastest `c=1` at `244.9 t/s`; `ctx=64K + kv=fp8` `+10.5%`) lifts `hit%` from `81.9% → 89.5%` and pushes aggregate throughput to **`543.5 t/s`**. Pinning `pool-workers=8` retains `99.6%` of `pool=15` throughput while dropping host CPU utilization from `52.5% → 30.5%` (useful for staying comfortably below a 900 W UPS ceiling).
+- **Halo vs. RTX 5090 positioning**: On models that fit or mostly fit in 32 GiB VRAM + 64 GiB DDR5 (**Nano-95B**, **Glimmer 30B**), the RTX 5090 delivers **~4.0× higher `c=1` decode** (`287` vs. `71 t/s`), **~4.6–6.5× higher long-context prefill** (`11–16K` vs. `2.4K t/s`), and **`543.5 t/s`** `c=8` batch throughput (at ~700 W peak wall draw). **Gorgon Halo + Strix Halo** (`184 + 128 GiB` unified memory) fills the complementary tier: running **Flash-422B** (`~224 GiB` weights) locally at `25–28 t/s` MTP-2 and `617 t/s` prefill at a fraction of discrete-GPU + HEDT wall power.
