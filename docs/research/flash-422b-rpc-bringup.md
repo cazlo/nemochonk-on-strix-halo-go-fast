@@ -329,3 +329,39 @@ Naive full-model TP=2 (`-sm tensor`) over `0.50 ms` Thunderbolt 4 TCP loses to P
 | **`pp4096`** | `2,375.74 ± 3.18 t/s` | `1,868.14 ± 4.32 t/s` | **`2,545.87 ± 2.50 t/s`** | **+7.2% (+170 t/s!)** |
 | **`pp16384`** | `2,339.61 ± 1.34 t/s` | `1,822.30 ± 24.87 t/s` | **`2,359.17 ± 51.05 t/s`** *(warm `~2,410`)* | **+0.8% (+3.0% warm)** |
 | **`tg256` (AR)** | **`49.87 ± 0.06 t/s`** | `33.02 ± 0.04 t/s` | `48.40 ± 0.04 t/s` | `-2.9%` *(+46.6% vs pre-async)* |
+
+---
+
+## 11. Live OpenCode End-to-End Agentic Benchmark (Single-HTML Three.js Tetris)
+
+To validate real-world multi-turn agentic behavior (KV prefix cache reuse, MTP speculative decoding stability, long code generation, and output quality), the same OpenCode prompt — `"create a single html + 3js (and no other dependencies) version of the game tetris"` — was run end-to-end across four sessions on the same Gorgon Halo + Strix Halo hardware:
+
+1. **NemoChonk Flash-422B Take 1** (`w4-moe-tp2-async`, TB4 MoE-TP=2 + MTP-2, `-c 1048576 -np 2 --kv-unified`, **pre-patch `0032`**)
+2. **NemoChonk Flash-422B Take 2** (identical config, **post-patch `0032`** clamping `n_past` to `ctx_dft` `pos_max + 1`)
+3. **NemoChonk Nano-95B Take 1** (solo Gorgon Halo + MTP-2, `-c 524288 -np 2 --kv-unified`, **post-patch `0032`**)
+4. **Muse Glimmer 1.5 30B Take 1** (solo Gorgon Halo, `next-all-v2` DFlash2, `-c 524288 -np 4 --no-kv-unified` — reference smaller coding model)
+
+### 11.1 Throughput, Context Usage & KV Prefix Cache Reuse
+
+| Run | Wall Time | Turns | Start → Peak Context Used | Configured Max Ctx (Server / Per-Agent) | Total Gen (`tok`) | Avg Decode TPS | Peak Decode TPS *(server)* | KV Cache Hit Rate *(cache read / total prompt)* |
+|---|---:|---:|---:|---|---:|---:|---:|---:|
+| **Flash-422B Take 1** *(pre-`0032`)* | `36m 42s` | 13 | `11,667 → 44,518` | `1M` pool / `512K` × 2 | `29,036` | `25.0 t/s` | **`29.4–32.1 t/s`** | `5.3%` *(23.9K / 455.7K)* |
+| **Flash-422B Take 2** *(post-`0032`)* ⭐ | **`22m 21s`** | 15 | `11,667 → 44,467` | `1M` pool / `512K` × 2 | `30,377` | `25.8 t/s` | **`29.1 t/s`** *(241-tok turn)* | **`91.5%`** *(479.2K / 523.6K)* |
+| **Nano-95B Take 1** *(solo, post-`0032`)* | **`6m 17s`** | 10 | `11,664 → 36,927` | `512K` pool / `256K` × 2 | `24,666` | **`71.3 t/s`** | **`88.9 t/s`** *(3s; 77.4 turn)* | **`87.7%`** *(264.3K / 301.4K)* |
+| **Glimmer 1.5 30B Take 1** *(solo, DFlash2)* | **`5m 58s`** | 12 | `12,814 → 31,707` | `512K` pool / `128K` × 4 | `17,511` | `58.7 t/s` | **`127.9 t/s`** *(52-tok; 75.1 on 11.2K)* | **`94.7%`** *(266.5K / 281.4K)* |
+
+- **Impact of `patches/0032-*` (`n_past` clamp for MTP prefix reuse)**: On Flash-422B Take 1, `ctx_dft` lagging 1–3 tokens behind `ctx_tgt` triggered `decode() failed: failed to process speculative batch` and forced full prompt re-prefills (`431,725` uncached prompt tokens, `5.3%` cache hit rate). With `patch 0032` on Take 2, cumulative cache reads jumped from `23,928` → **`479,197`** (**`91.5%`** hit rate, only `44,427` uncached prompt tokens), cutting end-to-end wall time by **39.1%** (`36m42s` → `22m21s`) despite generating `+1,341` more tokens across 2 additional turns.
+- **Why Glimmer 30B averaged `58.7 t/s` despite `127.9 t/s` peaks**: Server-side telemetry confirmed zero throttling (`94.0–96.6 ms/step` flat across `13k → 31.7k` ctx). Harmonic time-weighting between low-acceptance reasoning (`61.1%` of decode time, `7,018` tok @ `38.3 t/s`, draft `mean_len` 3.38–4.06) and high-acceptance code generation (`38.9%` of decode time, `10,493` tok @ `90.0 t/s`, peaking `116–128 t/s`) accounts for the `58.4–58.7 t/s` session average.
+
+### 11.2 Output Quality & Code Review Synthesis
+
+All four runs produced single-file HTML + Three.js implementations with zero extra dependencies and clean GPU resource sharing (no geometry/material leaks), evaluated via independent per-file reviews plus a side-by-side comparative audit:
+
+| Rank | Run | Individual / Comparative Score | Playability & Key Findings |
+|---:|---|---:|---|
+| **#1** | **Flash-422B Take 1** | **8.8 / 8.6** | Best overall playable game: Three.js `r170`, full-bleed 3D with reflective floor, glowing frame, `prefers-reduced-motion` board sway, only build with procedural **Web Audio SFX + mute**, proper `I` spawn, 14/16 exact SRS kicks (minor copy-paste typo in `KICKS.I['30']`). |
+| **#2** | **Flash-422B Take 2** | **7.5 / 8.5** | Best Three.js scene-graph architecture (`settledGroup` / `activeGroup` / `ghostGroup` avoids full-board rebuilds), **16/16 textbook-exact SRS kicks**, `ResizeObserver` FOV framing. Held back from #1 by no audio and a `Space`-while-paused restart bug. |
+| **#3** | **Nano-95B Take 1** | **7.0 / 7.6** | **Best speed/quality value** (`6m17s`, 3.6× faster than 422B): zero game-breaking bugs, clean responsive HUD, `localStorage` high score. Minor quirks: Three.js `r128` double-gamma washed-out colors (`sRGBEncoding` without `.convertSRGBToLinear()`), generic 6-offset kicks, `rotate()` resets drop timer. |
+| **#4** | **Glimmer 1.5 30B Take 1** | **4.0 / 5.2** | Visually ambitious (starfield, glass walls, 3D Next/Hold previews, lerped motion, `lockedMeshes` map), but shipped with a **fatal line-clear gravity bug** (`finishClear()` deletes cleared rows without shifting upper rows downward, leaving blocks floating) and inverted CW/CCW rotation polarity. |
+
+**Takeaway**: **Nano-95B** (`6m17s`, `71.3 t/s` avg / `88.9 t/s` peak, `36.9K` ctx) hits the daily-driver sweet spot for fast, working single-shot builds, while **Flash-422B** (`22m21s`, `25.8 t/s`, `44.5K` ctx) delivers noticeably stronger engineering rigor, modern Three.js `r170` APIs, accurate SRS mechanics, and polish.
