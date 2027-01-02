@@ -1,0 +1,45 @@
+From: NemoChonk Contributors <noreply@users.noreply.github.com>
+Date: Thu, 1 Jan 2027 23:55:00 +0000
+Subject: [PATCH 32/32] server: clamp n_past to ctx_dft pos_max on speculative/MTP prefix reuse
+
+When a speculative/draft-MTP turn ends on EOS right after accepting drafted
+tokens, ctx_dft's KV cache can lag 1..n_max tokens behind ctx_tgt. On a
+subsequent turn with 100% prefix match (f_keep == 1.000), starting at
+pos_next(n_past) leaves a position gap in ctx_dft (Y > X + 1), causing
+llama_process(ctx_dft) to fail with 'failed to process speculative batch'
+and forcing a full prompt re-prefill.
+
+Clamp n_past before slot.prompt.get_reuse() when slot.ctx_dft is active so
+get_reuse() rolls back cleanly to the nearest consistent checkpoint/position.
+---
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4643,6 +4643,26 @@
+                                 n_past = 0;
+                             }
+ 
++                            if (n_past > 0 && slot.ctx_dft != nullptr) {
++                                // Speculative / draft-MTP contexts can lag 1..n_max tokens behind ctx_tgt
++                                // when the prior turn ended on EOS right after accepting drafted tokens.
++                                // Clamp n_past before get_reuse() so ctx_dft never sees a position gap (Y > X + 1).
++                                auto * mem_dft = llama_get_memory(slot.ctx_dft);
++                                if (mem_dft != nullptr) {
++                                    const llama_pos dft_pos_max = llama_memory_seq_pos_max(mem_dft, slot.id);
++                                    if (dft_pos_max < 0) {
++                                        n_past = 0;
++                                    } else if (slot.prompt.tokens.pos_next(n_past) > dft_pos_max + 1) {
++                                        const int32_t old_n_past = n_past;
++                                        while (n_past > 0 && slot.prompt.tokens.pos_next(n_past) > dft_pos_max + 1) {
++                                            n_past--;
++                                        }
++                                        SLT_DBG(slot, "clamping n_past %d -> %d to match ctx_dft pos_max = %d\n",
++                                                old_n_past, n_past, (int) dft_pos_max);
++                                    }
++                                }
++                            }
++
+                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
+ 
+                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
